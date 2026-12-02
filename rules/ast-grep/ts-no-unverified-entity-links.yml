@@ -1,0 +1,30 @@
+id: ts-no-unverified-github-pill
+language: typescript
+severity: error
+files:
+  - "client/**/*.ts"
+message: "Never stamp `GITHUB_REPO_PILL_ATTR` directly from an unverified regex match (`$MATCH.slug`). Route GitHub `owner/repo` candidates through server verification (`finder.resolve_entity_refs` -> `isVerifiedGitHubRepoResolution`) and `applyVerifiedGitHubRepoPill`."
+rule:
+  any:
+    - pattern: $EL.setAttribute(GITHUB_REPO_PILL_ATTR, $MATCH.slug)
+    - pattern: $EL.setAttribute("data-vec-github-repo-pill", $MATCH.slug)
+---
+id: ts-no-notion-not-found-context-override
+language: typescript
+severity: error
+files:
+  - "client/**/*.ts"
+message: "Never override an authoritative Notion API `not_found` response with `hasNotionSurroundingContext(...)`. Route plain-text Notion ID gating through `shouldHighlightPlainTextNotionId`."
+rule:
+  kind: binary_expression
+  all:
+    - has:
+        stopBy: end
+        pattern: $RES.kind === $VAL
+    - has:
+        stopBy: end
+        kind: string_fragment
+        regex: "^not_found$"
+    - has:
+        stopBy: end
+        pattern: hasNotionSurroundingContext($$$)

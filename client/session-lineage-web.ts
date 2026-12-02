@@ -1257,6 +1257,18 @@ export function patchCommandCenterSearch(win?: Window | null): boolean {
   return patchedAny;
 }
 
+export function openLineageTarget(
+  node: Pick<
+    SessionLineageNode,
+    "workspaceId" | "agentId" | "projectId" | "projectName"
+  >,
+  doc?: Document | null,
+  win?: Window | null,
+  fromOrigin?: SessionLineageNode | { recordBreadcrumb?: boolean } | null,
+): boolean {
+  return navigateToLineageNode(node, doc, win, fromOrigin);
+}
+
 export function navigateToLineageNode(
   node: Pick<
     SessionLineageNode,

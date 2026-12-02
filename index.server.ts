@@ -106,6 +106,18 @@ import {
   manageMultiModelRaceRpc,
 } from "./shared/multi-model-race-contracts";
 import { handleManageMultiModelRace } from "./server/multi-model-race-handlers";
+import { resolveMarkdownLinkRpc } from "./shared/markdown-link-contracts";
+import { handleResolveMarkdownLink } from "./server/markdown-link-handlers";
+import {
+  manageEntityLinksRpc,
+  openEntityLinkRpc,
+  resolveEntityRefsRpc,
+} from "./shared/entity-link-contracts";
+import {
+  handleManageEntityLinks,
+  handleOpenEntityLink,
+  handleResolveEntityRefs,
+} from "./server/entity-link-handlers";
 
 export default function contribute(rawServer: PluginServerContext) {
   // Slow RPCs are logged with their method name (server/rpc-timing.ts).
@@ -162,6 +174,14 @@ export default function contribute(rawServer: PluginServerContext) {
   );
   server.handle(resolveCommitOriginRpc, (input) => handleResolveCommitOrigin(input));
   server.handle(inspectSystemPromptRpc, handleInspectSystemPrompt);
+  server.handle(resolveMarkdownLinkRpc, handleResolveMarkdownLink);
+  server.handle(resolveEntityRefsRpc, (input, context) =>
+    handleResolveEntityRefs(input, undefined, context),
+  );
+  server.handle(openEntityLinkRpc, (input) => handleOpenEntityLink(input));
+  server.handle(manageEntityLinksRpc, (input, context) =>
+    handleManageEntityLinks(input, undefined, context),
+  );
 
   // Same resolver as the inline commit pill (client/commit-origin-web.ts).
   const commitOriginTool = defineAgentTool({
@@ -1092,6 +1112,70 @@ export default function contribute(rawServer: PluginServerContext) {
     },
   });
 
+  const finderResolveMarkdownLinkTool = defineAgentTool({
+    name: "finder_resolve_markdown_link",
+    title: "Resolve Markdown Link or Obsidian WikiLink Target",
+    description:
+      "Resolve a Markdown link destination (`[[path|alias]]`, space-bearing path, extensionless note, `file:///...`, `~/...`, `#heading`, or `:line`) against the active Paseo workspace and configured vault roots. When no local file matches a site-relative path like `/p/<code>/`, returns `kind: \"web\"` with `webUrl` (from `contextUrls`, then known platform routes).",
+    input: z.object({
+      rawLink: z.string().describe("Markdown link URL or [[WikiLink]] to resolve"),
+      workspaceId: z.string().optional(),
+      workspaceRoot: z.string().optional(),
+      sourceFilePath: z.string().optional().describe("Optional Markdown file containing the link"),
+      allowExtensionlessMd: z.boolean().optional(),
+      contextUrls: z
+        .array(z.string())
+        .max(60)
+        .optional()
+        .describe("URLs from the surrounding conversation; ties a site path to its site"),
+      allowSitePathWeb: z.boolean().optional().describe("Default true; false keeps the old not-found answer"),
+    }),
+    async execute(input, { agent, paseo }) {
+      const res = await handleResolveMarkdownLink(
+        {
+          rawLink: input.rawLink,
+          workspaceId: input.workspaceId ?? agent.workspaceId ?? undefined,
+          workspaceRoot: input.workspaceRoot ?? agent.cwd ?? undefined,
+          sourceFilePath: input.sourceFilePath,
+          allowExtensionlessMd: input.allowExtensionlessMd,
+          contextUrls: input.contextUrls,
+          allowSitePathWeb: input.allowSitePathWeb,
+        },
+        { paseo } as never,
+      );
+      return { text: JSON.stringify(res, null, 2), structuredContent: res, isError: !res.ok };
+    },
+  });
+
+  const finderResolveEntityLinksTool = defineAgentTool({
+    name: "finder_resolve_entity_links",
+    title: "Resolve Notion IDs, Short-Codes, and GitHub Repo Slugs",
+    description:
+      "Batch-resolve Notion page/database UUIDs, 32-hex IDs, short-codes, Notion URLs, and GitHub owner/repo slugs into verified canonical URLs and metadata (cached on disk).",
+    input: z.object({
+      tokens: z
+        .array(z.string())
+        .min(1)
+        .max(40)
+        .describe("Notion UUIDs, 32-hex IDs, short-codes, Notion URLs, or GitHub owner/repo slugs to verify"),
+      refresh: z.boolean().optional().describe("Bypass local cache and re-query upstream API"),
+    }),
+    async execute(input, { agent, paseo }) {
+      const res = await handleResolveEntityRefs(
+        {
+          tokens: input.tokens,
+          refresh: input.refresh,
+          workspaceId: agent.workspaceId ?? undefined,
+          workspaceRoot: agent.cwd ?? undefined,
+          source: "agent-tool",
+        },
+        undefined,
+        { paseo } as never,
+      );
+      return { text: JSON.stringify(res, null, 2), structuredContent: res, isError: !res.ok };
+    },
+  });
+
   // No `archive_workspace` agent tool here on purpose. Paseo ships a built-in
   // tool of that name, and Paseo 0.15.3 throws in registerPluginTools when a
   // plugin tool reuses a built-in name, which fails every agent create and
@@ -1129,6 +1213,8 @@ export default function contribute(rawServer: PluginServerContext) {
         finderManageQuotaQueueTool,
         finderSwarmWorkflowTool,
         finderMultiModelRaceTool,
+        finderResolveMarkdownLinkTool,
+        finderResolveEntityLinksTool,
       ],
     };
   });
