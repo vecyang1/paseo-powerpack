@@ -1434,10 +1434,39 @@ test("entity-link 16: ast-grep rules flag unverified GitHub pill assign & Notion
   const root = path.join(import.meta.dirname, "..");
   const rulePath = path.join(root, "rules", "ast-grep", "ts-no-unverified-entity-links.yml");
   assert.ok(fsSync.existsSync(rulePath), `missing ast-grep rule: ${rulePath}`);
+  const ruleText = fsSync.readFileSync(rulePath, "utf8");
+  assert.match(ruleText, /id:\s*ts-no-unverified-github-pill/);
+  assert.match(ruleText, /id:\s*ts-no-notion-not-found-context-override/);
 
   const astGrepBin =
     ["/opt/homebrew/bin/ast-grep", "/usr/local/bin/ast-grep"].find((p) => fsSync.existsSync(p)) ??
     "ast-grep";
+  const versionProbe = spawnSync(astGrepBin, ["--version"], { encoding: "utf8" });
+  const hasAstGrep =
+    versionProbe.error == null && versionProbe.status === 0;
+
+  if (!hasAstGrep) {
+    // Portable fallback when global ast-grep CLI is absent (e.g. minimal Linux CI runners):
+    // still enforce both forbidden patterns across client/*.ts{,x} (RED/GREEN verified).
+    const unverifiedPillRe = /setAttribute\s*\(\s*GITHUB_REPO_PILL_ATTR\s*,\s*(?:ghRepo\.slug|ghRepo\.canonicalSlug)\s*\)/;
+    const notionNotFoundOverrideRe =
+      /\(\s*![A-Za-z_$][\w$]*\s*\|\|\s*[A-Za-z_$][\w$]*\.kind\s*===\s*["']not_found["']\s*\)\s*&&\s*hasNotionSurroundingContext\s*\(/;
+    const badSnippet = [
+      "code.setAttribute(GITHUB_REPO_PILL_ATTR, ghRepo.slug);",
+      "const contextMatch = (!notionRes || notionRes.kind === 'not_found') && hasNotionSurroundingContext(surrounding);",
+    ].join("\n");
+    assert.match(badSnippet, unverifiedPillRe);
+    assert.match(badSnippet, notionNotFoundOverrideRe);
+
+    const clientDir = path.join(root, "client");
+    for (const entry of fsSync.readdirSync(clientDir)) {
+      if (!/\.(?:ts|tsx)$/.test(entry)) continue;
+      const src = fsSync.readFileSync(path.join(clientDir, entry), "utf8");
+      assert.doesNotMatch(src, unverifiedPillRe, `unverified GitHub pill assignment in client/${entry}`);
+      assert.doesNotMatch(src, notionNotFoundOverrideRe, `Notion not_found override in client/${entry}`);
+    }
+    return;
+  }
 
   const scanRule = (targetRelPaths: string[], cwd: string) => {
     const res = spawnSync(astGrepBin, ["scan", "--rule", rulePath, "--json", ...targetRelPaths], {
