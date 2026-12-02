@@ -146,6 +146,24 @@ import { createKeyedSerialQueue } from "./client/keyed-serial";
 import { inspectAntigravityContextRpc } from "./shared/compaction-context-contracts";
 import { manageIntakeDecisionsRpc } from "./shared/intake-decisions-contracts";
 import { manageQuotaQueueRpc } from "./shared/quota-queue-contracts";
+import { resolveMarkdownLinkRpc } from "./shared/markdown-link-contracts";
+import {
+  manageEntityLinksRpc,
+  openEntityLinkRpc,
+  resolveEntityRefsRpc,
+} from "./shared/entity-link-contracts";
+import {
+  getEntityLinkStatus,
+  installEntityLinkEnhancer,
+  openExternalBrowserUrl,
+  resetEntityLinkPreferences,
+} from "./client/entity-link-web";
+import {
+  getMarkdownLinkStatus,
+  installMarkdownLinkNavigationEnhancer,
+  openResolvedFileInPaseoWorkspace,
+  resetMarkdownLinkPreferences,
+} from "./client/markdown-link-web";
 
 // One queue for every title write path (Option+D, /done, the Command Center action, F2, slash rename).
 // Each rename sends a native setTitle and then a plugin RPC that sets the title again; without
@@ -2067,6 +2085,17 @@ export default function contribute(client: PluginClientContext) {
 
   const cleanupMarkdownTableEnhancer = registerMarkdownTableEnhancer();
 
+  const cleanupMarkdownLinkEnhancer = installMarkdownLinkNavigationEnhancer({
+    resolveLinkRpc: (input) => client.rpc(resolveMarkdownLinkRpc, input),
+    openDirectoryFallback: async (absPath, workspaceId) => {
+      await client.rpc(openFileTargetRpc, {
+        workspaceId,
+        path: absPath,
+        target: "finder-folder",
+      });
+    },
+  });
+
   const cleanupMermaidEnhancer = installMermaidEnhancer({ getLocale: () => client.i18n.locale });
 
   const cleanupSessionTimeEnhancer = installDesktopSessionTimeEnhancer();
@@ -2079,6 +2108,15 @@ export default function contribute(client: PluginClientContext) {
   });
 
   const cleanupSessionRefText = installSessionRefText({ getLocale: () => client.i18n.locale });
+
+  const cleanupEntityLinkEnhancer = installEntityLinkEnhancer({
+    resolveEntities: (input) => client.rpc(resolveEntityRefsRpc, input),
+    openEntityLink: (input) => client.rpc(openEntityLinkRpc, input),
+    manageEntityLinks: (input) => client.rpc(manageEntityLinksRpc, input),
+    resolveMarkdownLink: (input) => client.rpc(resolveMarkdownLinkRpc, input),
+    openFileTarget: (input) => client.rpc(openFileTargetRpc, input),
+    getLocale: () => client.i18n.locale,
+  });
 
   const cleanupSubagentsTreeEnhancer = installDesktopSubagentsTreeEnhancer({
     call: (def, input) => client.rpc(def as never, input as never) as never,
@@ -2485,6 +2523,141 @@ export default function contribute(client: PluginClientContext) {
   });
 
   client.addSlashCommand({
+    name: "md-link",
+    description:
+      "Resolve and open a Markdown link or [[WikiLink]], or inspect link navigation status (/md-link [target | status | reset])",
+    argumentHint: "[target | status | reset]",
+    context: "workspace",
+    async onSubmit({ args, workspace, rpc }) {
+      const trimmed = args.trim();
+      const win = getWebWindow();
+      const doc = win?.document ?? null;
+      if (!trimmed || trimmed.toLowerCase() === "status") {
+        const st = getMarkdownLinkStatus();
+        if (doc && win) {
+          showFinderNoticeToast(
+            doc,
+            win,
+            `Links: ${st.wikiLinksConvertedTotal} WikiLinks, ${st.domWikiLinksHealedTotal} healed, ${st.linksResolvedTotal} resolved`,
+          );
+        }
+        return;
+      }
+      if (trimmed.toLowerCase() === "reset") {
+        resetMarkdownLinkPreferences();
+        if (doc && win) {
+          showFinderNoticeToast(doc, win, "Restored document link defaults");
+        }
+        return;
+      }
+      const res = await rpc(resolveMarkdownLinkRpc, {
+        rawLink: trimmed,
+        workspaceId: workspace.id,
+        workspaceRoot: workspace.directory ?? undefined,
+      });
+      if (res.kind === "web" && res.webUrl) {
+        (win as { open?: (u: string, t: string, f: string) => unknown } | null)?.open?.(
+          res.webUrl,
+          "_blank",
+          "noopener",
+        );
+        if (doc && win) {
+          showFinderNoticeToast(doc, win, res.message);
+        }
+        return;
+      }
+      if (res.ok && res.resolvedPath) {
+        if (res.kind === "directory") {
+          await rpc(openFileTargetRpc, {
+            workspaceId: workspace.id,
+            workspaceRoot: workspace.directory ?? undefined,
+            path: res.resolvedPath,
+            target: "finder-folder",
+          });
+        } else {
+          openResolvedFileInPaseoWorkspace(res.resolvedPath, {
+            workspaceId: workspace.id,
+            workspaceRelativePath: res.workspaceRelativePath,
+            lineStart: res.lineStart,
+            lineEnd: res.lineEnd,
+            lineAnchor: res.lineAnchor ?? null,
+            headingAnchor: res.headingAnchor,
+          });
+        }
+        if (doc && win) {
+          showFinderNoticeToast(doc, win, `Opened ${res.workspaceRelativePath ?? res.resolvedPath}`);
+        }
+      } else if (doc && win) {
+        showFinderNoticeToast(doc, win, res.message, true);
+      }
+    },
+  });
+
+  client.addSlashCommand({
+    name: "notion-link",
+    description:
+      "Resolve and open a Notion ID, GitHub repo slug, or URL, or inspect entity link status (/notion-link [id | status | clear | reset])",
+    argumentHint: "[id | url | status | clear | reset]",
+    context: "workspace",
+    async onSubmit({ args, workspace, rpc }) {
+      const trimmed = args.trim();
+      const win = getWebWindow();
+      const doc = win?.document ?? null;
+      if (!trimmed || trimmed === "status") {
+        const st = getEntityLinkStatus();
+        const remote = await rpc(manageEntityLinksRpc, { action: "status" }).catch(() => null);
+        if (doc && win) {
+          showFinderNoticeToast(
+            doc,
+            win,
+            `Entity Links: ${st.preferences.enabled ? "on" : "off"} · target=${st.preferences.notionOpenTarget} · highlights=${st.activePlainTextHighlights} · pills=${st.activeNotionPills} · cache=${remote?.cacheCount ?? st.serverCacheCount}`,
+          );
+        }
+        return;
+      }
+      if (trimmed === "clear") {
+        const res = await rpc(manageEntityLinksRpc, { action: "clear_cache" });
+        if (doc && win) showFinderNoticeToast(doc, win, res.message);
+        return;
+      }
+      if (trimmed === "reset") {
+        resetEntityLinkPreferences();
+        if (doc && win) showFinderNoticeToast(doc, win, "Entity link preferences reset");
+        return;
+      }
+      const resolved = await rpc(resolveEntityRefsRpc, {
+        tokens: [trimmed],
+        workspaceId: workspace.id,
+        workspaceRoot: workspace.directory ?? undefined,
+        source: "slash-command",
+      });
+      const hit = resolved.results[0];
+      if (!hit || (hit.kind === "not_found" && !hit.webUrl)) {
+        if (doc && win) showFinderNoticeToast(doc, win, `Not resolved: ${trimmed}`, true);
+        return;
+      }
+      const st = getEntityLinkStatus();
+      const openRes = await rpc(openEntityLinkRpc, {
+        url: hit.webUrl ?? hit.desktopUrl ?? trimmed,
+        target: st.preferences.notionOpenTarget,
+        entityId: hit.compactId ?? undefined,
+      });
+      const fallbackOpened =
+        !openRes.ok &&
+        /^https?:\/\//i.test(openRes.openUrl) &&
+        (await openExternalBrowserUrl(win, openRes.openUrl));
+      if (doc && win) {
+        showFinderNoticeToast(
+          doc,
+          win,
+          `${hit.title ?? hit.canonicalId ?? trimmed} -> ${openRes.openUrl}`,
+          !openRes.ok && !fallbackOpened,
+        );
+      }
+    },
+  });
+
+  client.addSlashCommand({
     name: "race",
     description: "Launch 1 prompt across 2+ models/profiles in parallel isolated worktrees",
     argumentHint: "[prompt]",
@@ -2515,11 +2688,13 @@ export default function contribute(client: PluginClientContext) {
     cleanupSettingsSearch();
     cleanupSmartClipboardCopy();
     cleanupMarkdownTableEnhancer();
+    cleanupMarkdownLinkEnhancer();
     cleanupMermaidEnhancer();
     cleanupSessionTimeEnhancer();
     cleanupQuoteReply();
     cleanupCommitOriginPills();
     cleanupSessionRefText();
+    cleanupEntityLinkEnhancer();
     cleanupSubagentsTreeEnhancer();
     cleanupSessionLineageEnhancer();
     cleanupMultiModelRaceEnhancer();

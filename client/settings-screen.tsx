@@ -65,6 +65,8 @@ import { MermaidSettingsSection } from "./mermaid-settings-section";
 import { ModelCatalogSettingsSection } from "./model-catalog-settings-section";
 import { RelaySettingsSection } from "./relay-settings-section";
 import { SwarmWorkflowSettingsSection } from "./swarm-workflow-settings-section";
+import { MarkdownLinkSettingsSection } from "./markdown-link-settings-section";
+import { EntityLinkSettingsSection } from "./entity-link-settings-section";
 import {
   type ScheduleRunsDomHealthSnapshot,
   type ScheduleRunsDomSelfTestResult,
@@ -4828,6 +4830,10 @@ export function FinderPluginSettingsScreen({ theme, layout }: PluginSurfaceProps
       <MultiModelRaceSettingsSection isZh={isZh} styles={styles} />
 
       <SwarmWorkflowSettingsSection isZh={isZh} styles={styles} />
+
+      <MarkdownLinkSettingsSection isZh={isZh} styles={styles} />
+
+      <EntityLinkSettingsSection isZh={isZh} styles={styles} />
 
       <SettingsSection
         title={
