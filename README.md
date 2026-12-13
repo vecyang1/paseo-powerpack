@@ -28,6 +28,21 @@ Verify it is running:
 paseo plugin ls
 ```
 
+### Auto-Update Across Multiple Devices (macOS & Linux)
+
+Paseo loads plugin client bundles automatically from whichever daemon a desktop, web, or mobile client connects to. On each machine that runs a Paseo daemon, run one command to install `git:vecyang1/paseo-powerpack` and schedule background `paseo plugin update --all --yes` every 2 hours (macOS `launchd`, Linux `systemd --user` timer or `cron`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vecyang1/paseo-powerpack/main/scripts/setup-autoupdate.sh | bash
+```
+
+Useful options (pass via `bash -s -- ...`):
+
+- **Custom interval or extra plugins**: `... | bash -s -- --interval 3600 --plugin git:vecyang1/paseo-powerpack --plugin owner/slug`
+- **Fleet-wide declarative manifest**: `... | bash -s -- --manifest-url https://raw.githubusercontent.com/<you>/<repo>/main/paseo-plugins.txt` (new lines added to the list are auto-installed on every device; existing plugins are kept at `HEAD` / `latest`)
+- **Check status or uninstall**: `... | bash -s -- --status` or `... | bash -s -- --uninstall`
+- **Safe by default**: Skips quietly when the daemon is offline or `pluginsEnabled` is off, never restarts the daemon, and rolls back automatically if a new commit fails build/validation.
+
 ---
 
 ## Native Surfaces & Capabilities
