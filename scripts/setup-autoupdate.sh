@@ -413,6 +413,14 @@ if [ "${#DESIRED_SOURCES[@]}" -gt 0 ]; then
             installedKeys.add(`git:${normGit(remote)}${sub.toLowerCase()}`);
           }
           if (idt.packageName) installedKeys.add(`npm:${String(idt.packageName).toLowerCase()}`);
+          if (idt.registry && idt.registry.id) {
+            const regId = String(idt.registry.id).toLowerCase();
+            installedKeys.add(`reg:${regId}`);
+            if (idt.registry.url) {
+              const host = String(idt.registry.url).replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase();
+              if (host) installedKeys.add(`reg:${host}/${regId}`);
+            }
+          }
           if (idt.owner && idt.slug) installedKeys.add(`reg:${String(idt.owner).toLowerCase()}/${String(idt.slug).toLowerCase()}`);
           if (p.path) installedKeys.add(`path:${String(p.path)}`);
         }
@@ -435,7 +443,7 @@ if [ "${#DESIRED_SOURCES[@]}" -gt 0 ]; then
           } else if (/^\//.test(src)) {
             key = `path:${src}`;
           } else {
-            key = `reg:${src.toLowerCase()}`;
+            key = `reg:${src.replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase()}`;
           }
           if (!installedKeys.has(key)) {
             console.log(src);
@@ -464,6 +472,14 @@ for p in installed if isinstance(installed, list) else []:
         keys.add(f"git:{norm_git(remote)}{sub_s}")
     if idt.get("packageName"):
         keys.add(f"npm:{idt['packageName'].lower()}")
+    reg = idt.get("registry") or {}
+    if reg.get("id"):
+        reg_id = str(reg["id"]).lower()
+        keys.add(f"reg:{reg_id}")
+        if reg.get("url"):
+            host = re.sub(r"^https?://", "", str(reg["url"]), flags=re.I).rstrip("/").lower()
+            if host:
+                keys.add(f"reg:{host}/{reg_id}")
     if idt.get("owner") and idt.get("slug"):
         keys.add(f"reg:{idt['owner'].lower()}/{idt['slug'].lower()}")
     if p.get("path"):
@@ -486,7 +502,7 @@ for src in desired:
     elif src.startswith("/"):
         key = f"path:{src}"
     else:
-        key = f"reg:{src.lower()}"
+        key = f"reg:{re.sub(r'^https?://', '', src, flags=re.I).rstrip('/').lower()}"
     if key not in keys:
         print(src)
 PY

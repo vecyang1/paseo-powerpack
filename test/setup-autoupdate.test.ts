@@ -119,6 +119,37 @@ process.exit(0);
     const calls3 = fs.readFileSync(callsFile, "utf8").trim().split("\n");
     assert.ok(!calls3.some((c) => c.startsWith("plugin install")));
     assert.ok(calls3.includes("plugin update --all --yes"));
+
+    // 4. Official registry plugins (installation.identity.registry.id) dedupe cleanly for both owner/slug and host/owner/slug
+    fs.writeFileSync(callsFile, "");
+    const curState = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    curState.plugins.push({
+      id: "fresh-worktrees",
+      installation: {
+        identity: {
+          kind: "npm",
+          registry: { url: "https://plugins.paseo.sh", id: "omercnet/fresh-worktrees" },
+          packageName: "@omercnet/paseo-fresh-worktrees",
+          pluginPath: ".",
+        },
+      },
+    });
+    fs.writeFileSync(stateFile, JSON.stringify(curState));
+    const onlineOut3 = execFileSync(
+      "bash",
+      [
+        SETUP_SCRIPT,
+        "--once",
+        "--plugin",
+        "omercnet/fresh-worktrees",
+        "--plugin",
+        "plugins.paseo.sh/omercnet/fresh-worktrees",
+      ],
+      { env, encoding: "utf8" },
+    );
+    assert.doesNotMatch(onlineOut3, /install ok:/);
+    const calls4 = fs.readFileSync(callsFile, "utf8").trim().split("\n");
+    assert.ok(!calls4.some((c) => c.startsWith("plugin install")), `Unexpected duplicate install: ${calls4.join(", ")}`);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
