@@ -1342,6 +1342,13 @@ export interface MinimalScheduleDomElement {
     refNode: MinimalScheduleDomElement | null,
   ): void;
   remove?(): void;
+  getBoundingClientRect?(): {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    right?: number;
+  };
   addEventListener(
     type: string,
     listener: (ev: {
@@ -1670,6 +1677,40 @@ function ensurePaseoCadenceStyles(doc: MinimalScheduleDomDocument): boolean {
   return false;
 }
 
+/**
+ * Computes the `right` pixel inset for `sidebar-project-timestamp-<viewKey>`.
+ *
+ * Paseo 0.21+ renders a persistent trailing collapse chevron (`[data-testid="sidebar-group-chevron"]`)
+ * on the right edge of `sidebar-project-row-*` alongside a hover-revealed `+` button to its left.
+ * Placing the badge at a hardcoded `right: 10px` paints it directly on top of that chevron; when a
+ * trailing chevron is present, shift the badge to its left (inside the unhovered `+` slot).
+ */
+export function computeSidebarProjectTimestampRightPx(
+  projRow: MinimalScheduleDomElement,
+): number {
+  const trailingChevron = projRow.querySelector<MinimalScheduleDomElement>(
+    '[data-testid="sidebar-group-chevron"]',
+  );
+  if (!trailingChevron) {
+    return 10;
+  }
+  const rowRect = projRow.getBoundingClientRect?.();
+  const chevRect = trailingChevron.getBoundingClientRect?.();
+  if (
+    rowRect &&
+    chevRect &&
+    rowRect.width > 0 &&
+    chevRect.width > 0
+  ) {
+    const rowRight =
+      typeof rowRect.right === "number" ? rowRect.right : rowRect.left + rowRect.width;
+    if (rowRight >= chevRect.left) {
+      return Math.max(28, Math.ceil(rowRight - chevRect.left + 4));
+    }
+  }
+  return 30;
+}
+
 export function decorateSchedulesDomOnDocument(
   doc: MinimalScheduleDomDocument,
   options: DecorateSchedulesDomOptions,
@@ -1724,7 +1765,8 @@ export function decorateSchedulesDomOnDocument(
           projRow.appendChild(tsBadge);
           domWrites += 1;
         }
-        const projSig = `${themeKey}:${minuteBucket}:${ageText}`;
+        const rightOffsetPx = computeSidebarProjectTimestampRightPx(projRow);
+        const projSig = `${themeKey}:${minuteBucket}:${ageText}:${rightOffsetPx}`;
         if (tsBadge.getAttribute("data-finder-proj-ts-sig") !== projSig) {
           tsBadge.setAttribute("data-finder-proj-ts-sig", projSig);
           if (setTextContentIfChanged(tsBadge, ageText)) {
@@ -1735,7 +1777,7 @@ export function decorateSchedulesDomOnDocument(
             : ageText;
           Object.assign(tsBadge.style, {
             position: "absolute",
-            right: "10px",
+            right: `${rightOffsetPx}px`,
             top: "50%",
             transform: "translateY(-50%)",
             fontSize: "12px",
