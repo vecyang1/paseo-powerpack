@@ -1,10 +1,11 @@
-import { settingsRpc } from "@getpaseo/plugin";
+import { type PluginText, settingsRpc } from "@getpaseo/plugin";
 import {
   type PluginButtonRegistration,
   type PluginClientContext,
   getPaseoClient,
 } from "@getpaseo/plugin/client";
 import { copyText } from "@getpaseo/plugin/client/ui";
+import { Dimensions, Platform } from "react-native";
 import {
   type InlineRenameShortcutPreset,
   type OpenerTarget,
@@ -83,6 +84,19 @@ import {
   WorkspaceFinderPanel,
   WorkspaceFinderPopover,
 } from "./client/workspace-finder";
+import {
+  getWorkspaceLabelsHeaderButtonMode,
+  setWorkspaceLabelsHeaderButtonMode,
+  subscribeWorkspaceAssignedLabels,
+  subscribeWorkspaceLabelsMode,
+  updateWorkspaceLabelsHeaderButtonStatus,
+} from "./client/workspace-labels-bridge";
+import { WorkspaceLabelsPopover } from "./client/workspace-labels-popover";
+import {
+  PASEO_COMPACT_VIEWPORT_MAX_WIDTH,
+  isWorkspaceLabelsHeaderButtonMode,
+  shouldShowWorkspaceLabelsHeaderButton,
+} from "./shared/workspace-labels";
 import { SwarmWorkflowWorkspacePanel } from "./client/swarm-panel";
 import { installSwarmLiveCard } from "./client/swarm-live-card";
 import { installClaudeWorkflowCard } from "./client/claude-workflow-card";
@@ -2356,9 +2370,118 @@ export default function contribute(client: PluginClientContext) {
 
   // 7. Dynamically register Top-Right Workspace Header Button + Command Center (⌘K) Project Jump Items
   const headerButtons = new Map<string, PluginButtonRegistration>();
+  const labelButtons = new Map<string, PluginButtonRegistration<PluginText>>();
+  const labelButtonLastState = new Map<string, { count: number; visible: boolean }>();
+  const workspaceAssignedLabelCounts = new Map<string, number>();
   const forkButtons = new Map<string, PluginButtonRegistration>();
   const swarmButtons = new Map<string, PluginButtonRegistration>();
   const workspaceSwarmPresence = new Map<string, WorkspaceSwarmPresence>();
+
+  const readPlatformOS = (): string =>
+    typeof Platform?.OS === "string" && Platform.OS ? Platform.OS : "web";
+
+  const readViewportWidth = (): number | null => {
+    try {
+      const dim = Dimensions?.get?.("window");
+      if (dim && typeof dim.width === "number" && Number.isFinite(dim.width) && dim.width > 0) {
+        return dim.width;
+      }
+    } catch {
+      // Ignore unavailable Dimensions in headless tests
+    }
+    const webWin = getWebWindow() as { innerWidth?: unknown } | null;
+    if (
+      webWin &&
+      typeof webWin.innerWidth === "number" &&
+      Number.isFinite(webWin.innerWidth) &&
+      webWin.innerWidth > 0
+    ) {
+      return webWin.innerWidth;
+    }
+    return null;
+  };
+
+  const computeWorkspaceLabelsButtonVisible = (): boolean =>
+    shouldShowWorkspaceLabelsHeaderButton({
+      mode: getWorkspaceLabelsHeaderButtonMode(),
+      platformOS: readPlatformOS(),
+      viewportWidth: readViewportWidth(),
+    });
+
+  const getNormalizedAssignedLabelCount = (workspaceId: string): number => {
+    const count = workspaceAssignedLabelCounts.get(workspaceId);
+    return typeof count === "number" && Number.isInteger(count) && count > 0 ? count : 0;
+  };
+
+  const buildWorkspaceLabelsButtonTitle = (workspaceId: string) => {
+    const count = getNormalizedAssignedLabelCount(workspaceId);
+    if (count > 0) {
+      return pluginTranslations.message("plugin.labelsButtonTitleWithCount", { count });
+    }
+    return pluginTranslations.message("plugin.labelsButtonTitle");
+  };
+
+  const updateLabelButtonIfChanged = (
+    workspaceId: string,
+    reg: PluginButtonRegistration<PluginText>,
+    visibleOverride?: boolean,
+  ) => {
+    const count = getNormalizedAssignedLabelCount(workspaceId);
+    const visible = visibleOverride ?? computeWorkspaceLabelsButtonVisible();
+    const prev = labelButtonLastState.get(workspaceId);
+    if (prev && prev.count === count && prev.visible === visible) {
+      return;
+    }
+    labelButtonLastState.set(workspaceId, { count, visible });
+    reg.update({
+      title: buildWorkspaceLabelsButtonTitle(workspaceId),
+      visible,
+    });
+  };
+
+  const countUniqueAssignedLabels = (labels: readonly unknown[]): number => {
+    const seen = new Set<string>();
+    labels.forEach((raw) => {
+      if (typeof raw !== "string") return;
+      const clean = raw.trim().toLowerCase();
+      if (clean) seen.add(clean);
+    });
+    return seen.size;
+  };
+
+  const syncWorkspaceLabelsBridgeStatus = (): boolean => {
+    const mode = getWorkspaceLabelsHeaderButtonMode();
+    const platformOS = readPlatformOS();
+    const viewportWidth = readViewportWidth();
+    const compactViewport =
+      platformOS !== "web" ||
+      (typeof viewportWidth === "number" &&
+        Number.isFinite(viewportWidth) &&
+        viewportWidth < PASEO_COMPACT_VIEWPORT_MAX_WIDTH);
+    const visible = shouldShowWorkspaceLabelsHeaderButton({
+      mode,
+      platformOS,
+      viewportWidth,
+    });
+    updateWorkspaceLabelsHeaderButtonStatus({
+      mode,
+      platformOS,
+      viewportWidth,
+      compactViewport,
+      visible,
+      registeredCount: labelButtons.size,
+      lastSyncedAt: new Date().toISOString(),
+    });
+    return visible;
+  };
+
+  const syncAllLabelButtons = () => {
+    if (lifetime.signal.aborted) return;
+    const visible = syncWorkspaceLabelsBridgeStatus();
+    Array.from(labelButtons.entries()).forEach(([workspaceId, reg]) => {
+      updateLabelButtonIfChanged(workspaceId, reg, visible);
+    });
+  };
 
   const updateSwarmHeaderButton = (workspaceId: string) => {
     const reg = swarmButtons.get(workspaceId);
@@ -2574,13 +2697,22 @@ export default function contribute(client: PluginClientContext) {
   const unregisterWorkspaceHeader = (workspaceId: string) => {
     headerButtons.get(workspaceId)?.remove();
     headerButtons.delete(workspaceId);
+    labelButtons.get(workspaceId)?.remove();
+    labelButtons.delete(workspaceId);
+    labelButtonLastState.delete(workspaceId);
+    workspaceAssignedLabelCounts.delete(workspaceId);
     forkButtons.get(workspaceId)?.remove();
     forkButtons.delete(workspaceId);
     swarmButtons.get(workspaceId)?.remove();
     swarmButtons.delete(workspaceId);
+    syncWorkspaceLabelsBridgeStatus();
   };
 
-  const registerWorkspaceHeader = (workspace: { id: string; archivingAt?: string | null }) => {
+  const registerWorkspaceHeader = (workspace: {
+    id: string;
+    archivingAt?: string | null;
+    labels?: readonly string[] | null;
+  }) => {
     if (lifetime.signal.aborted) return;
     const workspaceId = workspace.id;
     if (!workspaceId) return;
@@ -2589,12 +2721,51 @@ export default function contribute(client: PluginClientContext) {
       return;
     }
     lastKnownWorkspaceId = workspaceId;
+
+    if (Array.isArray(workspace.labels)) {
+      workspaceAssignedLabelCounts.set(
+        workspaceId,
+        countUniqueAssignedLabels(workspace.labels),
+      );
+    }
+
+    const existingLabelBtn = labelButtons.get(workspaceId);
+    if (existingLabelBtn) {
+      updateLabelButtonIfChanged(workspaceId, existingLabelBtn);
+    }
+
     if (
       headerButtons.has(workspaceId) &&
+      labelButtons.has(workspaceId) &&
       forkButtons.has(workspaceId) &&
       swarmButtons.has(workspaceId)
     ) {
       return;
+    }
+    if (!labelButtons.has(workspaceId)) {
+      const initialCount = getNormalizedAssignedLabelCount(workspaceId);
+      const initialVisible = computeWorkspaceLabelsButtonVisible();
+      labelButtons.set(
+        workspaceId,
+        client.addHeaderButton({
+          id: "workspace-labels-btn",
+          workspaceId,
+          button: {
+            title: buildWorkspaceLabelsButtonTitle(workspaceId),
+            icon: "Tag",
+            visible: initialVisible,
+            behavior: {
+              kind: "popover",
+              Content: WorkspaceLabelsPopover,
+            },
+          },
+        }),
+      );
+      labelButtonLastState.set(workspaceId, {
+        count: initialCount,
+        visible: initialVisible,
+      });
+      syncWorkspaceLabelsBridgeStatus();
     }
     if (!swarmButtons.has(workspaceId)) {
       const existingSwarm = workspaceSwarmPresence.get(workspaceId);
@@ -2729,6 +2900,111 @@ export default function contribute(client: PluginClientContext) {
       return undefined;
     })
     .catch(() => {});
+
+  // Top-level host settings bootstrap (outside startDomWriters) so iOS/Android mobile
+  // clients receive workspaceLabelsHeaderButtonMode even without a DOM window.
+  syncWorkspaceLabelsBridgeStatus();
+  void client
+    .rpc(settingsRpc(pluginSettings.id).read, {})
+    .then((res) => {
+      if (lifetime.signal.aborted || res.status !== "ready") return;
+      const rawMode = (res.values as Record<string, unknown>).workspaceLabelsHeaderButtonMode;
+      if (isWorkspaceLabelsHeaderButtonMode(rawMode)) {
+        setWorkspaceLabelsHeaderButtonMode(rawMode, "host_settings", { onlyIfDefault: true });
+      } else {
+        syncWorkspaceLabelsBridgeStatus();
+      }
+    })
+    .catch(() => {
+      if (!lifetime.signal.aborted) {
+        syncWorkspaceLabelsBridgeStatus();
+      }
+    });
+
+  const unsubscribeLabelsMode = subscribeWorkspaceLabelsMode(() => {
+    syncAllLabelButtons();
+  });
+
+  const onDimensionsChange = () => {
+    syncAllLabelButtons();
+  };
+  let dimensionsCleanup: (() => void) | null = null;
+  try {
+    if (typeof Dimensions?.addEventListener === "function") {
+      const sub = Dimensions.addEventListener("change", onDimensionsChange) as unknown;
+      dimensionsCleanup = () => {
+        try {
+          if (typeof sub === "function") {
+            (sub as () => void)();
+          } else if (sub && typeof (sub as { remove?: unknown }).remove === "function") {
+            (sub as { remove: () => void }).remove();
+          } else if (
+            typeof (Dimensions as unknown as { removeEventListener?: unknown })
+              .removeEventListener === "function"
+          ) {
+            (
+              Dimensions as unknown as {
+                removeEventListener: (type: string, listener: () => void) => void;
+              }
+            ).removeEventListener("change", onDimensionsChange);
+          }
+        } catch {
+          // Ignore Dimensions listener cleanup errors
+        }
+      };
+    } else {
+      const webWin = getWebWindow() as {
+        addEventListener?: (type: string, listener: () => void) => void;
+        removeEventListener?: (type: string, listener: () => void) => void;
+      } | null;
+      if (webWin && typeof webWin.addEventListener === "function") {
+        webWin.addEventListener("resize", onDimensionsChange);
+        dimensionsCleanup = () => {
+          try {
+            webWin.removeEventListener?.("resize", onDimensionsChange);
+          } catch {
+            // Ignore resize listener cleanup errors
+          }
+        };
+      }
+    }
+  } catch {
+    // Ignore Dimensions listener registration errors
+  }
+
+  const unsubscribeAssignedLabels = subscribeWorkspaceAssignedLabels((payload) => {
+    if (lifetime.signal.aborted) return;
+    const count = countUniqueAssignedLabels(payload.assignedLabels);
+    const cleanTarget = normalizeWorkspaceIdClean(payload.workspaceId);
+
+    const matchedIds: string[] = [];
+    if (payload.workspaceId && labelButtons.has(payload.workspaceId)) {
+      matchedIds.push(payload.workspaceId);
+    } else if (cleanTarget) {
+      Array.from(labelButtons.keys()).forEach((wsId) => {
+        if (normalizeWorkspaceIdClean(wsId) === cleanTarget) {
+          matchedIds.push(wsId);
+        }
+      });
+    }
+
+    if (matchedIds.length > 0) {
+      matchedIds.forEach((wsId) => {
+        workspaceAssignedLabelCounts.set(wsId, count);
+        const reg = labelButtons.get(wsId);
+        if (reg) {
+          updateLabelButtonIfChanged(wsId, reg);
+        }
+      });
+    } else if (payload.workspaceId) {
+      workspaceAssignedLabelCounts.set(payload.workspaceId, count);
+    }
+
+    const webWin = getWebWindow();
+    if (webWin) {
+      notifyHeaderLabelsUpdated(payload, webWin);
+    }
+  });
 
   // Host-scoped Swarm presence subscription & initial scan (drives official `client.addHeaderButton`).
   const unsubscribeSwarmPresence = subscribeWorkspaceSwarmPresence((presence) => {
@@ -3289,6 +3565,13 @@ export default function contribute(client: PluginClientContext) {
                 ? v.showWorkspaceLabelsInHeader
                 : undefined,
           });
+          if (isWorkspaceLabelsHeaderButtonMode(v.workspaceLabelsHeaderButtonMode)) {
+            setWorkspaceLabelsHeaderButtonMode(
+              v.workspaceLabelsHeaderButtonMode,
+              "host_settings",
+              { onlyIfDefault: true },
+            );
+          }
           syncProjectPickerShortcutPrefs({
             enabled: typeof v.enableProjectPickerShortcut === "boolean" ? v.enableProjectPickerShortcut : undefined,
             preset:
@@ -4975,11 +5258,22 @@ export default function contribute(client: PluginClientContext) {
       clearWindowFallbackRecordForOwner(webWin as Window | null, ownFallbackId);
     }
     unsubscribeSwarmPresence();
+    unsubscribeLabelsMode();
+    unsubscribeAssignedLabels();
+    dimensionsCleanup?.();
+    dimensionsCleanup = null;
     uninstallSwarmLiveCard();
     registerNativeMediaAudioBridge(null);
     uninstallClaudeWorkflowCard();
     for (const btn of headerButtons.values()) btn.remove();
     headerButtons.clear();
+    Array.from(labelButtons.values()).forEach((btn) => {
+      btn.remove();
+    });
+    labelButtons.clear();
+    labelButtonLastState.clear();
+    workspaceAssignedLabelCounts.clear();
+    syncWorkspaceLabelsBridgeStatus();
     for (const btn of forkButtons.values()) btn.remove();
     forkButtons.clear();
     for (const btn of swarmButtons.values()) btn.remove();

@@ -1,5 +1,14 @@
 # Changelog — Paseo Powerpack (`file-inspector-finder`)
 
+## [1.10.2] - 2026-12-17
+
+### Added
+- **Workspace actions Labels popover for mobile and narrow viewports**: Added a dedicated `Labels` header button (`workspace-labels-btn`) with dynamic localized count titles, 10-color identity palette, unified search-and-create input, 44pt touch targets, serialized per-workspace optimistic updates without closing the sheet on multi-select, and safe `Manage` mode with inline two-step delete confirmation.
+- **Visibility controls and live inspection in Settings**: Added `workspaceLabelsHeaderButtonMode` (`Mobile and narrow viewports`, `All platforms`, `Off`), live runtime status telemetry (platform, viewport width, active mode, source, visibility, registered workspace count), real `Inspect labels` probe, and `Restore default` recovery.
+
+### Fixed
+- **Narrow viewport overflow in `WorkspaceFinderPopover`**: Removed the desktop `420px` minimum width on compact layouts and unified embedded label management onto the shared `WorkspaceLabelsSection` component with clamped scroll height.
+
 ## 2026-12-17 — Local-Host Priority in Same-Version Leader Election & Multi-Device Sync (`v1.10.1`)
 
 ### Fixed

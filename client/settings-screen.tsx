@@ -33,6 +33,7 @@ import {
   type ProjectPickerShortcutPreset,
   type QuickJumpAction,
   type SidebarGroupingPreset,
+  type WorkspaceLabelsHeaderButtonMode,
   VOICE_STT_PRESETS,
   diagnosePathRpc,
   importFolderWorkspaceRpc,
@@ -54,6 +55,12 @@ import {
   inspectSystemPromptRpc,
 } from "../shared/contracts";
 import { isChineseLocale, pluginTranslations } from "./i18n";
+import {
+  type WorkspaceLabelsHeaderButtonStatus,
+  getWorkspaceLabelsHeaderButtonStatus,
+  setWorkspaceLabelsHeaderButtonMode,
+  subscribeWorkspaceLabelsStatus,
+} from "./workspace-labels-bridge";
 import {
   FLAP_LEDGER_DISPLAY_PATH,
   MONITORED_FLAP_SURFACES,
@@ -357,6 +364,17 @@ export function FinderPluginSettingsScreen({ theme, layout }: PluginSurfaceProps
   const [markDoneTestResult, setMarkDoneTestResult] = useState<string | null>(null);
   const [deleteArchiveTestResult, setDeleteArchiveTestResult] = useState<string | null>(null);
   const [labelsBarTestResult, setLabelsBarTestResult] = useState<string | null>(null);
+  const [labelsButtonStatus, setLabelsButtonStatus] = useState<WorkspaceLabelsHeaderButtonStatus>(
+    () => getWorkspaceLabelsHeaderButtonStatus(),
+  );
+  const [labelsInspectSummary, setLabelsInspectSummary] = useState<string | null>(null);
+  const [labelsInspecting, setLabelsInspecting] = useState(false);
+  const lastSyncedLabelsModeRevisionRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setLabelsButtonStatus(getWorkspaceLabelsHeaderButtonStatus());
+    return subscribeWorkspaceLabelsStatus(setLabelsButtonStatus);
+  }, []);
   const [threadNavTestResult, setThreadNavTestResult] = useState<string | null>(null);
   const [threadHistorySnapshot, setThreadHistorySnapshot] =
     useState<ThreadHistoryStatusSnapshot>(() => getThreadHistoryStatus());
@@ -915,6 +933,17 @@ export function FinderPluginSettingsScreen({ theme, layout }: PluginSurfaceProps
         enabled: settings.values.showWorkspaceLabelsInHeader ?? true,
       });
       setHeaderLabelsStatus(getHeaderLabelsStatus());
+      if (
+        !settings.saving &&
+        lastSyncedLabelsModeRevisionRef.current !== settings.revision
+      ) {
+        lastSyncedLabelsModeRevisionRef.current = settings.revision;
+        setWorkspaceLabelsHeaderButtonMode(
+          settings.values.workspaceLabelsHeaderButtonMode ?? "mobile_compact",
+          "host_settings",
+        );
+        setLabelsButtonStatus(getWorkspaceLabelsHeaderButtonStatus());
+      }
       syncScheduleRunsPreferences(
         {
           enabled: settings.values.enableScheduleRunsInspector,
@@ -1942,6 +1971,136 @@ export function FinderPluginSettingsScreen({ theme, layout }: PluginSurfaceProps
                 setHeaderLabelsSelfTest(res);
                 setHeaderLabelsStatus(getHeaderLabelsStatus());
                 toast.show(res.summary);
+              }}
+            />
+          )}
+
+          <SettingsSelect
+            label={t("settings.labelsHeaderButtonModeLabel")}
+            hint={t("settings.labelsHeaderButtonModeHint")}
+            value={values.workspaceLabelsHeaderButtonMode ?? "mobile_compact"}
+            options={[
+              {
+                label: t("settings.optLabelsButtonMobileCompact"),
+                value: "mobile_compact",
+              },
+              {
+                label: t("settings.optLabelsButtonAllPlatforms"),
+                value: "all_platforms",
+              },
+              {
+                label: t("settings.optLabelsButtonOff"),
+                value: "off",
+              },
+            ]}
+            onValueChange={(next) => {
+              const previousMode = values.workspaceLabelsHeaderButtonMode ?? "mobile_compact";
+              const mode = next as WorkspaceLabelsHeaderButtonMode;
+              setWorkspaceLabelsHeaderButtonMode(mode, "user_update");
+              setLabelsButtonStatus(getWorkspaceLabelsHeaderButtonStatus());
+              void save({ ...values, workspaceLabelsHeaderButtonMode: mode }, revision).then(
+                (saved) => {
+                  if (!saved) {
+                    setWorkspaceLabelsHeaderButtonMode(previousMode, "host_settings");
+                    setLabelsButtonStatus(getWorkspaceLabelsHeaderButtonStatus());
+                  }
+                },
+              );
+            }}
+          />
+
+          <SettingsAction
+            label={t("settings.labelsHeaderButtonStatusLabel")}
+            hint={(() => {
+              const st = labelsButtonStatus;
+              const modeLabel =
+                st.mode === "all_platforms"
+                  ? t("settings.optLabelsButtonAllPlatforms")
+                  : st.mode === "off"
+                    ? t("settings.optLabelsButtonOff")
+                    : t("settings.optLabelsButtonMobileCompact");
+              const visibleLabel = st.visible
+                ? t("settings.labelsHeaderButtonVisibleOn")
+                : t("settings.labelsHeaderButtonVisibleOff");
+              const sourceLabel =
+                st.source === "host_settings"
+                  ? t("settings.labelsHeaderButtonSourceHost")
+                  : st.source === "user_update"
+                    ? t("settings.labelsHeaderButtonSourceUser")
+                    : t("settings.labelsHeaderButtonSourceDefault");
+              const widthText =
+                typeof st.viewportWidth === "number" ? `${Math.round(st.viewportWidth)}px` : "-";
+              const baseLine = t("settings.labelsHeaderButtonStatusLine", {
+                platform: st.platformOS,
+                viewport: widthText,
+                mode: modeLabel,
+                source: sourceLabel,
+                visibility: visibleLabel,
+                count: st.registeredCount,
+              });
+              return labelsInspectSummary ? `${baseLine} · ${labelsInspectSummary}` : baseLine;
+            })()}
+            actionLabel={t("settings.labelsHeaderButtonInspectBtn")}
+            disabled={labelsInspecting}
+            onPress={() => {
+              setLabelsInspecting(true);
+              void manageLabels({ action: "inspect" })
+                .then((res) => {
+                  setLabelsButtonStatus(getWorkspaceLabelsHeaderButtonStatus());
+                  if (!res.ok) {
+                    const errSummary = t("settings.labelsHeaderButtonInspectError", {
+                      message: res.message || t("labels.loadFailed"),
+                    });
+                    setLabelsInspectSummary(errSummary);
+                    toast.error(errSummary);
+                    return;
+                  }
+                  const summary = t("settings.labelsHeaderButtonInspectLive", {
+                    workspace: res.workspaceTitle || res.workspaceId,
+                    assigned: res.assignedLabels.length,
+                    catalog: res.catalog.length,
+                    durationMs: res.durationMs,
+                  });
+                  setLabelsInspectSummary(summary);
+                  toast.show(summary, { variant: "success" });
+                })
+                .catch((err) => {
+                  const errSummary = t("settings.labelsHeaderButtonInspectError", {
+                    message: err instanceof Error ? err.message : String(err),
+                  });
+                  setLabelsInspectSummary(errSummary);
+                  toast.error(errSummary);
+                })
+                .finally(() => {
+                  setLabelsInspecting(false);
+                });
+            }}
+          />
+
+          {(values.workspaceLabelsHeaderButtonMode ?? "mobile_compact") !== "mobile_compact" && (
+            <SettingsAction
+              label={t("settings.labelsHeaderButtonResetLabel")}
+              hint={t("settings.labelsHeaderButtonResetHint")}
+              actionLabel={t("settings.labelsHeaderButtonResetBtn")}
+              onPress={() => {
+                const previousMode = values.workspaceLabelsHeaderButtonMode ?? "mobile_compact";
+                setWorkspaceLabelsHeaderButtonMode("mobile_compact", "user_update");
+                setLabelsButtonStatus(getWorkspaceLabelsHeaderButtonStatus());
+                void (async () => {
+                  const saved = await save(
+                    { ...values, workspaceLabelsHeaderButtonMode: "mobile_compact" },
+                    revision,
+                  );
+                  if (saved) {
+                    toast.show(t("settings.labelsHeaderButtonRestoredToast"), {
+                      variant: "success",
+                    });
+                  } else {
+                    setWorkspaceLabelsHeaderButtonMode(previousMode, "host_settings");
+                    setLabelsButtonStatus(getWorkspaceLabelsHeaderButtonStatus());
+                    toast.error(t("settings.labelsHeaderButtonResetFailedToast"));
+                  }
+                })();
               }}
             />
           )}

@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 export async function resolve(specifier, context, nextResolve) {
   if (specifier === "react-native") {
     const stub =
-      'export const Platform = { OS: "web" }; export const Text = "Text"; export const View = "View"; export const Pressable = "Pressable";';
+      'export const Platform = { OS: "web" }; export const Dimensions = { get: () => ({ width: 1280, height: 800, scale: 1, fontScale: 1 }), addEventListener: () => ({ remove() {} }) }; export const ActivityIndicator = "ActivityIndicator"; export const Text = "Text"; export const View = "View"; export const Pressable = "Pressable";';
     return {
       shortCircuit: true,
       url: "data:text/javascript;base64," + Buffer.from(stub).toString("base64"),

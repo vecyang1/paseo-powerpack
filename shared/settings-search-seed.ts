@@ -853,6 +853,15 @@ export const SETTINGS_SEARCH_SEED: SettingsSearchSeed = {
           "group": "Behavior & Native Integration"
         },
         {
+          "title": "Labels button in Workspace actions",
+          "hint": "Choose when the native Labels sheet appears in the top-right Workspace actions menu.",
+          "group": "Behavior & Native Integration"
+        },
+        {
+          "title": "Labels menu entry status",
+          "group": "Behavior & Native Integration"
+        },
+        {
           "title": "Enable thread jump shortcuts (Cmd+; / Cmd+')",
           "hint": "Press Cmd+; (Ctrl+;) for previous thread and Cmd+' (Ctrl+') for next thread across sidebar workspaces. Protected while typing in text inputs or code editors.",
           "group": "Behavior & Native Integration"
