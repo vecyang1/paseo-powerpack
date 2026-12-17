@@ -1,5 +1,14 @@
 # Changelog — Paseo Powerpack (`file-inspector-finder`)
 
+## [1.10.3] - 2026-12-17
+
+### Added
+- **Workspace actions Pin / Unpin action for mobile and narrow viewports**: Added a one-tap `Pin workspace` / `Unpin workspace` header action (`workspace-pin-btn`) with dynamic `Pin` / `PinOff` Lucide icons, live `pinnedAt` subscription sync, per-workspace in-flight double-tap guard, cross-platform `/pin [on | off | toggle]` slash command, and Command Center `Pin or Unpin Current Workspace` item.
+- **Visibility controls and live probe in Settings**: Added `workspacePinHeaderButtonMode` (`Mobile and narrow viewports`, `All platforms`, `Off`), live runtime status telemetry (platform, viewport width, active mode, source, visibility, registered and pinned workspace counts), real `Probe pin status` (`dryRun`) action, and `Restore default` recovery.
+
+### Fixed
+- **Truthful server fallback for `finder.toggle_workspace_pin`**: `handleToggleWorkspacePin` now prefers the official `paseo.workspaces.ref(id).setPinned()` SDK handle, walks paginated workspace lists when resolving current `pinnedAt`, and returns `ok: false` with the underlying error instead of faking success when no transport succeeds.
+
 ## [1.10.2] - 2026-12-17
 
 ### Added

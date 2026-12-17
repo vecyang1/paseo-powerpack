@@ -97,6 +97,20 @@ import {
   isWorkspaceLabelsHeaderButtonMode,
   shouldShowWorkspaceLabelsHeaderButton,
 } from "./shared/workspace-labels";
+import {
+  getWorkspacePinHeaderButtonMode,
+  setWorkspacePinHeaderButtonMode,
+  subscribeWorkspacePinMode,
+  updateWorkspacePinHeaderButtonStatus,
+} from "./client/workspace-pin-bridge";
+import {
+  createWorkspacePinInFlightGuard,
+  isWorkspacePinHeaderButtonMode,
+  isWorkspacePinnedValue,
+  parsePinSlashArgument,
+  resolveWorkspacePinButtonPresentation,
+  shouldShowWorkspacePinHeaderButton,
+} from "./shared/workspace-pin";
 import { SwarmWorkflowWorkspacePanel } from "./client/swarm-panel";
 import { installSwarmLiveCard } from "./client/swarm-live-card";
 import { installClaudeWorkflowCard } from "./client/claude-workflow-card";
@@ -2370,6 +2384,13 @@ export default function contribute(client: PluginClientContext) {
 
   // 7. Dynamically register Top-Right Workspace Header Button + Command Center (⌘K) Project Jump Items
   const headerButtons = new Map<string, PluginButtonRegistration>();
+  const pinButtons = new Map<string, PluginButtonRegistration<PluginText>>();
+  const pinButtonLastState = new Map<
+    string,
+    { pinned: boolean; visible: boolean; pending: boolean }
+  >();
+  const workspacePinnedById = new Map<string, boolean>();
+  const workspacePinInFlight = createWorkspacePinInFlightGuard();
   const labelButtons = new Map<string, PluginButtonRegistration<PluginText>>();
   const labelButtonLastState = new Map<string, { count: number; visible: boolean }>();
   const workspaceAssignedLabelCounts = new Map<string, number>();
@@ -2481,6 +2502,145 @@ export default function contribute(client: PluginClientContext) {
     Array.from(labelButtons.entries()).forEach(([workspaceId, reg]) => {
       updateLabelButtonIfChanged(workspaceId, reg, visible);
     });
+  };
+
+  const computeWorkspacePinButtonVisible = (): boolean =>
+    shouldShowWorkspacePinHeaderButton({
+      mode: getWorkspacePinHeaderButtonMode(),
+      platformOS: readPlatformOS(),
+      viewportWidth: readViewportWidth(),
+    });
+
+  const countPinnedWorkspaces = (): number => {
+    let total = 0;
+    workspacePinnedById.forEach((isPinned) => {
+      if (isPinned) total += 1;
+    });
+    return total;
+  };
+
+  const syncWorkspacePinBridgeStatus = (lastActionSummary?: string | null): boolean => {
+    const mode = getWorkspacePinHeaderButtonMode();
+    const platformOS = readPlatformOS();
+    const viewportWidth = readViewportWidth();
+    const compactViewport =
+      platformOS !== "web" ||
+      (typeof viewportWidth === "number" &&
+        Number.isFinite(viewportWidth) &&
+        viewportWidth < PASEO_COMPACT_VIEWPORT_MAX_WIDTH);
+    const visible = shouldShowWorkspacePinHeaderButton({
+      mode,
+      platformOS,
+      viewportWidth,
+    });
+    updateWorkspacePinHeaderButtonStatus({
+      mode,
+      platformOS,
+      viewportWidth,
+      compactViewport,
+      visible,
+      registeredCount: pinButtons.size,
+      pinnedCount: countPinnedWorkspaces(),
+      lastSyncedAt: new Date().toISOString(),
+      ...(lastActionSummary !== undefined ? { lastActionSummary } : {}),
+    });
+    return visible;
+  };
+
+  const updatePinButtonIfChanged = (
+    workspaceId: string,
+    reg: PluginButtonRegistration<PluginText>,
+    visibleOverride?: boolean,
+  ) => {
+    const pinned = Boolean(workspacePinnedById.get(workspaceId));
+    const pending = workspacePinInFlight.isInFlight(workspaceId);
+    const visible = visibleOverride ?? computeWorkspacePinButtonVisible();
+    const prev = pinButtonLastState.get(workspaceId);
+    if (
+      prev &&
+      prev.pinned === pinned &&
+      prev.visible === visible &&
+      prev.pending === pending
+    ) {
+      return;
+    }
+    pinButtonLastState.set(workspaceId, { pinned, visible, pending });
+    const presentation = resolveWorkspacePinButtonPresentation({ pinned, pending });
+    reg.update({
+      title: pluginTranslations.message(presentation.titleKey),
+      icon: presentation.icon,
+      visible,
+      disabled: presentation.disabled,
+    });
+  };
+
+  const syncAllPinButtons = () => {
+    if (lifetime.signal.aborted) return;
+    const visible = syncWorkspacePinBridgeStatus();
+    Array.from(pinButtons.entries()).forEach(([workspaceId, reg]) => {
+      updatePinButtonIfChanged(workspaceId, reg, visible);
+    });
+  };
+
+  const toggleWorkspacePinFromHeader = async (
+    workspaceId: string,
+    explicitPinned?: boolean,
+  ): Promise<void> => {
+    const cleanId = workspaceId.trim();
+    if (!cleanId || lifetime.signal.aborted) return;
+    if (!workspacePinInFlight.tryAcquire(cleanId)) return;
+
+    const currentPinned = Boolean(workspacePinnedById.get(cleanId));
+    const nextPinned =
+      typeof explicitPinned === "boolean" ? explicitPinned : !currentPinned;
+    const existingBtn = pinButtons.get(cleanId);
+    if (existingBtn) {
+      updatePinButtonIfChanged(cleanId, existingBtn);
+    }
+
+    try {
+      const res = await ownerSaver.savePin({
+        workspaceId: cleanId,
+        pinned: nextPinned,
+      });
+      if (lifetime.signal.aborted) return;
+      const webWin = getWebWindow();
+      if (res.ok) {
+        workspacePinnedById.set(cleanId, res.pinned);
+        const summary = res.pinned ? `Pinned ${cleanId}` : `Unpinned ${cleanId}`;
+        syncWorkspacePinBridgeStatus(summary);
+        if (webWin?.document) {
+          showFinderNoticeToast(
+            webWin.document,
+            webWin,
+            res.pinned ? "Pinned workspace" : "Unpinned workspace",
+            false,
+          );
+        }
+      } else {
+        const errMsg = res.message || "Failed to update workspace pin";
+        syncWorkspacePinBridgeStatus(`Error: ${errMsg}`);
+        if (webWin?.document) {
+          showFinderNoticeToast(webWin.document, webWin, errMsg, true);
+        }
+      }
+    } catch (err) {
+      if (lifetime.signal.aborted) return;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      syncWorkspacePinBridgeStatus(`Error: ${errMsg}`);
+      const webWin = getWebWindow();
+      if (webWin?.document) {
+        showFinderNoticeToast(webWin.document, webWin, errMsg, true);
+      }
+    } finally {
+      workspacePinInFlight.release(cleanId);
+      if (!lifetime.signal.aborted) {
+        const latestBtn = pinButtons.get(cleanId);
+        if (latestBtn) {
+          updatePinButtonIfChanged(cleanId, latestBtn);
+        }
+      }
+    }
   };
 
   const updateSwarmHeaderButton = (workspaceId: string) => {
@@ -2697,6 +2857,11 @@ export default function contribute(client: PluginClientContext) {
   const unregisterWorkspaceHeader = (workspaceId: string) => {
     headerButtons.get(workspaceId)?.remove();
     headerButtons.delete(workspaceId);
+    pinButtons.get(workspaceId)?.remove();
+    pinButtons.delete(workspaceId);
+    pinButtonLastState.delete(workspaceId);
+    workspacePinnedById.delete(workspaceId);
+    workspacePinInFlight.release(workspaceId);
     labelButtons.get(workspaceId)?.remove();
     labelButtons.delete(workspaceId);
     labelButtonLastState.delete(workspaceId);
@@ -2705,6 +2870,7 @@ export default function contribute(client: PluginClientContext) {
     forkButtons.delete(workspaceId);
     swarmButtons.get(workspaceId)?.remove();
     swarmButtons.delete(workspaceId);
+    syncWorkspacePinBridgeStatus();
     syncWorkspaceLabelsBridgeStatus();
   };
 
@@ -2712,6 +2878,7 @@ export default function contribute(client: PluginClientContext) {
     id: string;
     archivingAt?: string | null;
     labels?: readonly string[] | null;
+    pinnedAt?: string | number | null;
   }) => {
     if (lifetime.signal.aborted) return;
     const workspaceId = workspace.id;
@@ -2722,11 +2889,25 @@ export default function contribute(client: PluginClientContext) {
     }
     lastKnownWorkspaceId = workspaceId;
 
+    if ("pinnedAt" in workspace && workspace.pinnedAt !== undefined) {
+      const nextPinned = isWorkspacePinnedValue(workspace.pinnedAt);
+      const prevPinned = workspacePinnedById.get(workspaceId);
+      workspacePinnedById.set(workspaceId, nextPinned);
+      if (prevPinned !== nextPinned) {
+        syncWorkspacePinBridgeStatus();
+      }
+    }
+
     if (Array.isArray(workspace.labels)) {
       workspaceAssignedLabelCounts.set(
         workspaceId,
         countUniqueAssignedLabels(workspace.labels),
       );
+    }
+
+    const existingPinBtn = pinButtons.get(workspaceId);
+    if (existingPinBtn) {
+      updatePinButtonIfChanged(workspaceId, existingPinBtn);
     }
 
     const existingLabelBtn = labelButtons.get(workspaceId);
@@ -2736,11 +2917,44 @@ export default function contribute(client: PluginClientContext) {
 
     if (
       headerButtons.has(workspaceId) &&
+      pinButtons.has(workspaceId) &&
       labelButtons.has(workspaceId) &&
       forkButtons.has(workspaceId) &&
       swarmButtons.has(workspaceId)
     ) {
       return;
+    }
+    if (!pinButtons.has(workspaceId)) {
+      const initialPinned = Boolean(workspacePinnedById.get(workspaceId));
+      const initialPending = workspacePinInFlight.isInFlight(workspaceId);
+      const initialVisible = computeWorkspacePinButtonVisible();
+      const initialPresentation = resolveWorkspacePinButtonPresentation({
+        pinned: initialPinned,
+        pending: initialPending,
+      });
+      pinButtons.set(
+        workspaceId,
+        client.addHeaderButton({
+          id: "workspace-pin-btn",
+          workspaceId,
+          button: {
+            title: pluginTranslations.message(initialPresentation.titleKey),
+            icon: initialPresentation.icon,
+            visible: initialVisible,
+            disabled: initialPresentation.disabled,
+            behavior: {
+              kind: "action",
+              onPress: () => toggleWorkspacePinFromHeader(workspaceId),
+            },
+          },
+        }),
+      );
+      pinButtonLastState.set(workspaceId, {
+        pinned: initialPinned,
+        visible: initialVisible,
+        pending: initialPending,
+      });
+      syncWorkspacePinBridgeStatus();
     }
     if (!labelButtons.has(workspaceId)) {
       const initialCount = getNormalizedAssignedLabelCount(workspaceId);
@@ -2902,22 +3116,31 @@ export default function contribute(client: PluginClientContext) {
     .catch(() => {});
 
   // Top-level host settings bootstrap (outside startDomWriters) so iOS/Android mobile
-  // clients receive workspaceLabelsHeaderButtonMode even without a DOM window.
+  // clients receive header button visibility modes even without a DOM window.
   syncWorkspaceLabelsBridgeStatus();
+  syncWorkspacePinBridgeStatus();
   void client
     .rpc(settingsRpc(pluginSettings.id).read, {})
     .then((res) => {
       if (lifetime.signal.aborted || res.status !== "ready") return;
-      const rawMode = (res.values as Record<string, unknown>).workspaceLabelsHeaderButtonMode;
-      if (isWorkspaceLabelsHeaderButtonMode(rawMode)) {
-        setWorkspaceLabelsHeaderButtonMode(rawMode, "host_settings", { onlyIfDefault: true });
+      const valuesRec = res.values as Record<string, unknown>;
+      const rawLabelsMode = valuesRec.workspaceLabelsHeaderButtonMode;
+      if (isWorkspaceLabelsHeaderButtonMode(rawLabelsMode)) {
+        setWorkspaceLabelsHeaderButtonMode(rawLabelsMode, "host_settings", { onlyIfDefault: true });
       } else {
         syncWorkspaceLabelsBridgeStatus();
+      }
+      const rawPinMode = valuesRec.workspacePinHeaderButtonMode;
+      if (isWorkspacePinHeaderButtonMode(rawPinMode)) {
+        setWorkspacePinHeaderButtonMode(rawPinMode, "host_settings", { onlyIfDefault: true });
+      } else {
+        syncWorkspacePinBridgeStatus();
       }
     })
     .catch(() => {
       if (!lifetime.signal.aborted) {
         syncWorkspaceLabelsBridgeStatus();
+        syncWorkspacePinBridgeStatus();
       }
     });
 
@@ -2925,8 +3148,13 @@ export default function contribute(client: PluginClientContext) {
     syncAllLabelButtons();
   });
 
+  const unsubscribePinMode = subscribeWorkspacePinMode(() => {
+    syncAllPinButtons();
+  });
+
   const onDimensionsChange = () => {
     syncAllLabelButtons();
+    syncAllPinButtons();
   };
   let dimensionsCleanup: (() => void) | null = null;
   try {
@@ -3568,6 +3796,13 @@ export default function contribute(client: PluginClientContext) {
           if (isWorkspaceLabelsHeaderButtonMode(v.workspaceLabelsHeaderButtonMode)) {
             setWorkspaceLabelsHeaderButtonMode(
               v.workspaceLabelsHeaderButtonMode,
+              "host_settings",
+              { onlyIfDefault: true },
+            );
+          }
+          if (isWorkspacePinHeaderButtonMode(v.workspacePinHeaderButtonMode)) {
+            setWorkspacePinHeaderButtonMode(
+              v.workspacePinHeaderButtonMode,
               "host_settings",
               { onlyIfDefault: true },
             );
@@ -4517,6 +4752,28 @@ export default function contribute(client: PluginClientContext) {
   }
 
   client.addCommandCenterItem({
+    id: "toggle-workspace-pin",
+    title: pluginTranslations.message("commands.toggleWorkspacePin"),
+    icon: "Pin",
+    keywords: ["pin", "unpin", "top", "thread", "workspace", "置顶", "取消置顶"],
+    context: "workspace",
+    async onSelect({ workspace }) {
+      await toggleWorkspacePinFromHeader(workspace.id);
+    },
+  });
+
+  client.addSlashCommand({
+    name: "pin",
+    description: pluginTranslations.message("commands.pinSlashDescription"),
+    argumentHint: pluginTranslations.message("commands.pinSlashHint"),
+    context: "workspace",
+    async onSubmit({ workspace, args }) {
+      const explicitPinned = parsePinSlashArgument(args);
+      await toggleWorkspacePinFromHeader(workspace.id, explicitPinned);
+    },
+  });
+
+  client.addCommandCenterItem({
     id: "play-latest-media",
     title: pluginTranslations.message("commands.playLatestMedia"),
     icon: "Play",
@@ -5259,6 +5516,7 @@ export default function contribute(client: PluginClientContext) {
     }
     unsubscribeSwarmPresence();
     unsubscribeLabelsMode();
+    unsubscribePinMode();
     unsubscribeAssignedLabels();
     dimensionsCleanup?.();
     dimensionsCleanup = null;
@@ -5267,6 +5525,14 @@ export default function contribute(client: PluginClientContext) {
     uninstallClaudeWorkflowCard();
     for (const btn of headerButtons.values()) btn.remove();
     headerButtons.clear();
+    Array.from(pinButtons.values()).forEach((btn) => {
+      btn.remove();
+    });
+    pinButtons.clear();
+    pinButtonLastState.clear();
+    workspacePinnedById.clear();
+    workspacePinInFlight.clear();
+    syncWorkspacePinBridgeStatus();
     Array.from(labelButtons.values()).forEach((btn) => {
       btn.remove();
     });

@@ -1424,7 +1424,23 @@ export async function handleArchiveWorkspace(
 export async function handleToggleWorkspacePin(
   input: RpcInput<typeof toggleWorkspacePinRpc>,
   context: PluginHandlerContext,
+  options?: {
+    bridge?: {
+      setWorkspacePinned?: (
+        id: string,
+        pinned: boolean,
+      ) => Promise<{ pinnedAt?: string | number | null }>;
+      fetchWorkspaces?: (params?: {
+        limit?: number;
+        page?: { limit?: number; cursor?: string };
+      }) => Promise<{
+        entries: Array<{ id: string; name?: string; title?: string | null; pinnedAt?: unknown }>;
+        pageInfo?: { nextCursor?: string | null };
+      }>;
+    };
+  },
 ): Promise<RpcOutput<typeof toggleWorkspacePinRpc>> {
+  const startMs = Date.now();
   const workspaceId = await resolveActiveWorkspaceId(context, input.workspaceId);
   if (!workspaceId) {
     return {
@@ -1437,16 +1453,28 @@ export async function handleToggleWorkspacePin(
   }
 
   let currentlyPinned = false;
+  let currentPinnedAt: string | number | null = null;
   let workspaceTitle = workspaceId;
+  let foundEntry = false;
+  const cleanTargetId = stripWorkspaceServerPrefix(workspaceId);
   try {
     const list = await context.paseo.workspaces?.list?.();
     if (list?.entries && Array.isArray(list.entries)) {
       const entry = list.entries.find(
         (e: { id?: string; name?: string; title?: string | null; pinnedAt?: unknown }) =>
-          e.id === workspaceId,
+          stripWorkspaceServerPrefix(e.id) === cleanTargetId,
       );
       if (entry) {
-        currentlyPinned = Boolean((entry as { pinnedAt?: unknown }).pinnedAt);
+        foundEntry = true;
+        const rawPinnedAt = (entry as { pinnedAt?: unknown }).pinnedAt;
+        currentlyPinned =
+          typeof rawPinnedAt === "string"
+            ? rawPinnedAt.trim().length > 0
+            : typeof rawPinnedAt === "number" && Number.isFinite(rawPinnedAt) && rawPinnedAt > 0;
+        currentPinnedAt =
+          currentlyPinned && (typeof rawPinnedAt === "string" || typeof rawPinnedAt === "number")
+            ? rawPinnedAt
+            : null;
         workspaceTitle =
           (entry as { title?: string; name?: string }).title ||
           (entry as { name?: string }).name ||
@@ -1454,7 +1482,46 @@ export async function handleToggleWorkspacePin(
       }
     }
   } catch {
-    // ignore
+    // ignore SDK list error; fall back to bridge lookup below when needed
+  }
+
+  if (!foundEntry && (options?.bridge?.fetchWorkspaces || input.pinned === undefined || input.dryRun)) {
+    try {
+      await withLocalDaemonBridge(
+        async (bridge) => {
+          let cursor: string | null = null;
+          let guard = 0;
+          while (guard < 25) {
+            guard += 1;
+            const page = await bridge.fetchWorkspaces(
+              cursor ? { page: { limit: 200, cursor } } : { limit: 200, page: { limit: 200 } },
+            );
+            const entry = page.entries.find(
+              (w) => stripWorkspaceServerPrefix(w.id) === cleanTargetId,
+            );
+            if (entry) {
+              foundEntry = true;
+              const rawPinnedAt = (entry as { pinnedAt?: unknown }).pinnedAt;
+              currentlyPinned =
+                typeof rawPinnedAt === "string"
+                  ? rawPinnedAt.trim().length > 0
+                  : typeof rawPinnedAt === "number" && Number.isFinite(rawPinnedAt) && rawPinnedAt > 0;
+              currentPinnedAt =
+                currentlyPinned && (typeof rawPinnedAt === "string" || typeof rawPinnedAt === "number")
+                  ? rawPinnedAt
+                  : null;
+              workspaceTitle = entry.title || entry.name || workspaceId;
+              break;
+            }
+            cursor = page.pageInfo?.nextCursor ?? null;
+            if (!cursor) break;
+          }
+        },
+        options?.bridge as DaemonLabelBridge | undefined,
+      );
+    } catch {
+      // ignore fallback lookup error
+    }
   }
 
   const nextPinned = input.pinned !== undefined ? input.pinned : !currentlyPinned;
@@ -1463,14 +1530,19 @@ export async function handleToggleWorkspacePin(
     return {
       ok: true,
       workspaceId,
-      pinned: nextPinned,
-      pinnedAt: nextPinned ? Date.now() : null,
-      message: `[dryRun] Would ${nextPinned ? "pin" : "unpin"} workspace ${workspaceTitle}`,
+      pinned: currentlyPinned,
+      pinnedAt: currentPinnedAt,
+      message: `[dryRun] Workspace ${workspaceTitle} is currently ${currentlyPinned ? "pinned" : "unpinned"}; next toggle would ${nextPinned ? "pin" : "unpin"}`,
     };
   }
 
   try {
     const paseo = context.paseo as {
+      workspaces?: {
+        ref?: (id: string) => {
+          setPinned?: (pinned: boolean) => Promise<{ pinnedAt?: string | number | null } | void>;
+        };
+      };
       daemonClient?: {
         setWorkspacePinned?: (
           id: string,
@@ -1480,34 +1552,50 @@ export async function handleToggleWorkspacePin(
     };
 
     let pinnedAt: string | number | null = null;
-    if (typeof paseo.daemonClient?.setWorkspacePinned === "function") {
+    let applied = false;
+    const wsRef = paseo.workspaces?.ref?.(workspaceId);
+    if (typeof wsRef?.setPinned === "function") {
+      const res = await wsRef.setPinned(nextPinned);
+      pinnedAt =
+        res && typeof res === "object" && "pinnedAt" in res && res.pinnedAt !== undefined
+          ? (res.pinnedAt ?? null)
+          : nextPinned
+            ? new Date().toISOString()
+            : null;
+      applied = true;
+    } else if (typeof paseo.daemonClient?.setWorkspacePinned === "function") {
       const res = await paseo.daemonClient.setWorkspacePinned(workspaceId, nextPinned);
-      pinnedAt = res?.pinnedAt ?? (nextPinned ? Date.now() : null);
+      pinnedAt = res?.pinnedAt ?? (nextPinned ? new Date().toISOString() : null);
+      applied = true;
     } else {
-      try {
-        const res = await withLocalDaemonBridge(async (bridge) => {
+      const res = await withLocalDaemonBridge(
+        async (bridge) => {
           const pinBridge = bridge as unknown as {
             setWorkspacePinned?: (
               id: string,
               pinned: boolean,
             ) => Promise<{ pinnedAt?: string | number | null }>;
           };
-          if (typeof pinBridge.setWorkspacePinned === "function") {
-            return await pinBridge.setWorkspacePinned(workspaceId, nextPinned);
+          if (typeof pinBridge.setWorkspacePinned !== "function") {
+            throw new Error("Local daemon bridge does not expose setWorkspacePinned");
           }
-          return null;
-        });
-        pinnedAt = res?.pinnedAt ?? (nextPinned ? Date.now() : null);
-      } catch {
-        pinnedAt = nextPinned ? Date.now() : null;
-      }
+          return await pinBridge.setWorkspacePinned(workspaceId, nextPinned);
+        },
+        options?.bridge as DaemonLabelBridge | undefined,
+      );
+      pinnedAt = res?.pinnedAt ?? (nextPinned ? new Date().toISOString() : null);
+      applied = true;
+    }
+
+    if (!applied) {
+      throw new Error("No supported workspace pin transport is available on this host");
     }
 
     recordActionLog({
       target: "workspace-meta",
       resolvedPath: workspaceId,
       ok: true,
-      durationMs: 0,
+      durationMs: Math.max(0, Date.now() - startMs),
       message: `${nextPinned ? "Pinned" : "Unpinned"} workspace ${workspaceTitle}`,
     });
 
@@ -1522,11 +1610,18 @@ export async function handleToggleWorkspacePin(
     };
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
+    recordActionLog({
+      target: "workspace-meta",
+      resolvedPath: workspaceId,
+      ok: false,
+      durationMs: Math.max(0, Date.now() - startMs),
+      message: `Failed to ${nextPinned ? "pin" : "unpin"} workspace ${workspaceTitle}: ${errorMsg}`,
+    });
     return {
       ok: false,
       workspaceId,
       pinned: currentlyPinned,
-      pinnedAt: null,
+      pinnedAt: currentPinnedAt,
       message: `Failed to toggle pin for workspace ${workspaceId}: ${errorMsg}`,
     };
   }

@@ -34,6 +34,7 @@ import {
   type QuickJumpAction,
   type SidebarGroupingPreset,
   type WorkspaceLabelsHeaderButtonMode,
+  type WorkspacePinHeaderButtonMode,
   VOICE_STT_PRESETS,
   diagnosePathRpc,
   importFolderWorkspaceRpc,
@@ -52,6 +53,7 @@ import {
   quickJumpWorkspaceRpc,
   reconcilePaseoRecoveryRpc,
   renameWorkspaceOrAgentRpc,
+  toggleWorkspacePinRpc,
   inspectSystemPromptRpc,
 } from "../shared/contracts";
 import { isChineseLocale, pluginTranslations } from "./i18n";
@@ -61,6 +63,12 @@ import {
   setWorkspaceLabelsHeaderButtonMode,
   subscribeWorkspaceLabelsStatus,
 } from "./workspace-labels-bridge";
+import {
+  type WorkspacePinHeaderButtonStatus,
+  getWorkspacePinHeaderButtonStatus,
+  setWorkspacePinHeaderButtonMode,
+  subscribeWorkspacePinStatus,
+} from "./workspace-pin-bridge";
 import {
   FLAP_LEDGER_DISPLAY_PATH,
   MONITORED_FLAP_SURFACES,
@@ -329,6 +337,7 @@ export function FinderPluginSettingsScreen({ theme, layout }: PluginSurfaceProps
   const openTarget = useRpc(openFileTargetRpc);
   const importFolder = useRpc(importFolderWorkspaceRpc);
   const manageLabels = useRpc(manageWorkspaceLabelsRpc);
+  const toggleWorkspacePin = useRpc(toggleWorkspacePinRpc);
   const renameThread = useRpc(renameWorkspaceOrAgentRpc);
   const quickJump = useRpc(quickJumpWorkspaceRpc);
   const inspectScheduleRuns = useRpc(inspectScheduleRunsRpc);
@@ -374,6 +383,17 @@ export function FinderPluginSettingsScreen({ theme, layout }: PluginSurfaceProps
   useEffect(() => {
     setLabelsButtonStatus(getWorkspaceLabelsHeaderButtonStatus());
     return subscribeWorkspaceLabelsStatus(setLabelsButtonStatus);
+  }, []);
+  const [pinButtonStatus, setPinButtonStatus] = useState<WorkspacePinHeaderButtonStatus>(
+    () => getWorkspacePinHeaderButtonStatus(),
+  );
+  const [pinProbeSummary, setPinProbeSummary] = useState<string | null>(null);
+  const [pinProbing, setPinProbing] = useState(false);
+  const lastSyncedPinModeRevisionRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setPinButtonStatus(getWorkspacePinHeaderButtonStatus());
+    return subscribeWorkspacePinStatus(setPinButtonStatus);
   }, []);
   const [threadNavTestResult, setThreadNavTestResult] = useState<string | null>(null);
   const [threadHistorySnapshot, setThreadHistorySnapshot] =
@@ -943,6 +963,17 @@ export function FinderPluginSettingsScreen({ theme, layout }: PluginSurfaceProps
           "host_settings",
         );
         setLabelsButtonStatus(getWorkspaceLabelsHeaderButtonStatus());
+      }
+      if (
+        !settings.saving &&
+        lastSyncedPinModeRevisionRef.current !== settings.revision
+      ) {
+        lastSyncedPinModeRevisionRef.current = settings.revision;
+        setWorkspacePinHeaderButtonMode(
+          settings.values.workspacePinHeaderButtonMode ?? "mobile_compact",
+          "host_settings",
+        );
+        setPinButtonStatus(getWorkspacePinHeaderButtonStatus());
       }
       syncScheduleRunsPreferences(
         {
@@ -2200,6 +2231,135 @@ export function FinderPluginSettingsScreen({ theme, layout }: PluginSurfaceProps
                 }}
               />
             </>
+          )}
+
+          <SettingsSelect
+            label={t("settings.pinHeaderButtonModeLabel")}
+            hint={t("settings.pinHeaderButtonModeHint")}
+            value={values.workspacePinHeaderButtonMode ?? "mobile_compact"}
+            options={[
+              {
+                label: t("settings.optLabelsButtonMobileCompact"),
+                value: "mobile_compact",
+              },
+              {
+                label: t("settings.optLabelsButtonAllPlatforms"),
+                value: "all_platforms",
+              },
+              {
+                label: t("settings.optLabelsButtonOff"),
+                value: "off",
+              },
+            ]}
+            onValueChange={(next) => {
+              const previousMode = values.workspacePinHeaderButtonMode ?? "mobile_compact";
+              const mode = next as WorkspacePinHeaderButtonMode;
+              setWorkspacePinHeaderButtonMode(mode, "user_update");
+              setPinButtonStatus(getWorkspacePinHeaderButtonStatus());
+              void save({ ...values, workspacePinHeaderButtonMode: mode }, revision).then(
+                (saved) => {
+                  if (!saved) {
+                    setWorkspacePinHeaderButtonMode(previousMode, "host_settings");
+                    setPinButtonStatus(getWorkspacePinHeaderButtonStatus());
+                  }
+                },
+              );
+            }}
+          />
+
+          <SettingsAction
+            label={t("settings.pinHeaderButtonStatusLabel")}
+            hint={(() => {
+              const st = pinButtonStatus;
+              const modeLabel =
+                st.mode === "all_platforms"
+                  ? t("settings.optLabelsButtonAllPlatforms")
+                  : st.mode === "off"
+                    ? t("settings.optLabelsButtonOff")
+                    : t("settings.optLabelsButtonMobileCompact");
+              const visibleLabel = st.visible
+                ? t("settings.labelsHeaderButtonVisibleOn")
+                : t("settings.labelsHeaderButtonVisibleOff");
+              const sourceLabel =
+                st.source === "host_settings"
+                  ? t("settings.labelsHeaderButtonSourceHost")
+                  : st.source === "user_update"
+                    ? t("settings.labelsHeaderButtonSourceUser")
+                    : t("settings.labelsHeaderButtonSourceDefault");
+              const widthText =
+                typeof st.viewportWidth === "number" ? `${Math.round(st.viewportWidth)}px` : "-";
+              const baseLine = t("settings.pinHeaderButtonStatusLine", {
+                platform: st.platformOS,
+                viewport: widthText,
+                mode: modeLabel,
+                source: sourceLabel,
+                visibility: visibleLabel,
+                count: st.registeredCount,
+                pinned: st.pinnedCount,
+              });
+              const trailing = pinProbeSummary ?? st.lastActionSummary;
+              return trailing ? `${baseLine} · ${trailing}` : baseLine;
+            })()}
+            actionLabel={t("settings.pinHeaderButtonProbeBtn")}
+            disabled={pinProbing}
+            onPress={() => {
+              setPinProbing(true);
+              void toggleWorkspacePin({ dryRun: true })
+                .then((res) => {
+                  setPinButtonStatus(getWorkspacePinHeaderButtonStatus());
+                  if (!res.ok) {
+                    const errSummary = t("settings.pinHeaderButtonProbeError", {
+                      message: res.message || "Pin probe failed",
+                    });
+                    setPinProbeSummary(errSummary);
+                    toast.error(errSummary);
+                    return;
+                  }
+                  const summary = t("settings.pinHeaderButtonProbeLive", {
+                    message: res.message,
+                  });
+                  setPinProbeSummary(summary);
+                  toast.show(summary, { variant: "success" });
+                })
+                .catch((err) => {
+                  const errSummary = t("settings.pinHeaderButtonProbeError", {
+                    message: err instanceof Error ? err.message : String(err),
+                  });
+                  setPinProbeSummary(errSummary);
+                  toast.error(errSummary);
+                })
+                .finally(() => {
+                  setPinProbing(false);
+                });
+            }}
+          />
+
+          {(values.workspacePinHeaderButtonMode ?? "mobile_compact") !== "mobile_compact" && (
+            <SettingsAction
+              label={t("settings.pinHeaderButtonResetLabel")}
+              hint={t("settings.pinHeaderButtonResetHint")}
+              actionLabel={t("settings.labelsHeaderButtonResetBtn")}
+              onPress={() => {
+                const previousMode = values.workspacePinHeaderButtonMode ?? "mobile_compact";
+                setWorkspacePinHeaderButtonMode("mobile_compact", "user_update");
+                setPinButtonStatus(getWorkspacePinHeaderButtonStatus());
+                void (async () => {
+                  const saved = await save(
+                    { ...values, workspacePinHeaderButtonMode: "mobile_compact" },
+                    revision,
+                  );
+                  if (saved) {
+                    toast.show(t("settings.pinHeaderButtonRestoredToast"), {
+                      variant: "success",
+                    });
+                  } else {
+                    setWorkspacePinHeaderButtonMode(previousMode, "host_settings");
+                    setPinButtonStatus(getWorkspacePinHeaderButtonStatus());
+                    toast.error(t("settings.pinHeaderButtonResetFailedToast"));
+                  }
+                })();
+              }}
+            />
           )}
 
           <SettingsSwitch
