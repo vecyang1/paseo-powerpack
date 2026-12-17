@@ -1,0 +1,10 @@
+id: ts-no-swarm-panel-first-element-fallback
+language: tsx
+severity: error
+files:
+  - "client/swarm-panel.tsx"
+message: "Never fall back to swarms[0] in client/swarm-panel.tsx (silently hijacks empty or newly created sessions to an unrelated thread's swarm). Use resolveScopedSwarmSelection from shared/swarm-workflow-contracts.ts."
+rule:
+  any:
+    - pattern: swarms[0]
+    - pattern: swarms[0]?.$PROP

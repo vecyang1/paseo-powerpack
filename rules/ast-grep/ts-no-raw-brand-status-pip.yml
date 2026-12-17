@@ -1,0 +1,37 @@
+id: ts-no-raw-brand-status-pip
+language: typescript
+severity: error
+files:
+  - "client/**/*.ts"
+message: "Never hand-roll ternary `statusPip` mappings in `createModelBrandIconElement(...)` — Paseo sets `requiresAttention: true` for normal unread finished replies (`attentionReason === 'finished'`), which must render a green `finished` pip (`statusSuccess`), not an amber warning pip. Use `resolveModelBrandStatusPip(...)` from `shared/model-brand-icons.ts`."
+rule:
+  pattern: createModelBrandIconElement($OPTS)
+  has:
+    stopBy: end
+    kind: pair
+    all:
+      - has:
+          field: key
+          regex: "^statusPip$"
+      - has:
+          field: value
+          kind: ternary_expression
+---
+id: tsx-no-raw-brand-status-pip
+language: tsx
+severity: error
+files:
+  - "client/**/*.tsx"
+message: "Never hand-roll ternary `statusPip` mappings in `createModelBrandIconElement(...)` — Paseo sets `requiresAttention: true` for normal unread finished replies (`attentionReason === 'finished'`), which must render a green `finished` pip (`statusSuccess`), not an amber warning pip. Use `resolveModelBrandStatusPip(...)` from `shared/model-brand-icons.ts`."
+rule:
+  pattern: createModelBrandIconElement($OPTS)
+  has:
+    stopBy: end
+    kind: pair
+    all:
+      - has:
+          field: key
+          regex: "^statusPip$"
+      - has:
+          field: value
+          kind: ternary_expression

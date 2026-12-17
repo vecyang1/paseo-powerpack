@@ -3,10 +3,14 @@ import test from "node:test";
 import {
   DEFAULT_PROJECT_PICKER_SHORTCUT_PREFS,
   PROJECT_PICKER_ADD_TESTID,
+  PROJECT_PICKER_CHECKED_ATTR,
+  PROJECT_PICKER_INDEX_ATTR,
   PROJECT_PICKER_OPTION_PREFIX,
   PROJECT_PICKER_SEARCH_PLACEHOLDER,
   PROJECT_PICKER_TRIGGER_TESTID,
+  applyProjectRowHints,
   captureKeyboardEventAsShortcut,
+  describeProjectPickerRow,
   findOpenProjectPicker,
   findProjectPickerTriggers,
   formatAriaKeyShortcut,
@@ -15,6 +19,7 @@ import {
   installProjectPickerShortcut,
   isMacPlatform,
   isProjectPickerShortcutEvent,
+  listProjectPickerRows,
   matchesParsedShortcutChord,
   normalizeProjectPickerShortcutPrefs,
   openProjectPickerFromShortcut,
@@ -239,6 +244,7 @@ test("project picker shortcut: schema shape and defaults", () => {
   assert.ok("projectPickerShortcutPreset" in shape);
   assert.ok("projectPickerCustomShortcut" in shape);
 
+  assert.equal(ProjectPickerShortcutPresetSchema.parse("cmd_shift_slash"), "cmd_shift_slash");
   assert.equal(ProjectPickerShortcutPresetSchema.parse("alt_p"), "alt_p");
   assert.equal(ProjectPickerShortcutPresetSchema.parse("cmd_shift_j"), "cmd_shift_j");
   assert.equal(ProjectPickerShortcutPresetSchema.parse("cmd_alt_o"), "cmd_alt_o");
@@ -248,6 +254,8 @@ test("project picker shortcut: schema shape and defaults", () => {
 
   const normalizedDefault = normalizeProjectPickerShortcutPrefs(undefined);
   assert.deepEqual(normalizedDefault, DEFAULT_PROJECT_PICKER_SHORTCUT_PREFS);
+  assert.equal(normalizedDefault.preset, "cmd_shift_slash");
+  assert.equal(resolveShortcutSpecForPrefs(normalizedDefault), "Mod+Shift+/");
 
   const customPrefs = normalizeProjectPickerShortcutPrefs({
     enabled: true,
@@ -258,10 +266,34 @@ test("project picker shortcut: schema shape and defaults", () => {
   assert.equal(customPrefs.customShortcut, "Mod+Shift+P");
 
   const invalidPreset = normalizeProjectPickerShortcutPrefs({ preset: "unknown" });
-  assert.equal(invalidPreset.preset, "alt_p");
+  assert.equal(invalidPreset.preset, "cmd_shift_slash");
 });
 
 test("project picker shortcut: chord parser and formatter", () => {
+  // Default Cmd+Shift+/ spec and question-mark aliases
+  const modShiftSlash = parseProjectPickerShortcutChord("Mod+Shift+/");
+  assert.ok(modShiftSlash);
+  assert.equal(modShiftSlash.mod, true);
+  assert.equal(modShiftSlash.shift, true);
+  assert.equal(modShiftSlash.code, "Slash");
+  assert.equal(modShiftSlash.key, "/");
+  assert.equal(formatProjectPickerShortcutDisplay(modShiftSlash, true), "⇧⌘/");
+  assert.equal(formatProjectPickerShortcutDisplay(modShiftSlash, false), "Ctrl+Shift+/");
+  assert.equal(formatAriaKeyShortcut(modShiftSlash, true), "Shift+Meta+/");
+  assert.equal(formatAriaKeyShortcut(modShiftSlash, false), "Control+Shift+/");
+
+  const cmdQuestion = parseProjectPickerShortcutChord("Cmd+?");
+  assert.ok(cmdQuestion);
+  assert.equal(cmdQuestion.meta, true);
+  assert.equal(cmdQuestion.shift, true);
+  assert.equal(cmdQuestion.code, "Slash");
+
+  const cmdShiftQuestion = parseProjectPickerShortcutChord("⌘⇧?");
+  assert.ok(cmdShiftQuestion);
+  assert.equal(cmdShiftQuestion.meta, true);
+  assert.equal(cmdShiftQuestion.shift, true);
+  assert.equal(cmdShiftQuestion.code, "Slash");
+
   // Preset specs
   const altP = parseProjectPickerShortcutChord("Alt+P");
   assert.ok(altP);
@@ -303,7 +335,13 @@ test("project picker shortcut: chord parser and formatter", () => {
 });
 
 test("project picker shortcut: event matching and macOS Option key translation", () => {
-  const prefs = { enabled: true, preset: "alt_p" as const, customShortcut: "Alt+P" };
+  const prefs = {
+    enabled: true,
+    preset: "alt_p" as const,
+    customShortcut: "Alt+P",
+    enableDigits: true,
+    digitMode: "empty-search" as const,
+  };
   const chord = resolveActiveShortcutChord(prefs)!;
 
   // On macOS Electron/Chromium, physical Alt+P sends code: "KeyP", key: "π"
@@ -376,6 +414,48 @@ test("project picker shortcut: event matching and macOS Option key translation",
 });
 
 test("project picker shortcut: live keyboard event capture in Settings", () => {
+  // Capture Cmd+Shift+/ on macOS (US keyboard sends code: "Slash", key: "?")
+  const capturedCmdShiftSlash = captureKeyboardEventAsShortcut(
+    { code: "Slash", key: "?", metaKey: true, shiftKey: true },
+    true,
+  );
+  assert.ok(capturedCmdShiftSlash.ok);
+  assert.equal(capturedCmdShiftSlash.spec, "Mod+Shift+/");
+  assert.equal(capturedCmdShiftSlash.display, "⇧⌘/");
+
+  // Cmd+Shift+/ matching with code and fallback without code (key: "?"), while Cmd+/ without Shift does NOT match
+  const slashChord = resolveActiveShortcutChord({
+    enabled: true,
+    preset: "cmd_shift_slash",
+    customShortcut: "Mod+Shift+/",
+    enableDigits: true,
+    digitMode: "empty-search",
+  })!;
+  assert.equal(
+    matchesParsedShortcutChord(
+      { code: "Slash", key: "?", metaKey: true, shiftKey: true, ctrlKey: false, altKey: false },
+      slashChord,
+      true,
+    ),
+    true,
+  );
+  assert.equal(
+    matchesParsedShortcutChord(
+      { key: "?", metaKey: true, shiftKey: true, ctrlKey: false, altKey: false },
+      slashChord,
+      true,
+    ),
+    true,
+  );
+  assert.equal(
+    matchesParsedShortcutChord(
+      { code: "Slash", key: "/", metaKey: true, shiftKey: false, ctrlKey: false, altKey: false },
+      slashChord,
+      true,
+    ),
+    false,
+  );
+
   // Capture Option+P on macOS
   const capturedAltP = captureKeyboardEventAsShortcut(
     { code: "KeyP", key: "π", altKey: true },
@@ -605,9 +685,10 @@ test("project picker shortcut: compact bottom-sheet modal detection and closing"
 
   // Press shortcut while picker is open -> must close via fiber onClose
   listeners.get("win:keydown")?.({
-    code: "KeyP",
-    key: "π",
-    altKey: true,
+    code: "Slash",
+    key: "?",
+    metaKey: true,
+    shiftKey: true,
     preventDefault: () => {},
     stopPropagation: () => {},
     target: searchInput,
@@ -954,5 +1035,291 @@ test("project picker shortcut: restores composer focus even when closed sheet le
 
   assert.equal(doc.activeElement, textareaA, "focus must return to composer when closing sheet leaves detached active element");
   assert.ok(textareaA.focusCalls > focusBefore);
+  cleanup();
+});
+
+test("project picker shortcut: default Cmd+Shift+/ opens, focuses search, and toggle-closes without leaking ?", () => {
+  memory.clear();
+  syncProjectPickerShortcutPrefs({ enabled: true, preset: "cmd_shift_slash", customShortcut: "Mod+Shift+/" });
+
+  const { doc, body, panes, triggerA, textareaA, searchInput, comboboxDialog } = buildFakePaseoWorkspace({
+    pickerOpen: false,
+  });
+
+  const setOpen = (open: boolean) => {
+    body.children = open ? [panes, comboboxDialog] : [panes];
+    comboboxDialog.parentElement = open ? body : null;
+    comboboxDialog.isConnected = open;
+  };
+  triggerA.onClick = () => setOpen(true);
+  const onEsc = (ev: unknown) => {
+    if ((ev as { key?: string })?.key === "Escape") {
+      setOpen(false);
+      return true;
+    }
+    return false;
+  };
+  searchInput.dispatchEvent = onEsc;
+  comboboxDialog.dispatchEvent = onEsc;
+
+  const listeners = new Map<string, (ev: unknown) => void>();
+  const fakeWin = {
+    navigator: { platform: "MacIntel", userAgent: "Macintosh" },
+    localStorage: (globalThis as Record<string, unknown>).window as Window["localStorage"],
+    addEventListener: (t: string, fn: (ev: unknown) => void) => void listeners.set(`win:${t}`, fn),
+    removeEventListener: (t: string) => void listeners.delete(`win:${t}`),
+    setTimeout: (fn: () => void) => {
+      fn();
+      return 1;
+    },
+    clearTimeout: () => {},
+    requestAnimationFrame: (fn: () => void) => {
+      fn();
+      return 1;
+    },
+    cancelAnimationFrame: () => {},
+  };
+  const docWithWin = {
+    ...doc,
+    defaultView: fakeWin,
+    addEventListener: (t: string, fn: (ev: unknown) => void) => void listeners.set(`doc:${t}`, fn),
+    removeEventListener: (t: string) => void listeners.delete(`doc:${t}`),
+  };
+
+  const cleanup = installProjectPickerShortcut(docWithWin as never);
+  assert.equal(triggerA.getAttribute("aria-keyshortcuts"), "Shift+Meta+/");
+
+  docWithWin.activeElement = textareaA;
+  let prevented = false;
+  listeners.get("win:keydown")?.({
+    code: "Slash",
+    key: "?",
+    metaKey: true,
+    shiftKey: true,
+    preventDefault: () => {
+      prevented = true;
+    },
+    stopPropagation: () => {},
+    target: textareaA,
+  });
+
+  assert.equal(prevented, true);
+  assert.ok(findOpenProjectPicker(docWithWin as never));
+  assert.ok(searchInput.focusCalls > 0);
+
+  listeners.get("win:keydown")?.({
+    code: "Slash",
+    key: "?",
+    metaKey: true,
+    shiftKey: true,
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    target: searchInput,
+  });
+  assert.equal(findOpenProjectPicker(docWithWin as never), null);
+
+  cleanup();
+});
+
+test("project picker shortcut: numbered 1-9 hints and follow-up fast select after Cmd+Shift+/", () => {
+  memory.clear();
+  syncProjectPickerShortcutPrefs({
+    enabled: true,
+    preset: "cmd_shift_slash",
+    customShortcut: "Mod+Shift+/",
+    enableDigits: true,
+    digitMode: "empty-search",
+  });
+
+  const screen = buildFakePaseoWorkspace({ pickerOpen: false });
+  const { doc, body, panes, comboboxDialog, triggerA, textareaA, searchInput, opt1, opt2 } = screen;
+  // Mark opt1 as currently selected via aria-selected
+  opt1.setAttribute("aria-selected", "true");
+  // Add a 3rd option and 10th option check via 9-row cap
+  const extraOpts = Array.from({ length: 8 }, (_, idx) =>
+    el({ "data-testid": `${PROJECT_PICKER_OPTION_PREFIX}p${idx + 3}` }, [], `project-${idx + 3}`),
+  );
+  comboboxDialog.children = [searchInput, opt1, opt2, ...extraOpts, screen.addBtn];
+  for (const o of extraOpts) o.parentElement = comboboxDialog;
+
+  let currentProject = "alpha-project";
+  triggerA.textContent = currentProject;
+  textareaA.focus = () => {
+    textareaA.focusCalls += 1;
+    doc.activeElement = textareaA;
+  };
+  searchInput.focus = () => {
+    searchInput.focusCalls += 1;
+    doc.activeElement = searchInput;
+  };
+
+  const setOpen = (open: boolean) => {
+    body.children = open ? [panes, comboboxDialog] : [panes];
+    comboboxDialog.parentElement = open ? body : null;
+    comboboxDialog.isConnected = open;
+  };
+  triggerA.onClick = () => setOpen(true);
+  opt1.onClick = () => {
+    currentProject = "alpha-project";
+    triggerA.textContent = currentProject;
+    setOpen(false);
+    doc.activeElement = triggerA;
+  };
+  opt2.onClick = () => {
+    currentProject = "beta-project";
+    triggerA.textContent = currentProject;
+    setOpen(false);
+    doc.activeElement = triggerA;
+  };
+
+  const listeners = new Map<string, (ev: unknown) => void>();
+  const fakeWin = {
+    navigator: { platform: "MacIntel", userAgent: "Macintosh" },
+    localStorage: (globalThis as Record<string, unknown>).window as Window["localStorage"],
+    addEventListener: (t: string, fn: (ev: unknown) => void) => void listeners.set(`win:${t}`, fn),
+    removeEventListener: (t: string) => void listeners.delete(`win:${t}`),
+    setTimeout: (fn: () => void) => {
+      fn();
+      return 1;
+    },
+    clearTimeout: () => {},
+    requestAnimationFrame: (fn: () => void) => {
+      fn();
+      return 1;
+    },
+    cancelAnimationFrame: () => {},
+  };
+  const docWithWin = {
+    ...doc,
+    get activeElement() {
+      return doc.activeElement;
+    },
+    set activeElement(v) {
+      doc.activeElement = v;
+    },
+    defaultView: fakeWin,
+    addEventListener: (t: string, fn: (ev: unknown) => void) => void listeners.set(`doc:${t}`, fn),
+    removeEventListener: (t: string) => void listeners.delete(`doc:${t}`),
+  };
+
+  const cleanup = installProjectPickerShortcut(docWithWin as never);
+  doc.activeElement = textareaA;
+
+  // 1. Open with Cmd+Shift+/
+  listeners.get("win:keydown")?.({
+    code: "Slash",
+    key: "?",
+    metaKey: true,
+    shiftKey: true,
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    target: textareaA,
+  });
+
+  const openPicker = findOpenProjectPicker(docWithWin as never)!;
+  assert.ok(openPicker);
+  assert.equal(listProjectPickerRows(openPicker).length, 10);
+  // First 9 rows get 1..9 badges, 10th row gets none, selected row gets checked attr
+  assert.equal(opt1.getAttribute(PROJECT_PICKER_INDEX_ATTR), "1");
+  assert.equal(opt1.getAttribute(PROJECT_PICKER_CHECKED_ATTR), "true");
+  assert.equal(opt2.getAttribute(PROJECT_PICKER_INDEX_ATTR), "2");
+  assert.equal(opt2.getAttribute(PROJECT_PICKER_CHECKED_ATTR), null);
+  assert.equal(extraOpts[6]!.getAttribute(PROJECT_PICKER_INDEX_ATTR), "9");
+  assert.equal(extraOpts[7]!.getAttribute(PROJECT_PICKER_INDEX_ATTR), null);
+  assert.equal(describeProjectPickerRow(opt2, 2).label, "beta-project");
+
+  // 2. Press plain "2" while search is empty -> selects opt2, updates trigger, closes picker, returns focus
+  let digitPrevented = false;
+  listeners.get("win:keydown")?.({
+    code: "Digit2",
+    key: "2",
+    preventDefault: () => {
+      digitPrevented = true;
+    },
+    stopPropagation: () => {},
+    target: searchInput,
+  });
+
+  assert.equal(digitPrevented, true);
+  assert.equal(opt2.clicks, 1);
+  assert.equal(currentProject, "beta-project");
+  assert.equal(findOpenProjectPicker(docWithWin as never), null);
+  assert.equal(doc.activeElement, textareaA);
+
+  // Check receipt recorded
+  const pickReceipt = readProjectPickerShortcutReceipts().find((r) => r.trigger === "pick");
+  assert.ok(pickReceipt);
+  assert.equal(pickReceipt.ok, true);
+  assert.ok(pickReceipt.outcome.includes("#2"));
+
+  // 3. Re-open, type search text -> hints switch to ⌘1..⌘9, plain "1" passes through, ⌘1 picks
+  listeners.get("win:keydown")?.({
+    code: "Slash",
+    key: "?",
+    metaKey: true,
+    shiftKey: true,
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    target: textareaA,
+  });
+  searchInput.value = "alpha";
+  listeners.get("doc:input")?.({ target: searchInput });
+  assert.equal(opt1.getAttribute(PROJECT_PICKER_INDEX_ATTR), "⌘1");
+
+  let plainOnePrevented = false;
+  listeners.get("win:keydown")?.({
+    code: "Digit1",
+    key: "1",
+    preventDefault: () => {
+      plainOnePrevented = true;
+    },
+    stopPropagation: () => {},
+    target: searchInput,
+  });
+  assert.equal(plainOnePrevented, false, "plain digit must type into search when search is non-empty");
+  assert.equal(opt1.clicks, 0);
+
+  let cmdOnePrevented = false;
+  listeners.get("win:keydown")?.({
+    code: "Digit1",
+    key: "1",
+    metaKey: true,
+    preventDefault: () => {
+      cmdOnePrevented = true;
+    },
+    stopPropagation: () => {},
+    target: searchInput,
+  });
+  assert.equal(cmdOnePrevented, true);
+  assert.equal(opt1.clicks, 1);
+  assert.equal(currentProject, "alpha-project");
+
+  // 4. modifier-only mode skips plain digits even when search is empty
+  syncProjectPickerShortcutPrefs({ digitMode: "modifier-only" });
+  searchInput.value = "";
+  listeners.get("win:keydown")?.({
+    code: "Slash",
+    key: "?",
+    metaKey: true,
+    shiftKey: true,
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    target: textareaA,
+  });
+  assert.equal(opt2.getAttribute(PROJECT_PICKER_INDEX_ATTR), "⌘2");
+  let modifierOnlyPlainPrevented = false;
+  listeners.get("win:keydown")?.({
+    code: "Digit2",
+    key: "2",
+    preventDefault: () => {
+      modifierOnlyPlainPrevented = true;
+    },
+    stopPropagation: () => {},
+    target: searchInput,
+  });
+  assert.equal(modifierOnlyPlainPrevented, false);
+
+  // Hint cleanup on close/cleanup
+  assert.equal(applyProjectRowHints(docWithWin as never, null, DEFAULT_PROJECT_PICKER_SHORTCUT_PREFS, true), 0);
   cleanup();
 });

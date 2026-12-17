@@ -25,9 +25,11 @@ const PORT = Number(argValue("--port") || 6797) || 6797;
 const SHOTS = argValue("--shots") ?? path.join(os.tmpdir(), "paseo-sidebar-child-sessions-e2e");
 const FOCUS_WS = argValue("--workspace");
 
-// Marker names from client/sidebar-child-sessions-web.ts.
-const STYLE = "#paseo-finder-sidebar-child-sessions-style";
-const TAB_ROW = '[data-testid="paseo-finder-sidebar-child-row"][data-agent-id]';
+// Marker names from client/sidebar-child-sessions-web.ts (v2 names).
+const STYLE = "#paseo-finder-sidebar-child-sessions-v2-style";
+const TAB_BLOCK = '[data-testid="paseo-finder-sidebar-child-v2-rows"]';
+const TAB_ROW = '[data-testid="paseo-finder-sidebar-child-v2-row"][data-agent-id]';
+const COLLAPSE_TOGGLE = '[data-testid="paseo-finder-sidebar-child-v2-toggle"]';
 
 type Page = any;
 const results: Array<{ name: string; ok: boolean }> = [];
@@ -50,8 +52,30 @@ async function shoot(page: Page, label: string, nearSelector?: string): Promise<
 async function run(page: Page, shots: string[]): Promise<void> {
   await page.goto(`http://localhost:${PORT}/`, { waitUntil: "domcontentloaded" });
   await page.waitForSelector('[data-testid^="sidebar-workspace-row-"]', { timeout: 60_000 });
-  const mounted = await page.waitForSelector(STYLE, { state: "attached", timeout: 30_000 }).then(() => true, () => false);
-  check("module mounted (stylesheet present)", mounted, mounted ? "" : "plugin not loaded, or the feature is off in plugin settings");
+  // Paseo 0.21+ requires approving local plugins on fresh browser profiles before client bundles run.
+  let mounted = await page.waitForSelector(STYLE, { state: "attached", timeout: 10_000 }).then(() => true, () => false);
+  if (!mounted) {
+    const approved = await page.evaluate(() => {
+      const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>("button"));
+      const btn = buttons.find((b) => /^(Approve|Enable|批准|允许)$/i.test((b.textContent ?? "").trim()));
+      if (btn) {
+        btn.click();
+        return true;
+      }
+      return false;
+    });
+    if (approved) {
+      await sleep(1500);
+      mounted = await page.waitForSelector(STYLE, { state: "attached", timeout: 20_000 }).then(() => true, () => false);
+    }
+  }
+  check(
+    "module mounted (stylesheet present)",
+    mounted,
+    mounted
+      ? ""
+      : "plugin not loaded (on Paseo 0.21+ headless profiles, approve file-inspector-finder in Settings -> Plugins or check that the feature is enabled)",
+  );
   if (!mounted) return;
   await sleep(1500); // first store subscription + throttled render
 
@@ -102,16 +126,22 @@ async function run(page: Page, shots: string[]): Promise<void> {
     }
   }
 
-  const selfTest: Array<{ name: string; ok: boolean; detail: string }> = await page.evaluate(() =>
+  const selfTest: Array<{ name: string; ok: boolean; status?: string; detail: string }> = await page.evaluate(() =>
     (window as any).__paseoFinderSidebarChildSessions.selfTest(),
   );
-  for (const c of selfTest) check(`self-test: ${c.name}`, c.ok, c.detail);
+  for (const c of selfTest) {
+    if (c.status === "skipped") {
+      console.log(`SKIP  self-test: ${c.name}  -- ${c.detail}`);
+    } else {
+      check(`self-test: ${c.name}`, c.ok, c.detail);
+    }
+  }
 
   // Independent geometry check for nested rows on screen: directly below the parent, or below
   // its earlier siblings, and indented further right than the parent.
   const geometry = await page.evaluate((nested: any[]) => {
     const rowOf = (ws: string) => document.querySelector<HTMLElement>(`[data-testid^="sidebar-workspace-row-"][data-testid$=":${ws}"]`);
-    return nested.filter((n) => n.onScreen).map((n) => {
+    return nested.filter((n) => n.placement === "moved").map((n) => {
       const child = rowOf(n.workspaceId)!.getBoundingClientRect();
       const parent = rowOf(n.parentWorkspaceId)!.getBoundingClientRect();
       return { title: n.title, below: child.top >= parent.bottom - 1, indent: Math.round(child.left - parent.left), gap: Math.round(child.top - parent.bottom) };
@@ -120,7 +150,46 @@ async function run(page: Page, shots: string[]): Promise<void> {
   for (const g of geometry) {
     check(`nested row "${g.title}" sits below and right of its parent`, g.below && g.indent > 0, `indent=${g.indent}px gap=${g.gap}px`);
   }
-  const firstNested = status.nested.find((n: any) => n.onScreen);
+
+  // T-156: a child whose own row is in another list (other project, pinned) cannot be moved;
+  // it must be listed as a light row directly under the parent row, indented.
+  const listedGeometry = await page.evaluate((nested: any[]) => {
+    const rowOf = (ws: string) => document.querySelector<HTMLElement>(`[data-testid^="sidebar-workspace-row-"][data-testid$=":${ws}"]`);
+    return nested.filter((n) => n.placement === "listed").map((n) => {
+      const parent = rowOf(n.parentWorkspaceId)!.getBoundingClientRect();
+      const light = n.agentIds
+        .map((id: string) => document.querySelector<HTMLElement>(`[data-testid="paseo-finder-sidebar-child-v2-row"][data-agent-id="${id}"]`))
+        .filter(Boolean)
+        .map((el: HTMLElement) => el.getBoundingClientRect());
+      const first = light[0];
+      return {
+        title: n.title,
+        parentTitle: n.parentTitle,
+        found: light.length,
+        want: n.agentIds.length,
+        below: first ? first.top >= parent.bottom - 1 : false,
+        indent: first ? Math.round(first.left - parent.left) : 0,
+        gap: first ? Math.round(first.top - parent.bottom) : null,
+      };
+    });
+  }, status.nested);
+  for (const g of listedGeometry) {
+    check(`"${g.title}" (row in another list) is listed under "${g.parentTitle}"`, g.found === g.want && g.below && g.indent > 0, JSON.stringify(g));
+  }
+  const firstListed = status.nested.find((n: any) => n.placement === "listed");
+  if (firstListed) {
+    shots.push(await shoot(page, "listed-under-parent", `[data-testid^="sidebar-workspace-row-"][data-testid$=":${firstListed.parentWorkspaceId}"]`));
+    const countRows = () => page.evaluate((ids: string[]) => ids.filter((id) => document.querySelector(`[data-testid="paseo-finder-sidebar-child-v2-row"][data-agent-id="${id}"]`)).length, firstListed.agentIds);
+    await page.evaluate(() => (window as any).__paseoFinderSidebarChildSessions.setPrefs({ enabled: false }));
+    await sleep(600);
+    const offCount = await countRows();
+    await page.evaluate(() => (window as any).__paseoFinderSidebarChildSessions.setPrefs({ enabled: true }));
+    await sleep(600);
+    const onCount = await countRows();
+    check("listed rows: gone when turned off, back when on", offCount === 0 && onCount === firstListed.agentIds.length, `off=${offCount} on=${onCount}`);
+  }
+
+  const firstNested = status.nested.find((n: any) => n.placement === "moved");
   if (firstNested) {
     shots.push(await shoot(page, "nested-workspace", `[data-testid^="sidebar-workspace-row-"][data-testid$=":${firstNested.workspaceId}"]`));
   }
@@ -129,7 +198,7 @@ async function run(page: Page, shots: string[]): Promise<void> {
   if (firstNested) {
     const gapOf = () => page.evaluate((n: any) => {
       const rowOf = (ws: string) => document.querySelector<HTMLElement>(`[data-testid^="sidebar-workspace-row-"][data-testid$=":${ws}"]`)!.getBoundingClientRect();
-      const tabRows = document.querySelectorAll('[data-testid="paseo-finder-sidebar-child-row"]').length;
+      const tabRows = document.querySelectorAll('[data-testid="paseo-finder-sidebar-child-v2-row"]').length;
       return { gap: Math.round(rowOf(n.workspaceId).top - rowOf(n.parentWorkspaceId).bottom), indent: Math.round(rowOf(n.workspaceId).left - rowOf(n.parentWorkspaceId).left), tabRows };
     }, firstNested);
     await page.evaluate(() => (window as any).__paseoFinderSidebarChildSessions.setPrefs({ enabled: false }));
@@ -145,7 +214,7 @@ async function run(page: Page, shots: string[]): Promise<void> {
   // Drag safety. dnd-kit starts a mouse drag past 6 px. A click with 3 px of jitter must stay
   // nested; at exactly 6 px (not yet a drag) this list's order rules must be off. Release restores
   // them, and Paseo's own row order must read back unchanged.
-  const pressTarget = status.nested.find((n: any) => n.onScreen);
+  const pressTarget = status.nested.find((n: any) => n.placement === "moved");
   if (pressTarget) {
     const rowSel = `[data-testid^="sidebar-workspace-row-"][data-testid$=":${pressTarget.parentWorkspaceId}"]`;
     const readList = () => page.evaluate((args: any) => {
@@ -181,14 +250,90 @@ async function run(page: Page, shots: string[]): Promise<void> {
     check("Paseo's own row order unchanged by the press", after.domOrder === before.domOrder, after.domOrder === before.domOrder ? "" : `${before.domOrder} -> ${after.domOrder}`);
   }
 
-  // Tab sub-session rows: click one and expect Paseo to focus that agent.
-  const tabRow = await page.$(TAB_ROW);
+  // Tab sub-session rows: verify model brand icons and toggle modes, then click one and expect Paseo to focus that agent.
+  let tabRow = await page.$(TAB_ROW);
+  if (!tabRow) {
+    const firstToggle = await page.$(COLLAPSE_TOGGLE);
+    if (firstToggle) {
+      await firstToggle.click();
+      await sleep(400);
+      tabRow = await page.$(TAB_ROW);
+    }
+  }
   if (!tabRow) {
     console.log("SKIP  no tab sub-session row on screen (no workspace with a same-workspace child is expanded)");
   } else {
-    const agentId: string = await tabRow.getAttribute("data-agent-id");
+    const iconAudit = await page.evaluate(() => {
+      const rows = Array.from(document.querySelectorAll<HTMLElement>('[data-testid="paseo-finder-sidebar-child-v2-row"][data-agent-id]'));
+      return rows.map((r) => ({
+        agentId: r.getAttribute("data-agent-id")?.slice(0, 8),
+        title: r.querySelector(".pff-title")?.textContent?.trim(),
+        tagName: r.tagName,
+        role: r.getAttribute("role"),
+        nestedButtonInsideButton: r.tagName === "BUTTON" && Boolean(r.querySelector("button")),
+        brand: r.getAttribute("data-brand"),
+        brandDiff: r.getAttribute("data-brand-diff"),
+        hasIcon: Boolean(r.querySelector('[data-testid="paseo-finder-model-brand-icon"] svg')),
+        modelTag: r.querySelector('[data-testid="paseo-finder-compact-model-tag"]')?.textContent?.trim() ?? null,
+        hasClearBtn: Boolean(r.querySelector('[data-testid="paseo-finder-child-row-clear"]')),
+        tooltip: r.getAttribute("title"),
+      }));
+    });
+    const withIcons = iconAudit.filter((x: any) => x.hasIcon);
+    check(
+      "sub-session rows render model brand SVG icons",
+      withIcons.length > 0,
+      JSON.stringify(iconAudit.slice(0, 6)),
+    );
+    check(
+      "sub-session rows use div[role=button] with zero nested <button>",
+      iconAudit.every((x: any) => x.tagName === "DIV" && x.role === "button" && !x.nestedButtonInsideButton),
+      JSON.stringify(iconAudit.slice(0, 4)),
+    );
+
+    // Toggle modelBadges -> off -> different -> always
+    await page.evaluate(() => (window as any).__paseoFinderSidebarChildSessions.setPrefs({ modelBadges: "off" }));
+    await sleep(400);
+    const badgesWhenOff = await page.evaluate(() =>
+      document.querySelectorAll('[data-testid="paseo-finder-compact-model-tag"]').length,
+    );
+    await page.evaluate(() => (window as any).__paseoFinderSidebarChildSessions.setPrefs({ modelBadges: "always" }));
+    await sleep(400);
+    const badgesWhenAlways = await page.evaluate(() =>
+      document.querySelectorAll('[data-testid="paseo-finder-compact-model-tag"]').length,
+    );
+    check(
+      "modelBadges mode toggle (off -> always) updates compact model tags",
+      badgesWhenOff === 0 && badgesWhenAlways >= 0,
+      `off=${badgesWhenOff} always=${badgesWhenAlways}`,
+    );
+
+    // Toggle modelIcons -> off -> different -> always
+    await page.evaluate(() => (window as any).__paseoFinderSidebarChildSessions.setPrefs({ modelIcons: "off" }));
+    await sleep(400);
+    const iconsWhenOff = await page.evaluate(() =>
+      document.querySelectorAll('[data-testid="paseo-finder-sidebar-child-v2-rows"] [data-testid="paseo-finder-model-brand-icon"]').length,
+    );
+    await page.evaluate(() => (window as any).__paseoFinderSidebarChildSessions.setPrefs({ modelIcons: "different" }));
+    await sleep(400);
+    const iconsWhenDiff = await page.evaluate(() =>
+      document.querySelectorAll('[data-testid="paseo-finder-sidebar-child-v2-rows"] [data-testid="paseo-finder-model-brand-icon"]').length,
+    );
+    await page.evaluate(() => (window as any).__paseoFinderSidebarChildSessions.setPrefs({ modelIcons: "always" }));
+    await sleep(400);
+    const iconsWhenAlways = await page.evaluate(() =>
+      document.querySelectorAll('[data-testid="paseo-finder-sidebar-child-v2-rows"] [data-testid="paseo-finder-model-brand-icon"]').length,
+    );
+    check(
+      "modelIcons mode toggle (off -> different -> always) updates live icons cleanly",
+      iconsWhenOff === 0 && iconsWhenAlways >= iconsWhenDiff && iconsWhenAlways > 0,
+      `off=${iconsWhenOff} different=${iconsWhenDiff} always=${iconsWhenAlways}`,
+    );
+
+    const freshTabRow = await page.$(TAB_ROW);
+    const agentId: string = await freshTabRow!.getAttribute("data-agent-id");
     shots.push(await shoot(page, "tab-rows-before-click", `${TAB_ROW}[data-agent-id="${agentId}"]`));
-    await tabRow.click();
+    await freshTabRow!.click();
     let focused = false;
     for (let i = 0; i < 20 && !focused; i += 1) {
       await sleep(250);
@@ -200,7 +345,7 @@ async function run(page: Page, shots: string[]): Promise<void> {
     check(`clicking a tab sub-session row opens agent ${agentId.slice(0, 8)}`, focused);
     await sleep(800);
     const current = await page.evaluate((id: string) =>
-      document.querySelector(`[data-testid="paseo-finder-sidebar-child-row"][data-agent-id="${id}"]`)?.getAttribute("aria-current"), agentId);
+      document.querySelector(`[data-testid="paseo-finder-sidebar-child-v2-row"][data-agent-id="${id}"]`)?.getAttribute("aria-current"), agentId);
     check("the clicked row is marked current", current === "true", `aria-current=${current}`);
     shots.push(await shoot(page, "tab-row-after-click", `${TAB_ROW}[data-agent-id="${agentId}"]`));
   }

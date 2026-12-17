@@ -13,6 +13,7 @@ import {
   type QuotaQueueRpcCaller,
 } from "../client/quota-queue-guard-web";
 import { createFakeBrowserEnv } from "./quota-queue-fakes";
+import { QUOTA_QUEUE_BANNER_ID } from "../shared/legacy-coexistence-dom";
 
 type QueueItem = { id: string; text: string; attachments: unknown[] };
 type SendOutcome = { status: "submitted" } | { status: "failed"; errorMessage: string };
@@ -215,7 +216,7 @@ test("the stall sweep never drains a running agent or one waiting on a permissio
     // No recovery probe either: each `check` spawns `antigravity-ops paseo-recovery` (D-072).
     assert.equal(calls.filter((c) => c.action === "check").length, 0);
     // ...and no "held" banner on an agent that is simply busy.
-    assert.equal(h.doc.getElementById("paseo-finder-quota-queue-banner"), null);
+    assert.equal(h.doc.getElementById(QUOTA_QUEUE_BANNER_ID), null);
   } finally {
     dispose();
   }
@@ -347,6 +348,96 @@ test("server ledger: sent ids are filtered from synced queues and reported back;
     );
     const pruned = await readQuotaQueueStore(stateFile);
     assert.equal(pruned.drainedMessages?.[AGENT], undefined);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("slow check probe runs outside state-file lock, sync prunes ghost empty entries, and force drain_one bypasses stale hold", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-qq-lock-"));
+  const stateFile = path.join(dir, "quota-queued-messages.json");
+  try {
+    const nowMs = 1_795_500_000_000;
+    // 1. Seed held agent
+    await handleManageQuotaQueue(
+      {
+        action: "sync",
+        agentId: AGENT,
+        serverId: "local",
+        held: true,
+        reasonCode: "waiting_on_subagent",
+        holdReason: "Waiting on 1 active subagent",
+        queuedMessages: [{ id: "m1", text: "first", attachments: [] }],
+        source: "runtime-guard",
+      },
+      undefined,
+      { stateFile, nowFn: () => nowMs },
+    );
+
+    // 2. Start a slow `check` probe and verify concurrent `sync` completes BEFORE the probe finishes
+    let releaseProbe!: () => void;
+    const probeGate = new Promise<void>((resolve) => {
+      releaseProbe = resolve;
+    });
+    const order: string[] = [];
+    const slowCheck = handleManageQuotaQueue(
+      { action: "check", agentId: AGENT, source: "settings-ui" },
+      undefined,
+      {
+        stateFile,
+        nowFn: () => nowMs + 500,
+        execFn: async () => {
+          await probeGate;
+          order.push("probe-done");
+          return {
+            stdout: JSON.stringify({
+              agents: [{ agentId: AGENT, status: "idle", classification: "WAITING_ON_SUBAGENT", reason: "Waiting on 1 active subagent" }],
+              proxyHealthy: true,
+            }),
+          };
+        },
+      },
+    );
+    await sleep(15);
+    // Sync empty queue even with stale `held: true` -> must prune ghost entry immediately (not blocked by slowCheck!)
+    await handleManageQuotaQueue(
+      {
+        action: "sync",
+        agentId: "ghost-agent-0000",
+        serverId: "local",
+        held: true,
+        queuedMessages: [],
+        source: "runtime-guard",
+      },
+      undefined,
+      { stateFile, nowFn: () => nowMs + 600 },
+    );
+    order.push("sync-done");
+    releaseProbe();
+    const checkRes = await slowCheck;
+    assert.deepEqual(order, ["sync-done", "probe-done"], "sync must not block behind external antigravity-ops check probe");
+    assert.equal(checkRes.reasonCode, "waiting_on_subagent");
+
+    const afterGhost = await readQuotaQueueStore(stateFile);
+    assert.equal(afterGhost.agents["ghost-agent-0000"], undefined, "0-message sync must never persist a ghost entry");
+
+    // 3. force: true drain_one bypasses the probe and dispatches strictly 1 message
+    const sent: string[][] = [];
+    const forced = await handleManageQuotaQueue(
+      { action: "drain_one", agentId: AGENT, force: true, source: "settings-ui" },
+      undefined,
+      {
+        stateFile,
+        nowFn: () => nowMs + 1_000,
+        execFn: async (_cmd, args) => {
+          sent.push(args);
+          return { stdout: "{}", exitCode: 0 };
+        },
+      },
+    );
+    assert.equal(forced.ok, true);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0][0], "send");
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }

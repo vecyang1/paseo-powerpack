@@ -48,13 +48,23 @@ import {
   shouldHighlightPlainTextNotionId,
   syncEntityLinkPreferences,
 } from "../client/entity-link-web";
+import {
+  CADENCE_PILL_V2_META_ATTR,
+  CADENCE_PILL_V2_TESTID_PREFIX,
+  ENTITY_PILL_V2_CHECKED_ATTR,
+  ENTITY_PILL_V2_DOT_VAR,
+  GITHUB_REPO_PILL_V2_META_ATTR,
+  GITHUB_REPO_PILL_V2_TESTID_PREFIX,
+  NOTION_PILL_V2_META_ATTR,
+  NOTION_PILL_V2_TESTID_PREFIX,
+} from "../shared/legacy-coexistence-dom";
 
 test("entity-link 1: extracts all Notion UUIDs and CJK-adjacent filenames from user's exact message", () => {
   const sample = [
-    "• Alice Lin：11111111-2222-4333-8444-555555555555。已完成 2026-11-14 22:00 至 23:01 通话核实，并更新 team_notes.md（含待核实备注标记）。",
-    "• Bob Chen：22222222-3333-4444-8555-666666666666。已补齐项目背景并链接至历史文档，在 Notion 备注和 team_notes.md 中与同名条目隔离。",
-    "• Carol Wu：新建 Notion 人物卡 33333333-4444-4555-8666-777777777777，合并跨区合作背景，并登记到 team_notes.md。",
-    "• 示例档案：新建 Notion 人物卡 44444444-5555-4666-8777-888888888888 并回写摘要至 会议纪要.md，与旧版记录区分。",
+    "• 孙润田：b8df7f9a-f8db-4c44-b939-8139ef5e851d。Beeper 核实 2026-11-14 22:00 至 23:01 有微信视频通话，并更新 people_network.md（含未核实的 Beeper 号码候选标记）。",
+    "• Sally 交大：397e1b43-2393-80a6-85a6-cd23a3d99abe。已补齐校友与摩洛哥背景并链接至既往游记，在 Notion 备注和 people_network.md 中与 Sally 大理隔离。",
+    "• 蒋承欢：新建 Notion 人物卡 418e1b43-2393-81a1-82f6-f285955e0ed6，合并交大日语 16 建与中东经历，并登记到 people_network.md。",
+    "• 毛生：新建 Notion 人物卡 418e1b43-2393-81a5-8498-e8d0727937ec 并回写地址、生日与联系方式至 毛生.md，与东京女孩 Mao 彻底区分。",
   ].join("\n");
 
   const hits = findEntityCandidatesInText(sample);
@@ -62,27 +72,27 @@ test("entity-link 1: extracts all Notion UUIDs and CJK-adjacent filenames from u
   const fileHits = hits.filter((h) => h.kind === "file-path").map((h) => h.token);
 
   assert.deepEqual(notionIds, [
-    "11111111-2222-4333-8444-555555555555",
-    "22222222-3333-4444-8555-666666666666",
-    "33333333-4444-4555-8666-777777777777",
-    "44444444-5555-4666-8777-888888888888",
+    "b8df7f9a-f8db-4c44-b939-8139ef5e851d",
+    "397e1b43-2393-80a6-85a6-cd23a3d99abe",
+    "418e1b43-2393-81a1-82f6-f285955e0ed6",
+    "418e1b43-2393-81a5-8498-e8d0727937ec",
   ]);
   assert.deepEqual(fileHits, [
-    "team_notes.md",
-    "team_notes.md",
-    "team_notes.md",
-    "会议纪要.md",
+    "people_network.md",
+    "people_network.md",
+    "people_network.md",
+    "毛生.md",
   ]);
 });
 
 test("entity-link 2: handles 32-hex IDs, notion://, notion:<id>, bare URLs, app URIs, and negative guards", () => {
   const text = [
-    "Compact 33333333444445558666777777777777,",
-    "prefixed notion:11111111222243338444555555555555,",
-    "bare app.notion.com/p/22222222333344448555666666666666。",
-    "protocol notion://www.notion.so/44444444555546668777888888888888",
+    "Compact 418e1b43239381a182f6f285955e0ed6,",
+    "prefixed notion:b8df7f9af8db4c44b9398139ef5e851d,",
+    "bare app.notion.com/p/397e1b43239380a685a6cd23a3d99abe。",
+    "protocol notion://www.notion.so/418e1b43239381a58498e8d0727937ec",
     "and conversation://63fe72d3-8d3e-4549-b85d-452bee816e9f",
-    "and github.com/acme-org/paseo-fork-powerpack/pull/1!",
+    "and github.com/vecyang1/paseo-powerpack/pull/1!",
     "Ignore sha1 0123456789abcdef0123456789abcdef01234567 and session 5e55a0d1-0000-4000-8000-000000000001.",
   ].join(" ");
 
@@ -92,24 +102,24 @@ test("entity-link 2: handles 32-hex IDs, notion://, notion:<id>, bare URLs, app 
   assert.deepEqual(
     hits.map((h) => [h.kind, h.token]),
     [
-      ["notion-id", "33333333444445558666777777777777"],
-      ["notion-url", "notion:11111111222243338444555555555555"],
-      ["notion-url", "app.notion.com/p/22222222333344448555666666666666"],
-      ["notion-url", "notion://www.notion.so/44444444555546668777888888888888"],
+      ["notion-id", "418e1b43239381a182f6f285955e0ed6"],
+      ["notion-url", "notion:b8df7f9af8db4c44b9398139ef5e851d"],
+      ["notion-url", "app.notion.com/p/397e1b43239380a685a6cd23a3d99abe"],
+      ["notion-url", "notion://www.notion.so/418e1b43239381a58498e8d0727937ec"],
       ["app-uri", "conversation://63fe72d3-8d3e-4549-b85d-452bee816e9f"],
-      ["bare-web-url", "github.com/acme-org/paseo-fork-powerpack/pull/1"],
+      ["bare-web-url", "github.com/vecyang1/paseo-powerpack/pull/1"],
     ],
   );
   assert.equal(
-    extractNotionCompactId("https://www.notion.so/acme/DB-aaaa1111222233334444555566667777?p=11111111222243338444555555555555&pm=s"),
-    "11111111222243338444555555555555",
+    extractNotionCompactId("https://www.notion.so/vec/DB-11111111222233334444555566667777?p=b8df7f9af8db4c44b9398139ef5e851d&pm=s"),
+    "b8df7f9af8db4c44b9398139ef5e851d",
   );
-  assert.equal(hasNotionSurroundingContext("新建 Notion 人物卡 33333333-4444-4555-8666-777777777777"), true);
+  assert.equal(hasNotionSurroundingContext("新建 Notion 人物卡 418e1b43-2393-81a1-82f6-f285955e0ed6"), true);
   assert.equal(hasNotionSurroundingContext("request trace id 11111111-2222-4333-8444-555555555555 failed"), false);
 });
 
 test("entity-link 3: selectNotionTargetUrl chooses desktop or web cleanly", () => {
-  const id = "11111111222243338444555555555555";
+  const id = "b8df7f9af8db4c44b9398139ef5e851d";
   const urls = buildNotionUrls(id);
   assert.equal(urls.desktopUrl, `notion://www.notion.so/${id}`);
   assert.equal(urls.appWebUrl, `https://app.notion.com/p/${id}`);
@@ -141,7 +151,7 @@ test("entity-link 4: server resolver checks intake state, Notion API, persists d
             task_id: "413e1b43-2393-815a-ae85-f013049cb5fb",
             task: {
               id: "413e1b43-2393-815a-ae85-f013049cb5fb",
-              title: "Sample Task",
+              title: "医保任务",
               url: "https://app.notion.com/p/413e1b432393815aae85f013049cb5fb",
             },
           },
@@ -160,12 +170,12 @@ test("entity-link 4: server resolver checks intake state, Notion API, persists d
       isNotionAppInstalled: () => true,
       fetchNotionObject: async (uuid) => {
         apiCalls += 1;
-        if (uuid === "11111111-2222-4333-8444-555555555555") {
+        if (uuid === "b8df7f9a-f8db-4c44-b939-8139ef5e851d") {
           return {
             kind: "notion_page",
-            title: "Alice Lin",
+            title: "孙润田",
             icon: null,
-            url: "https://www.notion.so/11111111222243338444555555555555",
+            url: "https://www.notion.so/b8df7f9af8db4c44b9398139ef5e851d",
             parentLabel: "Database",
           };
         }
@@ -180,9 +190,9 @@ test("entity-link 4: server resolver checks intake state, Notion API, persists d
     const res1 = await handleResolveEntityRefs(
       {
         tokens: [
-          "11111111-2222-4333-8444-555555555555",
+          "b8df7f9a-f8db-4c44-b939-8139ef5e851d",
           "413e1b43-2393-815a-ae85-f013049cb5fb",
-          "99999999-8888-4777-8666-555555555555",
+          "11111111-2222-4333-8444-555555555555",
         ],
       },
       env,
@@ -190,15 +200,15 @@ test("entity-link 4: server resolver checks intake state, Notion API, persists d
     assert.equal(res1.ok, true);
     assert.equal(res1.notionTokenConfigured, true);
     assert.equal(res1.results[0]?.kind, "notion_page");
-    assert.equal(res1.results[0]?.title, "Alice Lin");
+    assert.equal(res1.results[0]?.title, "孙润田");
     assert.equal(res1.results[1]?.source, "intake_state");
-    assert.equal(res1.results[1]?.title, "Sample Task");
+    assert.equal(res1.results[1]?.title, "医保任务");
     assert.equal(res1.results[2]?.kind, "not_found");
     assert.equal(apiCalls, 2);
 
     // Second call hits memory/disk cache with 0 API calls
     const res2 = await handleResolveEntityRefs(
-      { tokens: ["11111111-2222-4333-8444-555555555555"] },
+      { tokens: ["b8df7f9a-f8db-4c44-b939-8139ef5e851d"] },
       env,
     );
     assert.equal(res2.results[0]?.source, "memory_cache");
@@ -207,36 +217,36 @@ test("entity-link 4: server resolver checks intake state, Notion API, persists d
     // Dry-run and real mocked open + protocol guard
     const openDry = await handleOpenEntityLink(
       {
-        url: "https://app.notion.com/p/11111111222243338444555555555555",
+        url: "https://app.notion.com/p/b8df7f9af8db4c44b9398139ef5e851d",
         target: "auto",
         dryRun: true,
       },
       env,
     );
     assert.equal(openDry.ok, true);
-    assert.equal(openDry.openUrl, "notion://www.notion.so/11111111222243338444555555555555");
+    assert.equal(openDry.openUrl, "notion://www.notion.so/b8df7f9af8db4c44b9398139ef5e851d");
     assert.equal(openedUrls.length, 0);
 
     const openLive = await handleOpenEntityLink(
       {
-        url: "https://app.notion.com/p/11111111222243338444555555555555",
+        url: "https://app.notion.com/p/b8df7f9af8db4c44b9398139ef5e851d",
         target: "notion-web-app",
       },
       env,
     );
     assert.equal(openLive.ok, true);
-    assert.deepEqual(openedUrls, ["https://app.notion.com/p/11111111222243338444555555555555"]);
+    assert.deepEqual(openedUrls, ["https://app.notion.com/p/b8df7f9af8db4c44b9398139ef5e851d"]);
 
     const blocked = await handleOpenEntityLink({ url: "javascript:alert(1)" }, env);
     assert.equal(blocked.ok, false);
 
     // Manage probe + clear_cache
     const probe = await handleManageEntityLinks(
-      { action: "probe", sampleText: "Alice Lin：11111111-2222-4333-8444-555555555555" },
+      { action: "probe", sampleText: "孙润田：b8df7f9a-f8db-4c44-b939-8139ef5e851d" },
       env,
     );
     assert.equal(probe.ok, true);
-    assert.equal(probe.results[0]?.title, "Alice Lin");
+    assert.equal(probe.results[0]?.title, "孙润田");
 
     await clearEntityLinkCache(env);
     const cleared = await handleManageEntityLinks({ action: "status" }, env);
@@ -268,8 +278,8 @@ test("entity-link 5: preferences storage roundtrip and localized tooltip descrip
   resetEntityLinkPreferences(mockStorage);
   assert.equal(readEntityLinkPreferences(mockStorage).notionOpenTarget, "auto");
 
-  const sampleNotionUuid = "11111111-2222-4333-8444-555555555555";
-  const sampleNotionCompact = "11111111222243338444555555555555";
+  const sampleNotionUuid = "b8df7f9a-f8db-4c44-b939-8139ef5e851d";
+  const sampleNotionCompact = "b8df7f9af8db4c44b9398139ef5e851d";
   const tip = describeEntityTooltip(
     {
       start: 0,
@@ -284,7 +294,7 @@ test("entity-link 5: preferences storage roundtrip and localized tooltip descrip
       canonicalId: sampleNotionUuid,
       compactId: sampleNotionCompact,
       kind: "notion_page",
-      title: "Alice Lin",
+      title: "孙润田",
       parentLabel: null,
       icon: null,
       webUrl: `https://app.notion.com/p/${sampleNotionCompact}`,
@@ -296,7 +306,7 @@ test("entity-link 5: preferences storage roundtrip and localized tooltip descrip
     null,
     true,
   );
-  assert.match(tip, /Notion 页面：Alice Lin/);
+  assert.match(tip, /Notion 页面：孙润田/);
 });
 
 test("entity-link 6: extracts CAD-* cadence IDs and skips negative cache on transient errors or missing token", async () => {
@@ -334,7 +344,7 @@ test("entity-link 6: extracts CAD-* cadence IDs and skips negative cache on tran
               kind: "notion_page",
               title: "Recovered Page",
               icon: null,
-              url: "https://www.notion.so/33333333444445558666777777777777",
+              url: "https://www.notion.so/418e1b43239381a182f6f285955e0ed6",
               parentLabel: "Database",
             };
       },
@@ -344,7 +354,7 @@ test("entity-link 6: extracts CAD-* cadence IDs and skips negative cache on tran
 
     // No token configured -> should not poison cache
     const noTokenRes = await handleResolveEntityRefs(
-      { tokens: ["33333333-4444-4555-8666-777777777777"] },
+      { tokens: ["418e1b43-2393-81a1-82f6-f285955e0ed6"] },
       env,
     );
     assert.equal(noTokenRes.results[0]?.kind, "not_found");
@@ -356,14 +366,14 @@ test("entity-link 6: extracts CAD-* cadence IDs and skips negative cache on tran
     env.notionEnvPaths = [envFile];
 
     const transientRes = await handleResolveEntityRefs(
-      { tokens: ["33333333-4444-4555-8666-777777777777"] },
+      { tokens: ["418e1b43-2393-81a1-82f6-f285955e0ed6"] },
       env,
     );
     assert.equal(transientRes.results[0]?.kind, "not_found");
     assert.equal(transientRes.cacheCount, 0);
 
     const recoveredRes = await handleResolveEntityRefs(
-      { tokens: ["33333333-4444-4555-8666-777777777777"] },
+      { tokens: ["418e1b43-2393-81a1-82f6-f285955e0ed6"] },
       env,
     );
     assert.equal(recoveredRes.results[0]?.kind, "notion_page");
@@ -914,7 +924,7 @@ test("entity-link 12: extracts GitHub owner/repo slugs in plain text and inline 
     "3. crazzybot/folio（MIT，Reddit r/SpecDrivenDevelopment）与 Trunks820/grow-loop（MIT）",
     "5. 2025Emma/vibe-coding-cn（MIT，23,228 星）",
     "Also see getpaseo/paseo#10248, facebook/react, and github.com/anthropics/claude-code.",
-    "Non-repos: client/entity-link-web.ts, src/index, application/json, text/html, HTTP/1.1, CI/CD, UI/UX, 2026/11, 24/7, @getpaseo/plugin, a/b/c, /tmp/demo.",
+    "Non-repos: client/entity-link-web.ts, src/index, application/json, text/html, HTTP/1.1, CI/CD, UI/UX, 2026/11, 24/7, @getpaseo/plugin, a/b/c, /Users/user.",
   ].join("\n");
 
   const candidates = findEntityCandidatesInText(sample);
@@ -959,7 +969,7 @@ test("entity-link 12: extracts GitHub owner/repo slugs in plain text and inline 
     "24/7",
     "@getpaseo/plugin",
     "a/b/c",
-    "/tmp/demo",
+    "/Users/user",
     "docs/architecture.md",
   ]) {
     assert.equal(extractGitHubRepoSlug(nonRepo), null, `should reject ${nonRepo}`);
@@ -988,10 +998,10 @@ test("entity-link 12: extracts GitHub owner/repo slugs in plain text and inline 
   assert.match(zhTip, /GitHub 仓库：https:\/\/github\.com\/microsoft\/TokenEconomizer/);
 });
 
-test("entity-link 13: rejects real-world GitHub false positives and bare framework product names", () => {
-  // Asset directories and AI gateway model IDs
-  const assetAndModelFalsePositives = [
-    "01-characters/mascot-alpha",
+test("entity-link 13: rejects thread 1d564924 & 33-thread corpus GitHub false positives and bare framework product names", () => {
+  // Exact false positives from screenshot thread 1d564924-728d-49c6-98dd-8d6cb6089fbd
+  const thread1d564924FalsePositives = [
+    "01-characters/yaxiaochai",
     "a6api/nano-banana-pro",
     "a6api/nano-banana-2.1",
     "00-style-bibles/pastel-cartoon-two-panel",
@@ -1054,7 +1064,7 @@ test("entity-link 13: rejects real-world GitHub false positives and bare framewo
     "openrouter/auto",
     "siliconflow/SenseVoiceSmall",
   ];
-  for (const fp of [...assetAndModelFalsePositives, ...corpusFalsePositives]) {
+  for (const fp of [...thread1d564924FalsePositives, ...corpusFalsePositives]) {
     assert.equal(extractGitHubRepoSlug(fp), null, `expected pre-filter rejection for ${fp}`);
   }
 
@@ -1065,17 +1075,17 @@ test("entity-link 13: rejects real-world GitHub false positives and bare framewo
     "getpaseo/paseo#11455",
     "getpaseo/paseo#11610",
     "microsoft/TokenEconomizer",
-    "example-org/studio-app",
-    "example-org/studio-app#434",
-    "example-org/workflow-kit#124",
+    "HBAI-Ltd/Toonflow-app",
+    "HBAI-Ltd/Toonflow-app#434",
+    "JasprW/flowly#124",
     "vecyang1/paseo-powerpack",
-    "acme-org/workflow-kit",
-    "acme-org/paseo-fork",
-    "acme-org/private-hub",
-    "acme-org/private-pipeline",
-    "acme-org/private-studio",
-    "acme-org/private-vault",
-    "acme-org/private-crm",
+    "vecyang1/flowly",
+    "vecyang1/paseo",
+    "vecyang1/vecyang-personal-hub",
+    "vecyang1/content-pipeline-sidecar",
+    "vecyang1/content-strategy-studio",
+    "vecyang1/vec-2nd-brain",
+    "vecyang1/deal-desk",
     "vercel/next.js",
     "devdotfast/whiteboard",
     "crazzybot/folio",
@@ -1090,11 +1100,11 @@ test("entity-link 13: rejects real-world GitHub false positives and bare framewo
   // Bare framework/runtime product names must NOT trigger plain-text file lookups,
   // while explicit paths or line-suffixed references still resolve as files.
   const proseWithFrameworks =
-    "Prioritize Next.js and Node.js with Vue.js or Bun.sh, then edit ./next.js, src/node.js, and team_notes.md.";
+    "Prioritize Next.js and Node.js with Vue.js or Bun.sh, then edit ./next.js, src/node.js, and people_network.md.";
   const fileCandidates = findEntityCandidatesInText(proseWithFrameworks)
     .filter((c) => c.kind === "file-path")
     .map((c) => c.token);
-  assert.deepEqual(fileCandidates, ["./next.js", "src/node.js", "team_notes.md"]);
+  assert.deepEqual(fileCandidates, ["./next.js", "src/node.js", "people_network.md"]);
 });
 
 test("entity-link 14: server GitHub verification enforces local-path precedence, git remotes, private repo auth, negative cache, and transient retry", async () => {
@@ -1109,7 +1119,7 @@ test("entity-link 14: server GitHub verification enforces local-path precedence,
       path.join(wsDir, ".git", "config"),
       [
         '[remote "origin"]',
-        `\turl = ${["git", "github.com:acme-org/private-vault.git"].join("@")}`,
+        "\turl = git@" + "github.com:example-org/sample-vault.git",
         '[remote "upstream"]',
         "\turl = https://github.com/getpaseo/paseo.git",
       ].join("\n"),
@@ -1119,9 +1129,9 @@ test("entity-link 14: server GitHub verification enforces local-path precedence,
     // Pure git-config parser test
     assert.deepEqual(
       extractGitHubRemotesFromGitConfig(
-        `url = ${["git", "github.com:vecyang1/paseo-powerpack.git"].join("@")}\nurl = https://github.com/example-org/studio-app`,
+        "url = git@" + "github.com:vecyang1/paseo-powerpack.git\nurl = https://github.com/HBAI-Ltd/Toonflow-app",
       ),
-      ["vecyang1/paseo-powerpack", "example-org/studio-app"],
+      ["vecyang1/paseo-powerpack", "HBAI-Ltd/Toonflow-app"],
     );
 
     let apiCalls = 0;
@@ -1150,19 +1160,19 @@ test("entity-link 14: server GitHub verification enforces local-path precedence,
             language: "TypeScript",
           };
         }
-        if (key === "acme-org/private-pipeline") {
+        if (key === "vecyang1/content-pipeline-sidecar") {
           // Simulates real GitHub behavior: 404 when unauthenticated, 200 when authenticated
           if (!tok) return null;
           return {
-            fullName: "acme-org/private-pipeline",
-            htmlUrl: "https://github.com/acme-org/private-pipeline",
+            fullName: "vecyang1/content-pipeline-sidecar",
+            htmlUrl: "https://github.com/vecyang1/content-pipeline-sidecar",
             description: "Private content pipeline",
             isPrivate: true,
             stars: 0,
             language: "Python",
           };
         }
-        if (key === "example-org/studio-app") {
+        if (key === "hbai-ltd/toonflow-app") {
           if (transientOnce) {
             transientOnce = false;
             return {
@@ -1176,8 +1186,8 @@ test("entity-link 14: server GitHub verification enforces local-path precedence,
             };
           }
           return {
-            fullName: "example-org/studio-app",
-            htmlUrl: "https://github.com/example-org/studio-app",
+            fullName: "HBAI-Ltd/Toonflow-app",
+            htmlUrl: "https://github.com/HBAI-Ltd/Toonflow-app",
             description: "AI video studio",
             isPrivate: false,
             stars: 1200,
@@ -1195,13 +1205,13 @@ test("entity-link 14: server GitHub verification enforces local-path precedence,
       {
         tokens: [
           "wi-web-kit/url-state",
-          "acme-org/private-vault",
+          "example-org/sample-vault",
           "getpaseo/paseo#10248",
           "microsoft/TokenEconomizer",
           "openai/gpt-5",
           "google/gemini-2.5-pro",
-          "acme-org/private-pipeline",
-          "example-org/studio-app#434",
+          "vecyang1/content-pipeline-sidecar",
+          "HBAI-Ltd/Toonflow-app#434",
         ],
         workspaceRoot: wsDir,
       },
@@ -1216,8 +1226,8 @@ test("entity-link 14: server GitHub verification enforces local-path precedence,
     assert.equal(byTok.get("wi-web-kit/url-state")?.source, "local_path_excluded");
 
     // Local git remotes resolve with 0 network (including private repos and #issue links!)
-    assert.equal(byTok.get("acme-org/private-vault")?.kind, "github_repo");
-    assert.equal(byTok.get("acme-org/private-vault")?.source, "local_git_remote");
+    assert.equal(byTok.get("example-org/sample-vault")?.kind, "github_repo");
+    assert.equal(byTok.get("example-org/sample-vault")?.source, "local_git_remote");
     assert.equal(byTok.get("getpaseo/paseo#10248")?.kind, "github_repo");
     assert.equal(byTok.get("getpaseo/paseo#10248")?.source, "local_git_remote");
     assert.equal(byTok.get("getpaseo/paseo#10248")?.webUrl, "https://github.com/getpaseo/paseo/issues/10248");
@@ -1232,8 +1242,8 @@ test("entity-link 14: server GitHub verification enforces local-path precedence,
     assert.equal(byTok.get("google/gemini-2.5-pro")?.kind, "not_found");
 
     // Private repo unauthed -> 404 temporarily, transient rate-limit on Toonflow -> not poisoned
-    assert.equal(byTok.get("acme-org/private-pipeline")?.kind, "not_found");
-    assert.equal(byTok.get("example-org/studio-app#434")?.kind, "not_found");
+    assert.equal(byTok.get("vecyang1/content-pipeline-sidecar")?.kind, "not_found");
+    assert.equal(byTok.get("HBAI-Ltd/Toonflow-app#434")?.kind, "not_found");
 
     const callsAfterFirst = apiCalls;
 
@@ -1251,11 +1261,11 @@ test("entity-link 14: server GitHub verification enforces local-path precedence,
     assert.equal(resCached.results[0]?.webUrl, "https://github.com/getpaseo/paseo/issues/11610");
 
     // Now simulate authenticated `gh` token: unauthed negative cache entry upgrades immediately,
-    // AND transient error on example-org/studio-app recovers immediately!
-    ghTokenValue = "test-authenticated-token";
+    // AND transient error on HBAI-Ltd/Toonflow-app recovers immediately!
+    ghTokenValue = "gho_test_authenticated_token";
     const resAuthed = await handleResolveEntityRefs(
       {
-        tokens: ["acme-org/private-pipeline", "example-org/studio-app#434"],
+        tokens: ["vecyang1/content-pipeline-sidecar", "HBAI-Ltd/Toonflow-app#434"],
         workspaceRoot: wsDir,
       },
       env,
@@ -1266,7 +1276,7 @@ test("entity-link 14: server GitHub verification enforces local-path precedence,
     assert.equal(resAuthed.results[1]?.kind, "github_repo");
     assert.equal(
       resAuthed.results[1]?.webUrl,
-      "https://github.com/example-org/studio-app/issues/434",
+      "https://github.com/HBAI-Ltd/Toonflow-app/issues/434",
     );
 
     // GitHub-only batches must NOT emit default-only `knownCodePrefixes` / `codeSourceCount: 0`
@@ -1278,7 +1288,7 @@ test("entity-link 14: server GitHub verification enforces local-path precedence,
     const probe = await handleManageEntityLinks(
       {
         action: "probe",
-        sampleText: "检查 01-characters/mascot-alpha 与 a6api/nano-banana-pro 和 microsoft/TokenEconomizer",
+        sampleText: "检查 01-characters/yaxiaochai 与 a6api/nano-banana-pro 和 microsoft/TokenEconomizer",
         workspaceRoot: wsDir,
       },
       env,
@@ -1393,7 +1403,7 @@ test("entity-link 15: Notion not_found never overridden by prose, verified GitHu
 
   // Self-test routes GitHub slugs through server verification and separates githubResults
   const selfTest = await runEntityLinkSelfTest(
-    "检查 01-characters/mascot-alpha 与 microsoft/TokenEconomizer 与 openai/gpt-5",
+    "检查 01-characters/yaxiaochai 与 microsoft/TokenEconomizer 与 openai/gpt-5",
     {
       client: {
         resolveEntities: async ({ tokens }) => ({
@@ -1434,39 +1444,10 @@ test("entity-link 16: ast-grep rules flag unverified GitHub pill assign & Notion
   const root = path.join(import.meta.dirname, "..");
   const rulePath = path.join(root, "rules", "ast-grep", "ts-no-unverified-entity-links.yml");
   assert.ok(fsSync.existsSync(rulePath), `missing ast-grep rule: ${rulePath}`);
-  const ruleText = fsSync.readFileSync(rulePath, "utf8");
-  assert.match(ruleText, /id:\s*ts-no-unverified-github-pill/);
-  assert.match(ruleText, /id:\s*ts-no-notion-not-found-context-override/);
 
   const astGrepBin =
     ["/opt/homebrew/bin/ast-grep", "/usr/local/bin/ast-grep"].find((p) => fsSync.existsSync(p)) ??
     "ast-grep";
-  const versionProbe = spawnSync(astGrepBin, ["--version"], { encoding: "utf8" });
-  const hasAstGrep =
-    versionProbe.error == null && versionProbe.status === 0;
-
-  if (!hasAstGrep) {
-    // Portable fallback when global ast-grep CLI is absent (e.g. minimal Linux CI runners):
-    // still enforce both forbidden patterns across client/*.ts{,x} (RED/GREEN verified).
-    const unverifiedPillRe = /setAttribute\s*\(\s*GITHUB_REPO_PILL_ATTR\s*,\s*(?:ghRepo\.slug|ghRepo\.canonicalSlug)\s*\)/;
-    const notionNotFoundOverrideRe =
-      /\(\s*![A-Za-z_$][\w$]*\s*\|\|\s*[A-Za-z_$][\w$]*\.kind\s*===\s*["']not_found["']\s*\)\s*&&\s*hasNotionSurroundingContext\s*\(/;
-    const badSnippet = [
-      "code.setAttribute(GITHUB_REPO_PILL_ATTR, ghRepo.slug);",
-      "const contextMatch = (!notionRes || notionRes.kind === 'not_found') && hasNotionSurroundingContext(surrounding);",
-    ].join("\n");
-    assert.match(badSnippet, unverifiedPillRe);
-    assert.match(badSnippet, notionNotFoundOverrideRe);
-
-    const clientDir = path.join(root, "client");
-    for (const entry of fsSync.readdirSync(clientDir)) {
-      if (!/\.(?:ts|tsx)$/.test(entry)) continue;
-      const src = fsSync.readFileSync(path.join(clientDir, entry), "utf8");
-      assert.doesNotMatch(src, unverifiedPillRe, `unverified GitHub pill assignment in client/${entry}`);
-      assert.doesNotMatch(src, notionNotFoundOverrideRe, `Notion not_found override in client/${entry}`);
-    }
-    return;
-  }
 
   const scanRule = (targetRelPaths: string[], cwd: string) => {
     const res = spawnSync(astGrepBin, ["scan", "--rule", rulePath, "--json", ...targetRelPaths], {
@@ -1531,14 +1512,14 @@ test("entity-link 17: pill removers clear CHECKED_ATTR & title for toggle OFF->O
   };
 
   for (const [kind, pillAttr, metaAttr, testId] of [
-    ["github", GITHUB_REPO_PILL_ATTR, "data-vec-github-repo-meta", "paseo-finder-inline-github-pill-getpaseo/paseo"],
-    ["notion", NOTION_PILL_ATTR, "data-vec-notion-meta", "paseo-finder-inline-notion-pill-PAIN-007"],
-    ["cadence", CADENCE_PILL_ATTR, "data-vec-cadence-meta", "paseo-finder-inline-cadence-pill-CAD-20261015-test"],
+    ["github", GITHUB_REPO_PILL_ATTR, GITHUB_REPO_PILL_V2_META_ATTR, `${GITHUB_REPO_PILL_V2_TESTID_PREFIX}getpaseo/paseo`],
+    ["notion", NOTION_PILL_ATTR, NOTION_PILL_V2_META_ATTR, `${NOTION_PILL_V2_TESTID_PREFIX}PAIN-007`],
+    ["cadence", CADENCE_PILL_ATTR, CADENCE_PILL_V2_META_ATTR, `${CADENCE_PILL_V2_TESTID_PREFIX}CAD-20261015-test`],
   ] as const) {
     const el = makeFakeCode({
       [pillAttr]: "val",
       [metaAttr]: "· meta",
-      "data-vec-notion-checked": "sig-1",
+      [ENTITY_PILL_V2_CHECKED_ATTR]: "sig-1",
       role: "link",
       tabindex: "0",
       title: "stale tooltip",
@@ -1547,12 +1528,12 @@ test("entity-link 17: pill removers clear CHECKED_ATTR & title for toggle OFF->O
     assert.equal(clearInlineEntityPill(el, kind), true);
     assert.equal(el.hasAttribute(pillAttr), false);
     assert.equal(el.hasAttribute(metaAttr), false);
-    assert.equal(el.hasAttribute("data-vec-notion-checked"), false, `${kind} must clear CHECKED_ATTR`);
+    assert.equal(el.hasAttribute(ENTITY_PILL_V2_CHECKED_ATTR), false, `${kind} must clear CHECKED_ATTR`);
     assert.equal(el.hasAttribute("title"), false, `${kind} must clear stale title`);
     assert.equal(el.hasAttribute("role"), false);
     assert.equal(el.hasAttribute("tabindex"), false);
     assert.equal(el.hasAttribute("data-testid"), false);
-    assert.deepEqual(el.removedProps, ["--vec-notion-dot"]);
+    assert.deepEqual(el.removedProps, [ENTITY_PILL_V2_DOT_VAR]);
   }
 
   // 2. GitHub-only probe response (omitting knownCodePrefixes) must preserve previously hydrated custom prefixes

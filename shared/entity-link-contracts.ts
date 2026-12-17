@@ -39,9 +39,9 @@ export const DEFAULT_ENTITY_LINK_PREFERENCES: EntityLinkPreferences = {
 };
 
 export const DEFAULT_ENTITY_LINK_SAMPLE =
-  "• Alice Lin：11111111-2222-4333-8444-555555555555；已落库 PAIN-007 与 PAIN-008；并更新 team_notes.md，补充核实记录。";
+  "• 孙润田：b8df7f9a-f8db-4c44-b939-8139ef5e851d；已落库 PAIN-007 与 PAIN-008；并更新 people_network.md，补充核实记录。";
 export const DEFAULT_ENTITY_LINK_SAMPLE_EN =
-  "• Profile card: 11111111-2222-4333-8444-555555555555; tracked PAIN-007 & PAIN-008; updated team_notes.md (notes).";
+  "• Profile card: b8df7f9a-f8db-4c44-b939-8139ef5e851d; tracked PAIN-007 & PAIN-008; updated people_network.md (notes).";
 
 export const EntityKindSchema = z.enum([
   "notion_page",
@@ -635,7 +635,7 @@ export function buildGitHubRepoUrl(slug: string): string {
 /**
  * Extracts a candidate GitHub `owner/repo` (or `owner/repo#123`) slug while rejecting local
  * paths, numbered asset folders (`01-characters/...`), git branch/remote refs (`origin/main`,
- * `feat/...`, `fix/...`), AI model gateway IDs (`openrouter/...`), Notion short-code pairs
+ * `feat/...`, `fix/...`), AI model gateway IDs (`a6api/...`), Notion short-code pairs
  * (`Q-024/Q-025`), MIME types, numeric ratios/units (`30M/yr`, `4xx/5xx`, `5ml/6ml`),
  * medical/all-caps prose pairs (`L5/S1`, `RED/GREEN`, `EN/ZH`), and HTTP versions.
  *
@@ -927,7 +927,7 @@ export function findEntityCandidatesInText(
     }
   }
 
-  // 5. Plain-text file paths (ASCII adjacent to CJK like `更新team_notes.md`, or CJK filenames like `至 会议纪要.md`)
+  // 5. Plain-text file paths (ASCII adjacent to CJK like `更新people_network.md`, or CJK filenames like `至 毛生.md`)
   if (enableFiles) {
     for (const fileRe of [ASCII_PLAIN_FILE_RE, CJK_PLAIN_FILE_RE]) {
       fileRe.lastIndex = 0;

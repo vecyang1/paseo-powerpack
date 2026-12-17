@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
@@ -9,8 +9,13 @@ import type {
   IntakeAnswerPreview,
   IntakeDecisionItem,
   IntakeDecisionOption,
+  MetaEvolutionHumanDecision,
+  MetaEvolutionOwnerBatch,
+  MetaEvolutionSummary,
+  SignalAuditSummary,
   manageIntakeDecisionsRpc,
 } from "../shared/intake-decisions-contracts";
+import { readJsonFileCached } from "./agent-index-cache";
 
 const execFileAsync = promisify(execFile);
 
@@ -39,16 +44,27 @@ function shortenHome(rawPath: string, homeDir: string): string {
   return root && rawPath.startsWith(`${root}/`) ? `~${rawPath.slice(root.length)}` : rawPath;
 }
 
-function defaultCliPath(homeDir: string): string {
+async function pathExistsAsync(targetPath: string): Promise<boolean> {
+  try {
+    await fs.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function defaultCliPathAsync(homeDir: string): Promise<string> {
   const envBin = process.env.PASEO_INTAKE_CLI;
   if (envBin && envBin.trim()) return envBin.trim();
   const localBin = path.join(homeDir, ".local", "bin", "antigravity-ops");
-  return fs.existsSync(localBin) ? localBin : "antigravity-ops";
+  return (await pathExistsAsync(localBin)) ? localBin : "antigravity-ops";
 }
 
 function createDefaultExec(homeDir: string): IntakeCliExec {
-  const bin = defaultCliPath(homeDir);
+  let resolvedBinPromise: Promise<string> | null = null;
   return async (args: string[], opts?: { timeoutMs?: number }) => {
+    resolvedBinPromise ??= defaultCliPathAsync(homeDir);
+    const bin = await resolvedBinPromise;
     const { stdout, stderr } = await execFileAsync(bin, ["intake", ...args], {
       timeout: opts?.timeoutMs ?? 25_000,
       maxBuffer: 4 * 1024 * 1024,
@@ -72,13 +88,9 @@ function parseJsonObject(raw: string): Json | null {
   }
 }
 
-function readJsonFile(filePath: string): Json | null {
-  try {
-    if (!fs.existsSync(filePath)) return null;
-    return parseJsonObject(fs.readFileSync(filePath, "utf-8"));
-  } catch {
-    return null;
-  }
+async function readJsonFileAsync(filePath: string): Promise<Json | null> {
+  const parsed = await readJsonFileCached<unknown>(filePath, { statTtlMs: 1_000 });
+  return isRecord(parsed) ? parsed : null;
 }
 
 function mapOption(raw: unknown, idx: number): IntakeDecisionOption | null {
@@ -167,19 +179,31 @@ const DEFAULT_INCLUDE_SOURCES = [
   "email triage cadence",
   "github comment intake",
   "github ci intake",
+  "meta cadence evolution",
 ];
 
-function readLocalIntakeConfig(intakeHome: string): {
+async function readLocalIntakeConfig(intakeHome: string): Promise<{
   maxDecisionRounds: number;
   maxConcurrent: number;
   externalScanEnabled: boolean;
   includeSources: string[];
   githubScanIntervalMinutes: number;
   emailScanIntervalMinutes: number;
+  githubOssTriggerPolicy: string;
+  githubPrBotMinSeverity: string;
+  githubEmailOssFallback: boolean;
+  metaEvolutionEnabled: boolean;
+  maxOpenMetaTasks: number;
+  metaEvolutionWindowDays: number;
+  metaEvolutionCooldownDays: number;
   lastExternalScanAt: string | null;
-} {
-  const raw = readJsonFile(path.join(intakeHome, "config.json")) ?? {};
-  const stateRaw = readJsonFile(path.join(intakeHome, "state.json")) ?? {};
+}> {
+  const [rawCfg, rawState] = await Promise.all([
+    readJsonFileAsync(path.join(intakeHome, "config.json")),
+    readJsonFileAsync(path.join(intakeHome, "state.json")),
+  ]);
+  const raw = rawCfg ?? {};
+  const stateRaw = rawState ?? {};
   const extMeta = isRecord(stateRaw.external_scan) ? stateRaw.external_scan : null;
   const includeSources = Array.isArray(raw.include_sources)
     ? raw.include_sources.filter((s): s is string => typeof s === "string")
@@ -192,8 +216,126 @@ function readLocalIntakeConfig(intakeHome: string): {
     includeSources,
     githubScanIntervalMinutes: asNumber(raw.github_scan_interval_minutes, 15),
     emailScanIntervalMinutes: asNumber(raw.email_scan_interval_minutes, 120),
+    githubOssTriggerPolicy: asString(raw.github_oss_trigger_policy, "strict_actionable"),
+    githubPrBotMinSeverity: asString(raw.github_pr_bot_min_severity, "p2"),
+    githubEmailOssFallback:
+      typeof raw.github_email_oss_fallback === "boolean" ? raw.github_email_oss_fallback : false,
+    metaEvolutionEnabled:
+      typeof raw.meta_evolution_enabled === "boolean" ? raw.meta_evolution_enabled : true,
+    maxOpenMetaTasks: asNumber(raw.max_open_meta_tasks, 4),
+    metaEvolutionWindowDays: asNumber(raw.meta_evolution_window_days, 30),
+    metaEvolutionCooldownDays: asNumber(raw.meta_evolution_cooldown_days, 7),
     lastExternalScanAt:
       asString(extMeta?.last_run_at) || asString(extMeta?.last_github_at) || null,
+  };
+}
+
+function mapMetaEvolutionSummary(raw: Json | null): MetaEvolutionSummary | null {
+  if (!raw) return null;
+  const byLayer = isRecord(raw.by_layer) ? raw.by_layer : {};
+  const rawBatches = Array.isArray(raw.owner_batches) ? raw.owner_batches : [];
+  const parsedBatches: MetaEvolutionOwnerBatch[] = rawBatches
+    .map((entry): MetaEvolutionOwnerBatch | null => {
+      if (!isRecord(entry)) return null;
+      const ownerKey = asString(entry.owner_key).trim();
+      if (!ownerKey) return null;
+      const titles = Array.isArray(entry.titles)
+        ? entry.titles.filter((t): t is string => typeof t === "string").slice(0, 4)
+        : [];
+      return {
+        ownerKey,
+        ownerLabel: asString(entry.owner_label).trim() || ownerKey,
+        count: asNumber(entry.count, 0),
+        maxSeverity: asString(entry.max_severity, "MEDIUM"),
+        status: asString(entry.status, "ready_to_dispatch"),
+        cooldownUntil: asString(entry.cooldown_until) || null,
+        titles,
+      };
+    })
+    .filter((entry): entry is MetaEvolutionOwnerBatch => entry !== null);
+  const readyBatchesCount = parsedBatches.filter((b) => b.status === "ready_to_dispatch").length;
+
+  const rawHuman = Array.isArray(raw.human_decisions) ? raw.human_decisions : [];
+  const parsedHuman: MetaEvolutionHumanDecision[] = rawHuman
+    .map((entry): MetaEvolutionHumanDecision | null => {
+      if (!isRecord(entry)) return null;
+      const id = asString(entry.id).trim();
+      const title = asString(entry.title).trim();
+      if (!id && !title) return null;
+      return {
+        id: id || title,
+        ownerKey: asString(entry.owner_key).trim(),
+        severity: asString(entry.severity, "MEDIUM"),
+        title: title || id,
+        reason: asString(entry.reason),
+      };
+    })
+    .filter((entry): entry is MetaEvolutionHumanDecision => entry !== null);
+
+  const maxOpenMetaTasks = asNumber(raw.max_open_meta_tasks, 4);
+  const openMetaTasksCount = asNumber(raw.open_meta_tasks_count, 0);
+  const availableSlots = asNumber(
+    raw.available_slots,
+    Math.max(0, maxOpenMetaTasks - openMetaTasksCount),
+  );
+  const dispatched = Array.isArray(raw.dispatched) ? raw.dispatched : [];
+  const errors = Array.isArray(raw.errors)
+    ? raw.errors.filter((x): x is string => typeof x === "string")
+    : [];
+
+  return {
+    generatedAt: asString(raw.generated_at) || null,
+    dryRun: Boolean(raw.dry_run),
+    windowDays: asNumber(raw.window_days, 30),
+    hotDays: asNumber(raw.hot_days, 7),
+    enabled: typeof raw.enabled === "boolean" ? raw.enabled : true,
+    maxOpenMetaTasks,
+    cooldownDays: asNumber(raw.cooldown_days, 7),
+    openMetaTasksCount,
+    availableSlots,
+    candidatesTotal: asNumber(raw.candidates_total, 0),
+    safeAutoHealCount: asNumber(byLayer.safe_auto_heal, 0),
+    autoDispatchEngineeringCount: asNumber(byLayer.auto_dispatch_engineering, 0),
+    humanDecisionCount: asNumber(byLayer.human_decision, parsedHuman.length),
+    ownerBatchesCount: parsedBatches.length,
+    readyBatchesCount,
+    ownerBatches: parsedBatches.slice(0, 12),
+    humanDecisions: parsedHuman.slice(0, 8),
+    dispatchedCount: dispatched.length,
+    errors,
+  };
+}
+
+function mapSignalAuditSummary(raw: Json | null): SignalAuditSummary | null {
+  if (!raw) return null;
+  const oss = isRecord(raw.oss) ? raw.oss : {};
+  const ci = isRecord(raw.ci) ? raw.ci : {};
+  const rawActors = Array.isArray(oss.top_noise_actors) ? oss.top_noise_actors : [];
+  const topNoiseActors = rawActors
+    .map((entry) => {
+      if (!isRecord(entry)) return null;
+      const actor = asString(entry.actor).trim();
+      if (!actor) return null;
+      return { actor, count: asNumber(entry.count, 0) };
+    })
+    .filter((entry): entry is { actor: string; count: number } => entry !== null)
+    .slice(0, 6);
+  const recs = Array.isArray(raw.recommendations) ? raw.recommendations : [];
+  const applied = Array.isArray(raw.applied) ? raw.applied : [];
+  return {
+    generatedAt: asString(raw.generated_at) || null,
+    windowDays: asNumber(raw.window_days, 14),
+    needsAttention: Boolean(raw.needs_attention),
+    ossTotal: asNumber(oss.total, 0),
+    ossSpawned: asNumber(oss.spawned, 0),
+    ossProductive: asNumber(oss.productive, 0),
+    ossNoopWaste: asNumber(oss.noop_waste, 0),
+    ossWasteRate: asNumber(oss.waste_rate, 0),
+    ossSuppressedHigh: asNumber(oss.suppressed_high_signal, 0),
+    ciBillingLocked: asNumber(ci.billing_locked, 0),
+    topNoiseActors,
+    recommendationsCount: recs.length,
+    appliedCount: applied.length,
   };
 }
 
@@ -274,7 +416,7 @@ export async function handleManageIntakeDecisions(
   const loadSnapshot = async (forceRefresh: boolean): Promise<{ available: boolean; digest: Json | null }> => {
     const queueFile = path.join(intakeHome, "review_queue.json");
     if (!forceRefresh) {
-      const cached = readJsonFile(queueFile);
+      const cached = await readJsonFileAsync(queueFile);
       if (cached && digestHasStructuredOptions(cached)) {
         return { available: true, digest: cached };
       }
@@ -284,18 +426,63 @@ export async function handleManageIntakeDecisions(
       const fresh = parseJsonObject(stdout);
       if (fresh) return { available: true, digest: fresh };
     } catch {
-      const fallback = readJsonFile(queueFile);
+      const fallback = await readJsonFileAsync(queueFile);
       if (fallback) return { available: true, digest: fallback };
     }
-    return { available: fs.existsSync(intakeHome), digest: null };
+    return { available: await pathExistsAsync(intakeHome), digest: null };
   };
 
   let preview: IntakeAnswerPreview | null = null;
   let externalScan: ExternalScanSummary | null = null;
+  let signalAudit: SignalAuditSummary | null = null;
+  let metaEvolution: MetaEvolutionSummary | null = null;
   let actionMessage = "";
   let actionOk = true;
 
-  if (action === "scan_external") {
+  if (action === "meta_evolve") {
+    const dryRun = input.dryRun !== false;
+    const args = ["meta-evolve", dryRun ? "--dry-run" : "--execute"];
+    if (input.windowDays !== undefined) {
+      args.push("--window-days", String(input.windowDays));
+    }
+    args.push("--json");
+    const timeoutMs = dryRun ? 35_000 : 90_000;
+    try {
+      const { stdout } = await exec(args, { timeoutMs });
+      const parsed = parseJsonObject(stdout);
+      if (parsed) {
+        metaEvolution = mapMetaEvolutionSummary(parsed);
+        actionOk = (metaEvolution?.errors.length ?? 0) === 0;
+        const prefix = dryRun ? "Dry-run meta-evolution" : "Meta-evolution";
+        actionMessage = `${prefix} (${metaEvolution?.windowDays ?? 30}d): ${metaEvolution?.openMetaTasksCount ?? 0}/${metaEvolution?.maxOpenMetaTasks ?? 4} open (${metaEvolution?.availableSlots ?? 0} slots), ${metaEvolution?.ownerBatchesCount ?? 0} batches, ${metaEvolution?.humanDecisionCount ?? 0} human decisions`;
+      } else {
+        actionOk = false;
+        actionMessage = "Failed to parse meta-evolution output";
+      }
+    } catch (err) {
+      actionOk = false;
+      actionMessage = err instanceof Error ? err.message : String(err);
+    }
+  } else if (action === "audit_signals") {
+    const days = input.days ?? 14;
+    const args = ["audit", "--days", String(days), "--json"];
+    if (input.applySafe) args.push("--apply-safe");
+    try {
+      const { stdout } = await exec(args, { timeoutMs: 20_000 });
+      const parsed = parseJsonObject(stdout);
+      if (parsed) {
+        signalAudit = mapSignalAuditSummary(parsed);
+        const pct = Math.round((signalAudit?.ossWasteRate ?? 0) * 100);
+        actionMessage = `Signal audit (${days}d): OSS ${signalAudit?.ossProductive ?? 0}/${signalAudit?.ossSpawned ?? 0} productive, waste ${pct}%, recs ${signalAudit?.recommendationsCount ?? 0}`;
+      } else {
+        actionOk = false;
+        actionMessage = "Failed to parse intake signal audit output";
+      }
+    } catch (err) {
+      actionOk = false;
+      actionMessage = err instanceof Error ? err.message : String(err);
+    }
+  } else if (action === "scan_external") {
     const sources = (input.sources ?? "github").trim() || "github";
     const dryRun = input.dryRun !== false;
     const args = ["scan-external", "--sources", sources, "--json"];
@@ -339,7 +526,7 @@ export async function handleManageIntakeDecisions(
   } else if (action === "preview_answer" || action === "answer" || action === "resolve_done") {
     const target = (input.taskId ?? "").trim();
     if (!target) {
-      const fallbackCfg = readLocalIntakeConfig(intakeHome);
+      const fallbackCfg = await readLocalIntakeConfig(intakeHome);
       return {
         ok: false,
         available: true,
@@ -355,8 +542,17 @@ export async function handleManageIntakeDecisions(
         includeSources: fallbackCfg.includeSources,
         githubScanIntervalMinutes: fallbackCfg.githubScanIntervalMinutes,
         emailScanIntervalMinutes: fallbackCfg.emailScanIntervalMinutes,
+        githubOssTriggerPolicy: fallbackCfg.githubOssTriggerPolicy,
+        githubPrBotMinSeverity: fallbackCfg.githubPrBotMinSeverity,
+        githubEmailOssFallback: fallbackCfg.githubEmailOssFallback,
+        metaEvolutionEnabled: fallbackCfg.metaEvolutionEnabled,
+        maxOpenMetaTasks: fallbackCfg.maxOpenMetaTasks,
+        metaEvolutionWindowDays: fallbackCfg.metaEvolutionWindowDays,
+        metaEvolutionCooldownDays: fallbackCfg.metaEvolutionCooldownDays,
         lastExternalScanAt: fallbackCfg.lastExternalScanAt,
         externalScan: null,
+        signalAudit: null,
+        metaEvolution: null,
         items: [],
         preview: null,
         message: "Missing taskId",
@@ -392,8 +588,16 @@ export async function handleManageIntakeDecisions(
   }
 
   const shouldRefresh = Boolean(input.refresh) || action === "answer" || action === "resolve_done";
-  const { available, digest } = await loadSnapshot(shouldRefresh);
-  const cfg = readLocalIntakeConfig(intakeHome);
+  const [{ available, digest }, cfg, cachedAuditRaw, cachedMetaRaw] = await Promise.all([
+    loadSnapshot(shouldRefresh),
+    readLocalIntakeConfig(intakeHome),
+    signalAudit ? Promise.resolve(null) : readJsonFileAsync(path.join(intakeHome, "signal_audit.json")),
+    metaEvolution
+      ? Promise.resolve(null)
+      : readJsonFileAsync(path.join(intakeHome, "meta_evolution_state.json")),
+  ]);
+  const resolvedAudit = signalAudit ?? mapSignalAuditSummary(cachedAuditRaw);
+  const resolvedMeta = metaEvolution ?? mapMetaEvolutionSummary(cachedMetaRaw);
 
   if (!digest) {
     return {
@@ -412,8 +616,17 @@ export async function handleManageIntakeDecisions(
       includeSources: cfg.includeSources,
       githubScanIntervalMinutes: cfg.githubScanIntervalMinutes,
       emailScanIntervalMinutes: cfg.emailScanIntervalMinutes,
+      githubOssTriggerPolicy: cfg.githubOssTriggerPolicy,
+      githubPrBotMinSeverity: cfg.githubPrBotMinSeverity,
+      githubEmailOssFallback: cfg.githubEmailOssFallback,
+      metaEvolutionEnabled: cfg.metaEvolutionEnabled,
+      maxOpenMetaTasks: cfg.maxOpenMetaTasks,
+      metaEvolutionWindowDays: cfg.metaEvolutionWindowDays,
+      metaEvolutionCooldownDays: cfg.metaEvolutionCooldownDays,
       lastExternalScanAt: cfg.lastExternalScanAt,
       externalScan,
+      signalAudit: resolvedAudit,
+      metaEvolution: resolvedMeta,
       items: [],
       preview,
       message: actionMessage || (available ? "Decision queue empty" : "Intake router not configured on this host"),
@@ -441,8 +654,17 @@ export async function handleManageIntakeDecisions(
     includeSources: cfg.includeSources,
     githubScanIntervalMinutes: cfg.githubScanIntervalMinutes,
     emailScanIntervalMinutes: cfg.emailScanIntervalMinutes,
+    githubOssTriggerPolicy: cfg.githubOssTriggerPolicy,
+    githubPrBotMinSeverity: cfg.githubPrBotMinSeverity,
+    githubEmailOssFallback: cfg.githubEmailOssFallback,
+    metaEvolutionEnabled: cfg.metaEvolutionEnabled,
+    maxOpenMetaTasks: cfg.maxOpenMetaTasks,
+    metaEvolutionWindowDays: cfg.metaEvolutionWindowDays,
+    metaEvolutionCooldownDays: cfg.metaEvolutionCooldownDays,
     lastExternalScanAt: cfg.lastExternalScanAt,
     externalScan,
+    signalAudit: resolvedAudit,
+    metaEvolution: resolvedMeta,
     items,
     preview,
     message: actionMessage || `${actionableCount} pending decisions`,

@@ -14,7 +14,684 @@
  *    `window.__paseoFinderDomBus`.
  */
 
-import { isPluginInternalMutationBatch } from "./dom-overlay-guard";
+import { isPluginInternalMutationBatch, PLUGIN_INJECTED_ATTR } from "./dom-overlay-guard";
+import { POWERPACK_WINDOW_PROTOCOL } from "../shared/powerpack-protocol";
+
+export const PLUGIN_OWNER_ATTR = "data-paseo-finder-owner";
+export const PLUGIN_KEY_ATTR = "data-paseo-finder-key";
+export const PLUGIN_DESIRED_TEXT_ATTR = "data-paseo-finder-desired-text";
+export const DOM_BUS_PROTOCOL_SYMBOL = Symbol.for("paseo.powerpack.dom-bus-protocol.v2");
+
+export const MAX_FLAP_COUNTER_KEYS = 64;
+export const FLAP_REMOVE_WINDOW_MS = 2_000;
+export const FLAP_BUCKET_MS = 10_000;
+export const FLAP_ROLLING_WINDOW_MS = 10 * 60 * 1000;
+/**
+ * D13 / D25 (W1): Maximum synchronous microtask dispatches that WRITE to the DOM allowed for a
+ * single `syncDispatch` subscriber within one animation frame before falling back to rAF delivery
+ * and recording a `"sync-cap"` event. Read-only dispatches do not consume this quota.
+ */
+export const MAX_SYNC_DISPATCHES_PER_FRAME = 4;
+/**
+ * D25 (W1): Separate per-frame bound on read-only synchronous dispatches so bursty unrelated
+ * streaming mutations (e.g. 1000 characterData callbacks in one frame) remain cheap while still
+ * allowing typical streaming bursts (N=4..10+) to leave the write quota untouched.
+ */
+export const MAX_SYNC_READONLY_DISPATCHES_PER_FRAME = 64;
+const MAX_PENDING_REMOVALS = 128;
+const MAX_DESCENDANT_OWNED_SCAN = 32;
+const OVERFLOW_FLAP_COUNTER_KEY = "overflow|other|remove|unknown";
+const OVERFLOW_EVENT_COUNTER_KEY = "overflow|other|selfcheck|unknown";
+
+export type FlapKind =
+  | "remove"
+  | "revert"
+  | "foreign-overwrite"
+  | "watchdog"
+  | "selfcheck"
+  | "native-refresh"
+  | "stand-down"
+  | "resume"
+  | "legacy-evidence"
+  | "sync-cap"
+  | "sync-backoff";
+export type FlapWriter = "native" | "foreign" | "legacy" | "peer" | "self" | "unknown";
+
+/** D4: only remove, revert, and foreign-overwrite count as flaps; all other kinds are events. */
+export function isFlapKind(kind: FlapKind): boolean {
+  return kind === "remove" || kind === "revert" || kind === "foreign-overwrite";
+}
+
+export interface FlapEvent {
+  module: string; // bus id, e.g. "sidebar-child-sessions"
+  surface: string; // e.g. "tab-block", "style", "turn-footer"
+  kind: FlapKind;
+  writer?: FlapWriter;
+  trigger?: string; // "hover" | "interval" | "mutation" | "remount" | free text, short
+  detail?: string; // short, no session titles, no paths
+}
+
+export interface FlapAggregateSnapshot {
+  bucketWindowMs: number;
+  totalFlaps: number;
+  last10mTotal: number;
+  counts: Record<string, number>;
+  last10mCounts: Record<string, number>;
+  last10mBySurface: Record<string, number>;
+  totalEvents: number;
+  last10mEvents: number;
+  eventCounts: Record<string, number>;
+  last10mEventCounts: Record<string, number>;
+  lastFlapAt: string | null;
+  counterKeys: number;
+}
+
+interface FlapTimeBucket {
+  startMs: number;
+  counts: Map<string, number>;
+  eventCounts: Map<string, number>;
+}
+
+interface PendingRemovalRecord {
+  at: number;
+  nodeRef: WeakRef<object> | null;
+  fallbackNode?: object;
+}
+
+interface DesiredTextState {
+  text: string;
+  desired: string;
+  seenMismatchText: string | null;
+  seenMismatchDesired: string | null;
+}
+
+interface FlapWindowState {
+  counts: Map<string, number>;
+  eventCounts: Map<string, number>;
+  buckets: FlapTimeBucket[];
+  totalFlaps: number;
+  totalEvents: number;
+  lastFlapAt: string | null;
+  recentRemovals: Map<string, PendingRemovalRecord>;
+  lastDesiredTextByNode: WeakMap<object, DesiredTextState>;
+}
+
+let flapStateByWin = new WeakMap<object, FlapWindowState>();
+let flapClockOverride: (() => number) | null = null;
+const flapEventListeners = new Set<(event: FlapEvent, targetWin: object) => void>();
+let markedOwnedNodeCount = 0;
+let markedOwnedNodes = new WeakSet<object>();
+
+export function getFlapClockNowMs(): number {
+  return flapClockOverride ? flapClockOverride() : Date.now();
+}
+
+function flapNow(): number {
+  return getFlapClockNowMs();
+}
+
+export function setFlapClockForTests(clock: (() => number) | null): void {
+  flapClockOverride = clock;
+}
+
+export function subscribeFlapEvents(
+  listener: (event: FlapEvent, targetWin: object) => void,
+): () => void {
+  flapEventListeners.add(listener);
+  return () => {
+    flapEventListeners.delete(listener);
+  };
+}
+
+function makePendingRemovalRecord(node: object, at: number): PendingRemovalRecord {
+  if (typeof WeakRef === "function") {
+    return { at, nodeRef: new WeakRef(node) };
+  }
+  return { at, nodeRef: null, fallbackNode: node };
+}
+
+function derefPendingRemovalNode(rec: PendingRemovalRecord): object | undefined {
+  if (rec.nodeRef) return rec.nodeRef.deref();
+  return rec.fallbackNode;
+}
+
+function sanitizeFlapToken(raw: string | undefined, fallback: string): string {
+  const cleaned = (raw ?? "")
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+  return cleaned || fallback;
+}
+
+function parseOwnerAttr(rawOwner: string): { module: string; surface: string } {
+  const trimmed = rawOwner.trim();
+  const idx = trimmed.indexOf(":");
+  if (idx > 0) {
+    return {
+      module: sanitizeFlapToken(trimmed.slice(0, idx), "dom"),
+      surface: sanitizeFlapToken(trimmed.slice(idx + 1), "node"),
+    };
+  }
+  return {
+    module: sanitizeFlapToken(trimmed, "dom"),
+    surface: "node",
+  };
+}
+
+function resolveFlapTargetKey(win?: Window | BusWindowLike | null): object {
+  if (win && typeof win === "object") return win;
+  if (typeof window !== "undefined" && typeof window === "object") {
+    return window as unknown as object;
+  }
+  return globalThis;
+}
+
+function getOrCreateFlapState(winKey: object): FlapWindowState {
+  let state = flapStateByWin.get(winKey);
+  if (!state) {
+    state = {
+      counts: new Map<string, number>(),
+      eventCounts: new Map<string, number>(),
+      buckets: [],
+      totalFlaps: 0,
+      totalEvents: 0,
+      lastFlapAt: null,
+      recentRemovals: new Map<string, PendingRemovalRecord>(),
+      lastDesiredTextByNode: new WeakMap<object, DesiredTextState>(),
+    };
+    flapStateByWin.set(winKey, state);
+  }
+  return state;
+}
+
+function pruneFlapBuckets(state: FlapWindowState, nowMs: number): void {
+  const cutoff = nowMs - FLAP_ROLLING_WINDOW_MS;
+  while (state.buckets.length > 0 && state.buckets[0].startMs + FLAP_BUCKET_MS <= cutoff) {
+    state.buckets.shift();
+  }
+}
+
+function recordFlapIntoState(state: FlapWindowState, event: FlapEvent, winKey: object): void {
+  const nowMs = flapNow();
+  const mod = sanitizeFlapToken(event.module, "unknown");
+  const surf = sanitizeFlapToken(event.surface, "unknown");
+  const kind = event.kind;
+  const writer: FlapWriter = event.writer ?? "unknown";
+  const rawKey = `${mod}|${surf}|${kind}|${writer}`;
+
+  const bucketStart = Math.floor(nowMs / FLAP_BUCKET_MS) * FLAP_BUCKET_MS;
+  let bucket = state.buckets[state.buckets.length - 1];
+  if (!bucket || bucket.startMs !== bucketStart) {
+    bucket = {
+      startMs: bucketStart,
+      counts: new Map<string, number>(),
+      eventCounts: new Map<string, number>(),
+    };
+    state.buckets.push(bucket);
+  }
+
+  if (isFlapKind(kind)) {
+    let key = rawKey;
+    if (!state.counts.has(rawKey) && state.counts.size >= MAX_FLAP_COUNTER_KEYS - 1) {
+      key = OVERFLOW_FLAP_COUNTER_KEY;
+    }
+    state.counts.set(key, (state.counts.get(key) ?? 0) + 1);
+    state.totalFlaps += 1;
+    state.lastFlapAt = new Date(nowMs).toISOString();
+    bucket.counts.set(key, (bucket.counts.get(key) ?? 0) + 1);
+  } else {
+    let key = rawKey;
+    if (!state.eventCounts.has(rawKey) && state.eventCounts.size >= MAX_FLAP_COUNTER_KEYS - 1) {
+      key = OVERFLOW_EVENT_COUNTER_KEY;
+    }
+    state.eventCounts.set(key, (state.eventCounts.get(key) ?? 0) + 1);
+    state.totalEvents += 1;
+    bucket.eventCounts.set(key, (bucket.eventCounts.get(key) ?? 0) + 1);
+  }
+
+  pruneFlapBuckets(state, nowMs);
+
+  for (const listener of flapEventListeners) {
+    try {
+      listener(event, winKey);
+    } catch {
+      // Isolate flap listener errors
+    }
+  }
+}
+
+/**
+ * Records an explicit flap or stability event (`remove` | `revert` | `foreign-overwrite` are
+ * flaps; `watchdog` | `selfcheck` | `native-refresh` | `stand-down` | `resume` are events).
+ */
+export function recordFlap(event: FlapEvent, win?: Window): void {
+  const winKey = resolveFlapTargetKey(win);
+  const state = getOrCreateFlapState(winKey);
+  recordFlapIntoState(state, event, winKey);
+}
+
+/**
+ * Returns the bounded aggregate flap & event snapshot for the given window (or current window).
+ */
+export function getFlapAggregate(win?: Window | BusWindowLike | null): FlapAggregateSnapshot {
+  const winKey = resolveFlapTargetKey(win);
+  const state = flapStateByWin.get(winKey);
+  if (!state) {
+    return {
+      bucketWindowMs: FLAP_BUCKET_MS,
+      totalFlaps: 0,
+      last10mTotal: 0,
+      counts: {},
+      last10mCounts: {},
+      last10mBySurface: {},
+      totalEvents: 0,
+      last10mEvents: 0,
+      eventCounts: {},
+      last10mEventCounts: {},
+      lastFlapAt: null,
+      counterKeys: 0,
+    };
+  }
+  const nowMs = flapNow();
+  pruneFlapBuckets(state, nowMs);
+
+  const counts: Record<string, number> = {};
+  for (const [k, v] of state.counts.entries()) {
+    counts[k] = v;
+  }
+  const eventCounts: Record<string, number> = {};
+  for (const [k, v] of state.eventCounts.entries()) {
+    eventCounts[k] = v;
+  }
+
+  const last10mCounts: Record<string, number> = {};
+  const last10mBySurface: Record<string, number> = {};
+  const last10mEventCounts: Record<string, number> = {};
+  let last10mTotal = 0;
+  let last10mEvents = 0;
+  for (const bucket of state.buckets) {
+    for (const [k, v] of bucket.counts.entries()) {
+      last10mCounts[k] = (last10mCounts[k] ?? 0) + v;
+      last10mTotal += v;
+      const parts = k.split("|");
+      const surfaceKey = `${parts[0] ?? "unknown"}:${parts[1] ?? "unknown"}`;
+      last10mBySurface[surfaceKey] = (last10mBySurface[surfaceKey] ?? 0) + v;
+    }
+    for (const [k, v] of bucket.eventCounts.entries()) {
+      last10mEventCounts[k] = (last10mEventCounts[k] ?? 0) + v;
+      last10mEvents += v;
+    }
+  }
+
+  return {
+    bucketWindowMs: FLAP_BUCKET_MS,
+    totalFlaps: state.totalFlaps,
+    last10mTotal,
+    counts,
+    last10mCounts,
+    last10mBySurface,
+    totalEvents: state.totalEvents,
+    last10mEvents,
+    eventCounts,
+    last10mEventCounts,
+    lastFlapAt: state.lastFlapAt,
+    counterKeys: state.counts.size,
+  };
+}
+
+/**
+ * Marks a plugin-created node: data-paseo-finder-injected="true", data-paseo-finder-owner=owner,
+ * data-paseo-finder-key=key.
+ */
+export function markOwned(node: Element, owner: string, key?: string): void {
+  if (!node || typeof (node as { setAttribute?: unknown }).setAttribute !== "function") return;
+  node.setAttribute(PLUGIN_INJECTED_ATTR, "true");
+  node.setAttribute(PLUGIN_OWNER_ATTR, owner);
+  if (key !== undefined && key.length > 0) {
+    node.setAttribute(PLUGIN_KEY_ATTR, key);
+  }
+  if (!markedOwnedNodes.has(node as unknown as object)) {
+    markedOwnedNodes.add(node as unknown as object);
+    markedOwnedNodeCount += 1;
+  }
+}
+
+interface MinimalOwnedElementLike {
+  nodeType?: number;
+  textContent?: string | null;
+  parentElement?: unknown;
+  children?: ArrayLike<unknown>;
+  getAttribute?(name: string): string | null;
+  querySelectorAll?(selector: string): ArrayLike<unknown>;
+}
+
+function collectOwnedElements(
+  root: unknown,
+  out: Array<{ node: object; owner: string; key: string }>,
+): void {
+  if (!root || typeof root !== "object" || out.length >= MAX_DESCENDANT_OWNED_SCAN) return;
+  const el = root as MinimalOwnedElementLike;
+  if (el.nodeType !== undefined && el.nodeType !== 1) return;
+  const own = typeof el.getAttribute === "function" ? el.getAttribute(PLUGIN_OWNER_ATTR) : null;
+  if (own) {
+    const key = (typeof el.getAttribute === "function" ? el.getAttribute(PLUGIN_KEY_ATTR) : null) ?? "";
+    out.push({ node: root, owner: own, key });
+  }
+  if (typeof el.querySelectorAll === "function") {
+    try {
+      const descendants = el.querySelectorAll(`[${PLUGIN_OWNER_ATTR}]`);
+      const limit = Math.min(descendants.length, MAX_DESCENDANT_OWNED_SCAN - out.length);
+      for (let i = 0; i < limit; i += 1) {
+        const d = descendants[i] as MinimalOwnedElementLike | null | undefined;
+        if (!d || typeof d !== "object") continue;
+        const dOwn = typeof d.getAttribute === "function" ? d.getAttribute(PLUGIN_OWNER_ATTR) : null;
+        if (!dOwn) continue;
+        const dKey = (typeof d.getAttribute === "function" ? d.getAttribute(PLUGIN_KEY_ATTR) : null) ?? "";
+        out.push({ node: d as object, owner: dOwn, key: dKey });
+      }
+      return;
+    } catch {
+      // Fall through to children scan for minimal mocks
+    }
+  }
+  if (el.children && el.children.length > 0) {
+    for (let i = 0; i < el.children.length && out.length < MAX_DESCENDANT_OWNED_SCAN; i += 1) {
+      collectOwnedElements(el.children[i], out);
+    }
+  }
+}
+
+function checkDesiredTextRevert(
+  state: FlapWindowState,
+  target: unknown,
+  trigger: string,
+  winKey: object,
+  resolveWriter?: (module: string, actual: string, desired: string, el: Element) => FlapWriter,
+): void {
+  if (!target || typeof target !== "object") return;
+  let el = target as MinimalOwnedElementLike;
+  if (el.nodeType !== undefined && el.nodeType !== 1) {
+    el = (el.parentElement ?? null) as MinimalOwnedElementLike;
+  }
+  if (!el || typeof el.getAttribute !== "function") return;
+  const desired = el.getAttribute(PLUGIN_DESIRED_TEXT_ATTR);
+  if (desired === null) return;
+  const actual = typeof el.textContent === "string" ? el.textContent : "";
+  const prev = state.lastDesiredTextByNode.get(el as object);
+
+  if (actual === desired) {
+    // Keep prior mismatch memory only while `desired` is unchanged (D5).
+    const sameDesired = prev && prev.seenMismatchDesired === desired;
+    state.lastDesiredTextByNode.set(el as object, {
+      text: actual,
+      desired,
+      seenMismatchText: sameDesired ? prev.seenMismatchText : null,
+      seenMismatchDesired: sameDesired ? prev.seenMismatchDesired : null,
+    });
+    return;
+  }
+
+  // Deduplicate repeated mutation records for the same unchanged non-desired text.
+  if (prev && prev.text === actual && prev.desired === desired) return;
+
+  const isSecondSighting =
+    Boolean(prev && prev.seenMismatchDesired === desired && prev.seenMismatchText === actual);
+
+  state.lastDesiredTextByNode.set(el as object, {
+    text: actual,
+    desired,
+    seenMismatchText: actual,
+    seenMismatchDesired: desired,
+  });
+
+  let ownerAttr = el.getAttribute(PLUGIN_OWNER_ATTR);
+  if (!ownerAttr) {
+    const parent = el.parentElement as MinimalOwnedElementLike | null | undefined;
+    ownerAttr =
+      parent && typeof parent.getAttribute === "function"
+        ? parent.getAttribute(PLUGIN_OWNER_ATTR)
+        : null;
+  }
+  const { module, surface } = parseOwnerAttr(ownerAttr ?? "dom:desired-text");
+  // D27 (amended): Writer classification is delegated to the owning subscriber's positive
+  // classifier (no hard-coded format rules in the bus). Subscribers without one default to "native".
+  let writer: FlapWriter = "native";
+  if (resolveWriter) {
+    try {
+      writer = resolveWriter(module, actual, desired, el as unknown as Element);
+    } catch {
+      writer = "native";
+    }
+  }
+  recordFlapIntoState(
+    state,
+    {
+      module,
+      surface,
+      kind: isSecondSighting ? "revert" : "native-refresh",
+      writer,
+      trigger,
+    },
+    winKey,
+  );
+}
+
+function pruneRecentRemovals(state: FlapWindowState, nowMs: number): void {
+  for (const [k, rec] of state.recentRemovals.entries()) {
+    if (nowMs - rec.at > FLAP_REMOVE_WINDOW_MS) {
+      state.recentRemovals.delete(k);
+    }
+  }
+  while (state.recentRemovals.size > MAX_PENDING_REMOVALS) {
+    const firstKey = state.recentRemovals.keys().next().value;
+    if (firstKey === undefined) break;
+    state.recentRemovals.delete(firstKey);
+  }
+}
+
+function classifyDesiredTextWriterForModule(
+  bus: BodyBus,
+  module: string,
+  actual: string,
+  desired: string,
+  el: Element,
+): FlapWriter {
+  for (const sub of bus.subscribers.values()) {
+    if (sub.id === module && sub.classifyDesiredTextWriter) {
+      return sub.classifyDesiredTextWriter(actual, desired, el);
+    }
+  }
+  return "native";
+}
+
+function observeFlapsInRawMutations(
+  bus: BodyBus,
+  rawRecords: ArrayLike<DomMutationRecordLike> | undefined,
+): void {
+  if (!rawRecords || rawRecords.length === 0) return;
+  // RA-M9: skip flap recording while document is hidden, matching bus hidden deferral.
+  if (isDocHidden(bus.doc)) return;
+  const winKey = resolveFlapTargetKey(bus.win);
+  const state = getOrCreateFlapState(winKey);
+  const nowMs = flapNow();
+  // D11: bound host-unmount native-refresh events to at most 1 per (module, surface) per batch.
+  const hostUnmountEmittedInBatch = new Set<string>();
+  const resolveWriter = (mod: string, act: string, des: string, el: Element): FlapWriter =>
+    classifyDesiredTextWriterForModule(bus, mod, act, des, el);
+
+  for (let i = 0; i < rawRecords.length; i += 1) {
+    const rec = rawRecords[i];
+    if (!rec) continue;
+    const type = rec.type;
+
+    if (!type || type === "childList") {
+      // RA-M9: skip expensive owned-node subtree scans when no owned node has been marked.
+      if (markedOwnedNodeCount > 0) {
+        const directRemovedOwned: Array<{ node: object; owner: string; key: string }> = [];
+        const indirectRemovedOwned: Array<{ node: object; owner: string; key: string }> = [];
+        const addedOwned: Array<{ node: object; owner: string; key: string }> = [];
+
+        if (rec.removedNodes && rec.removedNodes.length > 0) {
+          for (let r = 0; r < rec.removedNodes.length; r += 1) {
+            const rawNode = rec.removedNodes[r] as MinimalOwnedElementLike | null | undefined;
+            if (!rawNode || typeof rawNode !== "object") continue;
+            const directOwner =
+              typeof rawNode.getAttribute === "function"
+                ? rawNode.getAttribute(PLUGIN_OWNER_ATTR)
+                : null;
+            if (directOwner) {
+              // D11: owned node itself was directly removed.
+              directRemovedOwned.push({
+                node: rawNode as object,
+                owner: directOwner,
+                key: rawNode.getAttribute?.(PLUGIN_KEY_ATTR) ?? "",
+              });
+            } else {
+              // D11: native ancestor removed; owned descendants leave via host unmount, never a remove flap.
+              collectOwnedElements(rawNode, indirectRemovedOwned);
+            }
+          }
+        }
+        if (rec.addedNodes && rec.addedNodes.length > 0) {
+          for (let a = 0; a < rec.addedNodes.length; a += 1) {
+            collectOwnedElements(rec.addedNodes[a], addedOwned);
+          }
+        }
+
+        if (
+          directRemovedOwned.length > 0 ||
+          indirectRemovedOwned.length > 0 ||
+          addedOwned.length > 0
+        ) {
+          const addedNodesSet = new Set<object>(addedOwned.map((x) => x.node));
+          const directRemovedNodesSet = new Set<object>(directRemovedOwned.map((x) => x.node));
+
+          for (const item of directRemovedOwned) {
+            if (addedNodesSet.has(item.node)) continue;
+            const compositeKey = item.key ? `${item.owner}\u0000${item.key}` : item.owner;
+            state.recentRemovals.set(compositeKey, makePendingRemovalRecord(item.node, nowMs));
+          }
+          if (directRemovedOwned.length > 0) {
+            pruneRecentRemovals(state, nowMs);
+          }
+
+          for (const item of indirectRemovedOwned) {
+            if (addedNodesSet.has(item.node)) continue;
+            if (hostUnmountEmittedInBatch.size >= 16) break;
+            const { module, surface } = parseOwnerAttr(item.owner);
+            const batchKey = `${module}\u0000${surface}`;
+            if (hostUnmountEmittedInBatch.has(batchKey)) continue;
+            hostUnmountEmittedInBatch.add(batchKey);
+            recordFlapIntoState(
+              state,
+              {
+                module,
+                surface,
+                kind: "native-refresh",
+                writer: "native",
+                trigger: "host-unmount",
+              },
+              winKey,
+            );
+          }
+
+          for (const item of addedOwned) {
+            if (directRemovedNodesSet.has(item.node)) continue;
+            const compositeKey = item.key ? `${item.owner}\u0000${item.key}` : item.owner;
+            const prev = state.recentRemovals.get(compositeKey);
+            if (!prev) continue;
+            const prevNode = derefPendingRemovalNode(prev);
+            if (prevNode === item.node) {
+              // D6 / RA-H3: the exact same node re-entered the DOM (a move/reorder), not a flap.
+              state.recentRemovals.delete(compositeKey);
+              continue;
+            }
+            if (nowMs - prev.at <= FLAP_REMOVE_WINDOW_MS) {
+              state.recentRemovals.delete(compositeKey);
+              const { module, surface } = parseOwnerAttr(item.owner);
+              recordFlapIntoState(
+                state,
+                {
+                  module,
+                  surface,
+                  kind: "remove",
+                  writer: "unknown",
+                  trigger: "mutation",
+                },
+                winKey,
+              );
+            }
+          }
+        }
+      }
+
+      checkDesiredTextRevert(state, rec.target, "childList", winKey, resolveWriter);
+    } else if (type === "characterData") {
+      checkDesiredTextRevert(state, rec.target, "characterData", winKey, resolveWriter);
+    } else if (type === "attributes" && rec.attributeName !== PLUGIN_DESIRED_TEXT_ATTR) {
+      checkDesiredTextRevert(state, rec.target, "attributes", winKey, resolveWriter);
+    }
+  }
+}
+
+function findAncestorOwnerModule(node: unknown): string | null {
+  let cur = node as MinimalOwnedElementLike | null | undefined;
+  if (!cur || typeof cur !== "object") return null;
+  if (cur.nodeType !== undefined && cur.nodeType !== 1) {
+    cur = (cur.parentElement ?? null) as MinimalOwnedElementLike | null;
+  }
+  for (let depth = 0; cur && typeof cur === "object" && depth < 32; depth += 1) {
+    if (typeof cur.getAttribute === "function") {
+      const own = cur.getAttribute(PLUGIN_OWNER_ATTR);
+      if (own) {
+        return parseOwnerAttr(own).module;
+      }
+    }
+    cur = (cur.parentElement ?? null) as MinimalOwnedElementLike | null;
+  }
+  return null;
+}
+
+/**
+ * RB-H4: For plugin-internal batches, identify subscribers that opted into `deliverOwnedMutations`
+ * whose owned node was removed or mutated internally.
+ */
+function findMatchedOwnedSubscriberIds(
+  bus: BodyBus,
+  rawRecords: ArrayLike<DomMutationRecordLike>,
+): Set<string> {
+  const matched = new Set<string>();
+  const optInIds = new Set<string>();
+  for (const sub of bus.subscribers.values()) {
+    if (sub.deliverOwnedMutations) optInIds.add(sub.id);
+  }
+  if (optInIds.size === 0) return matched;
+
+  for (let i = 0; i < rawRecords.length; i += 1) {
+    const rec = rawRecords[i];
+    if (!rec) continue;
+    // Mutation inside an owned subtree (`target` or its ancestor carries owner="<subId>:...")
+    const targetOwner = findAncestorOwnerModule(rec.target);
+    if (targetOwner && optInIds.has(targetOwner)) {
+      matched.add(targetOwner);
+    }
+    // Removal of a node carrying owner="<subId>:..." (directly or as descendant)
+    if (rec.removedNodes && rec.removedNodes.length > 0) {
+      const removedOwned: Array<{ node: object; owner: string; key: string }> = [];
+      for (let r = 0; r < rec.removedNodes.length; r += 1) {
+        collectOwnedElements(rec.removedNodes[r], removedOwned);
+      }
+      for (const item of removedOwned) {
+        const mod = parseOwnerAttr(item.owner).module;
+        if (optInIds.has(mod)) {
+          matched.add(mod);
+        }
+      }
+    }
+  }
+  return matched;
+}
 
 const MAX_COALESCED_RECORDS = 250;
 const DEFAULT_HIDDEN_FALLBACK_MS = 50;
@@ -92,6 +769,26 @@ export interface DomMutationSubscribeOptions {
   minIntervalMs?: number;
   /** Still dispatch while `document.visibilityState === "hidden"` (default: false -> defer to visible). */
   runWhenHidden?: boolean;
+  /**
+   * When true, a batch that removes a node carrying `data-paseo-finder-owner="<subscriberId>:..."`,
+   * or that adds, removes, or changes anything inside such a node, is delivered to this subscriber
+   * even if the batch is otherwise classified as plugin-internal.
+   */
+  deliverOwnedMutations?: boolean;
+  /**
+   * D13: When true, dispatch matching non-internal mutation batches synchronously inside the
+   * root `MutationObserver` microtask callback (before browser paint) instead of waiting for
+   * the next animation frame. Self-mutations attributed to this subscriber are filtered out,
+   * and exceeding `MAX_SYNC_DISPATCHES_PER_FRAME` in one frame falls back to rAF delivery and
+   * records a `"sync-cap"` event (not a flap). Default: `false`.
+   */
+  syncDispatch?: boolean;
+  /**
+   * D27 (amended): Optional positive writer classifier for desired-text mismatches on nodes owned
+   * by this subscriber (`module === id`). Return `"foreign"` only when `actual` carries a positive
+   * signature of another plugin copy's decoration; otherwise `"native"`. Default: `"native"`.
+   */
+  classifyDesiredTextWriter?: (actual: string, desired: string, el: Element) => FlapWriter;
 }
 
 export interface DomMutationSubscription {
@@ -139,6 +836,7 @@ export interface DomObserverBusSnapshot {
 
 export interface DomObserverBusGlobalHandle {
   getSnapshot(): DomObserverBusSnapshot;
+  flaps(): FlapAggregateSnapshot;
   readonly activeSubscribers: number;
   readonly rootObservers: number;
   readonly dispatches: number;
@@ -157,7 +855,7 @@ export interface DomObserverBusGlobalHandle {
 interface SubscriberEntry {
   token: symbol;
   id: string;
-  callback: (ctx: DomMutationBatchContext) => void;
+  callback: (ctx: DomMutationBatchContext) => unknown;
   characterData: boolean;
   attributeFilter: Set<string>;
   childListOnly: boolean;
@@ -166,6 +864,13 @@ interface SubscriberEntry {
   ignoreSelectors: string | null;
   minIntervalMs: number;
   runWhenHidden: boolean;
+  deliverOwnedMutations: boolean;
+  syncDispatch: boolean;
+  classifyDesiredTextWriter: ((actual: string, desired: string, el: Element) => FlapWriter) | null;
+  syncDispatchesThisFrame: number;
+  syncReadonlyDispatchesThisFrame: number;
+  activeSyncCalls: number;
+  syncCappedThisFrame: boolean;
   lastDispatchedAtMs: number;
   trailingTimerId: unknown | null;
   deferredCtx: DomMutationBatchContext | null;
@@ -187,10 +892,17 @@ interface BodyBus {
   pendingHasCharacterData: boolean;
   pendingChangedAttributes: Set<string>;
   pendingVisibilityCatchup: boolean;
+  pendingHasNonInternal: boolean;
+  pendingOwnedSubIds: Set<string>;
   dirtyWhileHidden: boolean;
   flushScheduled: boolean;
   rafId: number | null;
   fallbackTimerId: unknown | null;
+  syncFrameResetScheduled: boolean;
+  syncFrameResetRafId: number | null;
+  syncFrameResetTimerId: unknown | null;
+  syncCallbackDepth: number;
+  syncReentrantIngests: number;
   visibilityListener: (() => void) | null;
 }
 
@@ -422,14 +1134,216 @@ function subscriberMatchesBatch(
   return true;
 }
 
-function invokeSubscriber(sub: SubscriberEntry, ctx: DomMutationBatchContext): void {
+function invokeSubscriber(sub: SubscriberEntry, ctx: DomMutationBatchContext): unknown {
   sub.lastDispatchedAtMs = nowClock();
   busStats.subscriberCalls += 1;
   try {
-    sub.callback(ctx);
+    return sub.callback(ctx);
   } catch {
     // Isolate faulty subscriber so remaining subscribers stay healthy.
+    return undefined;
   }
+}
+
+function cancelSyncFrameReset(bus: BodyBus): void {
+  if (
+    bus.syncFrameResetRafId !== null &&
+    bus.win &&
+    typeof bus.win.cancelAnimationFrame === "function"
+  ) {
+    try {
+      bus.win.cancelAnimationFrame(bus.syncFrameResetRafId);
+    } catch {
+      // Ignore mock cancel errors
+    }
+    bus.syncFrameResetRafId = null;
+  }
+  if (bus.syncFrameResetTimerId !== null) {
+    clearTimer(bus.win, bus.syncFrameResetTimerId);
+    bus.syncFrameResetTimerId = null;
+  }
+  bus.syncFrameResetScheduled = false;
+}
+
+function resetSyncFrameCounters(bus: BodyBus): void {
+  cancelSyncFrameReset(bus);
+  for (const sub of bus.subscribers.values()) {
+    sub.syncDispatchesThisFrame = 0;
+    sub.syncReadonlyDispatchesThisFrame = 0;
+    sub.syncCappedThisFrame = false;
+  }
+}
+
+function scheduleSyncFrameReset(bus: BodyBus): void {
+  if (bus.syncFrameResetScheduled || bus.flushScheduled) return;
+  bus.syncFrameResetScheduled = true;
+
+  const hidden = isDocHidden(bus.doc);
+  if (!hidden && bus.win && typeof bus.win.requestAnimationFrame === "function") {
+    const rafId = bus.win.requestAnimationFrame(() => {
+      resetSyncFrameCounters(bus);
+    });
+    if (bus.syncFrameResetScheduled) {
+      bus.syncFrameResetRafId = rafId;
+    }
+    return;
+  }
+
+  const delayMs = hidden ? DEFAULT_HIDDEN_FALLBACK_MS : 0;
+  const timerId = scheduleTimer(
+    bus.win,
+    () => {
+      resetSyncFrameCounters(bus);
+    },
+    delayMs,
+  );
+  if (bus.syncFrameResetScheduled) {
+    bus.syncFrameResetTimerId = timerId;
+  }
+}
+
+/**
+ * D13.2: Returns true iff a mutation record is a self-originated plugin write attributable to
+ * `sub` (plugin-injected node, `data-paseo-*` attribute, or an owned text/element node already
+ * holding its `data-paseo-finder-desired-text`). Host rewrites back to native text have
+ * `actual !== desired` and therefore return `false` so they still trigger in-frame re-apply.
+ */
+function isRecordSelfOriginatedForSyncSubscriber(
+  sub: SubscriberEntry,
+  rec: DomMutationRecordLike,
+): boolean {
+  if (isPluginInternalMutationBatch([rec])) return true;
+
+  const rawTarget = rec.target;
+  let targetEl = rawTarget as MinimalOwnedElementLike | null | undefined;
+  if (targetEl && typeof targetEl === "object" && targetEl.nodeType !== undefined && targetEl.nodeType !== 1) {
+    targetEl = (targetEl.parentElement ?? null) as MinimalOwnedElementLike | null | undefined;
+  }
+
+  if (rec.type === "attributes") {
+    const attrName = rec.attributeName ?? "";
+    if (attrName.startsWith("data-paseo-")) return true;
+    if (attrName === "title" && targetEl && typeof targetEl.getAttribute === "function") {
+      const ownerMod = findAncestorOwnerModule(targetEl);
+      if (ownerMod === sub.id) return true;
+    }
+    return false;
+  }
+
+  if (!targetEl || typeof targetEl !== "object" || typeof targetEl.getAttribute !== "function") {
+    return false;
+  }
+  const desired = targetEl.getAttribute(PLUGIN_DESIRED_TEXT_ATTR);
+  if (desired === null) return false;
+  const ownerMod = findAncestorOwnerModule(targetEl);
+  if (ownerMod !== sub.id) return false;
+  const actual = typeof targetEl.textContent === "string" ? targetEl.textContent : "";
+  return actual === desired;
+}
+
+function isSelfOriginatedSyncBatch(
+  sub: SubscriberEntry,
+  rawRecords: ArrayLike<DomMutationRecordLike>,
+): boolean {
+  if (rawRecords.length === 0) return false;
+  let sawRecord = false;
+  for (let i = 0; i < rawRecords.length; i += 1) {
+    const rec = rawRecords[i];
+    if (!rec) continue;
+    sawRecord = true;
+    if (!isRecordSelfOriginatedForSyncSubscriber(sub, rec)) {
+      return false;
+    }
+  }
+  return sawRecord;
+}
+
+function buildImmediateBatchContext(
+  rawRecords: ArrayLike<DomMutationRecordLike>,
+): DomMutationBatchContext {
+  const records: DomMutationRecordLike[] = [];
+  let truncated = false;
+  let hasChildList = false;
+  let hasAddedNodes = false;
+  let hasRemovedNodes = false;
+  let hasCharacterData = false;
+  const changedAttributes = new Set<string>();
+
+  for (let i = 0; i < rawRecords.length; i += 1) {
+    const rec = rawRecords[i];
+    if (!rec) continue;
+    const type = rec.type;
+    const addedLen = rec.addedNodes ? rec.addedNodes.length : 0;
+    const removedLen = rec.removedNodes ? rec.removedNodes.length : 0;
+    if (!type || type === "childList") {
+      hasChildList = true;
+      if (addedLen > 0) hasAddedNodes = true;
+      if (removedLen > 0) hasRemovedNodes = true;
+      if (!type && !rec.addedNodes && !rec.removedNodes) {
+        hasAddedNodes = true;
+      }
+    } else if (type === "characterData") {
+      hasCharacterData = true;
+    } else if (type === "attributes") {
+      if (typeof rec.attributeName === "string" && rec.attributeName.length > 0) {
+        changedAttributes.add(rec.attributeName);
+      }
+    }
+    if (records.length < MAX_COALESCED_RECORDS) {
+      records.push(rec);
+    } else {
+      truncated = true;
+    }
+  }
+
+  return {
+    records,
+    truncated,
+    fromVisibilityCatchup: false,
+    hasChildList,
+    hasAddedNodes,
+    hasRemovedNodes,
+    hasCharacterData,
+    changedAttributes,
+  };
+}
+
+function invokeSyncSubscriber(
+  bus: BodyBus,
+  sub: SubscriberEntry,
+  ctx: DomMutationBatchContext,
+): boolean {
+  const reentrantBefore = bus.syncReentrantIngests;
+  let callbackResult: unknown;
+  let drainedCount = 0;
+  bus.syncCallbackDepth += 1;
+  sub.activeSyncCalls += 1;
+  try {
+    callbackResult = invokeSubscriber(sub, ctx);
+  } finally {
+    sub.activeSyncCalls = Math.max(0, sub.activeSyncCalls - 1);
+    bus.syncCallbackDepth = Math.max(0, bus.syncCallbackDepth - 1);
+    // Drain mutations queued synchronously by this subscriber's own DOM writes so they never
+    // schedule an unnecessary self-wakeup, while still running them through the flap recorder (D13.3).
+    if (typeof bus.observer.takeRecords === "function") {
+      let selfRecords: ArrayLike<DomMutationRecordLike> | undefined;
+      try {
+        selfRecords = bus.observer.takeRecords() as ArrayLike<DomMutationRecordLike> | undefined;
+      } catch {
+        selfRecords = undefined;
+      }
+      if (selfRecords && selfRecords.length > 0) {
+        drainedCount = selfRecords.length;
+        observeFlapsInRawMutations(bus, selfRecords);
+        if (!isSelfOriginatedSyncBatch(sub, selfRecords)) {
+          ingestRawMutations(bus, selfRecords);
+        } else {
+          busStats.skippedOverlayBatches += 1;
+        }
+      }
+    }
+  }
+  return drainedCount > 0 || bus.syncReentrantIngests > reentrantBefore || callbackResult === true;
 }
 
 function flushBus(bus: BodyBus): void {
@@ -448,6 +1362,8 @@ function flushBus(bus: BodyBus): void {
   const hasRemovedNodes = bus.pendingHasRemovedNodes;
   const hasCharacterData = bus.pendingHasCharacterData;
   const changedAttributes = bus.pendingChangedAttributes;
+  const hasNonInternal = bus.pendingHasNonInternal;
+  const ownedSubIds = bus.pendingOwnedSubIds;
 
   bus.pendingRecords = [];
   bus.pendingTruncated = false;
@@ -458,6 +1374,8 @@ function flushBus(bus: BodyBus): void {
   bus.pendingHasRemovedNodes = false;
   bus.pendingHasCharacterData = false;
   bus.pendingChangedAttributes = new Set<string>();
+  bus.pendingHasNonInternal = false;
+  bus.pendingOwnedSubIds = new Set<string>();
 
   if (
     records.length === 0 &&
@@ -492,6 +1410,20 @@ function flushBus(bus: BodyBus): void {
   for (const sub of Array.from(bus.subscribers.values())) {
     if (!bus.subscribers.has(sub.token)) continue;
     if (hidden && !sub.runWhenHidden) continue;
+    // D13: syncDispatch subscribers already received normal batches synchronously in the
+    // MutationObserver microtask; only deliver to them on rAF when capped, on visibility
+    // catch-up, or on a synthetic trigger.
+    if (sub.syncDispatch && !sub.syncCappedThisFrame && !fromVisibilityCatchup && !syntheticTrigger) {
+      continue;
+    }
+    if (
+      !hasNonInternal &&
+      !fromVisibilityCatchup &&
+      !syntheticTrigger &&
+      (!sub.deliverOwnedMutations || !ownedSubIds.has(sub.id))
+    ) {
+      continue;
+    }
     if (!subscriberMatchesBatch(sub, ctx, syntheticTrigger)) continue;
 
     if (sub.minIntervalMs > 0 && !fromVisibilityCatchup && sub.lastDispatchedAtMs > 0) {
@@ -532,12 +1464,17 @@ function flushBus(bus: BodyBus): void {
     invokeSubscriber(sub, ctx);
   }
 
+  resetSyncFrameCounters(bus);
+
   busStats.dispatches += 1;
   busStats.lastBatchMs = Math.max(0, Number((nowPerf() - startedMs).toFixed(3)));
 }
 
 function scheduleBusFlush(bus: BodyBus): void {
   if (bus.flushScheduled) return;
+  // Cancel any standalone sync-frame-reset rAF so it never fires ahead of flushBus() and clears
+  // `syncCappedThisFrame` before the rAF fallback batch is delivered.
+  cancelSyncFrameReset(bus);
   bus.flushScheduled = true;
 
   const hidden = isDocHidden(bus.doc);
@@ -574,10 +1511,26 @@ function ingestRawMutations(
   const isSyntheticArgless = !rawRecords;
   const len = rawRecords ? rawRecords.length : 0;
 
-  // Short-circuit plugin-owned overlay/modal/toast batches ONCE at bus entry.
+  // Observe owned-node remove+readd and desired-text reverts inside the single root callback
+  // BEFORE the plugin-internal short-circuit drops batches whose added/removed nodes carry
+  // `data-paseo-finder-injected="true"`.
+  if (len > 0) {
+    observeFlapsInRawMutations(bus, rawRecords);
+  }
+
+  // Short-circuit plugin-owned overlay/modal/toast batches ONCE at bus entry, unless a
+  // subscriber opted into `deliverOwnedMutations` and owns a removed or mutated node (RB-H4).
   if (len > 0 && isPluginInternalMutationBatch(rawRecords)) {
-    busStats.skippedOverlayBatches += 1;
-    return;
+    const matchedOwned = findMatchedOwnedSubscriberIds(bus, rawRecords!);
+    if (matchedOwned.size === 0) {
+      busStats.skippedOverlayBatches += 1;
+      return;
+    }
+    for (const id of matchedOwned) {
+      bus.pendingOwnedSubIds.add(id);
+    }
+  } else if (len > 0 || isSyntheticArgless) {
+    bus.pendingHasNonInternal = true;
   }
 
   if (isDocHidden(bus.doc) && !hasRunWhenHiddenSubscriber(bus)) {
@@ -597,6 +1550,74 @@ function ingestRawMutations(
   }
 
   if (len === 0) return;
+
+  if (bus.syncCallbackDepth > 0) {
+    bus.syncReentrantIngests += 1;
+  }
+
+  // D13 / D25 (W1): Dispatch opted-in `syncDispatch` subscribers synchronously inside the
+  // MutationObserver microtask (before browser paint), with self-mutation filtering, a per-frame
+  // write cap (`MAX_SYNC_DISPATCHES_PER_FRAME`) that only counts dispatches that wrote to the DOM,
+  // and a separate per-frame read-only cap (`MAX_SYNC_READONLY_DISPATCHES_PER_FRAME`).
+  let hasSyncSubscribers = false;
+  let hasAsyncSubscribers = false;
+  for (const sub of bus.subscribers.values()) {
+    if (sub.syncDispatch) hasSyncSubscribers = true;
+    else hasAsyncSubscribers = true;
+  }
+
+  let needFrameFallbackForSync = false;
+  if (hasSyncSubscribers && bus.pendingHasNonInternal) {
+    const hiddenNow = isDocHidden(bus.doc);
+    const syncCtx = buildImmediateBatchContext(rawRecords!);
+    for (const sub of Array.from(bus.subscribers.values())) {
+      if (!sub.syncDispatch) continue;
+      if (!bus.subscribers.has(sub.token)) continue;
+      if (hiddenNow && !sub.runWhenHidden) continue;
+      if (!subscriberMatchesBatch(sub, syncCtx, false)) continue;
+      if (isSelfOriginatedSyncBatch(sub, rawRecords!)) continue;
+
+      const hitWriteCap =
+        sub.syncDispatchesThisFrame + sub.activeSyncCalls >= MAX_SYNC_DISPATCHES_PER_FRAME;
+      const hitReadonlyCap =
+        sub.syncReadonlyDispatchesThisFrame >= MAX_SYNC_READONLY_DISPATCHES_PER_FRAME;
+      if (hitWriteCap || hitReadonlyCap) {
+        if (!sub.syncCappedThisFrame) {
+          sub.syncCappedThisFrame = true;
+          recordFlap(
+            {
+              module: sub.id,
+              surface: "dom-bus",
+              kind: "sync-cap",
+              writer: "self",
+              trigger: hitWriteCap ? "sync-dispatch-cap" : "sync-readonly-cap",
+              detail: hitWriteCap
+                ? `exceeded ${MAX_SYNC_DISPATCHES_PER_FRAME} sync write dispatches in one frame`
+                : `exceeded ${MAX_SYNC_READONLY_DISPATCHES_PER_FRAME} read-only sync dispatches in one frame`,
+            },
+            bus.win as unknown as Window,
+          );
+        }
+        needFrameFallbackForSync = true;
+        continue;
+      }
+
+      scheduleSyncFrameReset(bus);
+      const didWrite = invokeSyncSubscriber(bus, sub, syncCtx);
+      if (didWrite) {
+        sub.syncDispatchesThisFrame += 1;
+      } else {
+        sub.syncReadonlyDispatchesThisFrame += 1;
+      }
+    }
+  }
+
+  if (!hasAsyncSubscribers && !needFrameFallbackForSync) {
+    if (!bus.flushScheduled) {
+      bus.pendingHasNonInternal = false;
+    }
+    return;
+  }
 
   for (let i = 0; i < len; i += 1) {
     const rec = rawRecords[i];
@@ -643,6 +1664,7 @@ function teardownBus(bus: BodyBus): void {
     bus.fallbackTimerId = null;
   }
   bus.flushScheduled = false;
+  cancelSyncFrameReset(bus);
   if (bus.visibilityListener && typeof bus.doc.removeEventListener === "function") {
     try {
       bus.doc.removeEventListener("visibilitychange", bus.visibilityListener);
@@ -702,10 +1724,17 @@ function getOrCreateBodyBus(
     pendingHasCharacterData: false,
     pendingChangedAttributes: new Set<string>(),
     pendingVisibilityCatchup: false,
+    pendingHasNonInternal: false,
+    pendingOwnedSubIds: new Set<string>(),
     dirtyWhileHidden: false,
     flushScheduled: false,
     rafId: null,
     fallbackTimerId: null,
+    syncFrameResetScheduled: false,
+    syncFrameResetRafId: null,
+    syncFrameResetTimerId: null,
+    syncCallbackDepth: 0,
+    syncReentrantIngests: 0,
     visibilityListener: null,
   };
 
@@ -777,67 +1806,122 @@ export function resetDomObserverBusForTests(): void {
   busStats.intervalSkippedHidden = 0;
   busStats.intervalSkippedGate = 0;
   busStats.intervalVisibilityCatchups = 0;
+  flapStateByWin = new WeakMap<object, FlapWindowState>();
+  markedOwnedNodeCount = 0;
+  markedOwnedNodes = new WeakSet<object>();
 }
 
-const diagnosticHandle: DomObserverBusGlobalHandle = {
-  getSnapshot: getDomObserverBusSnapshot,
-  get activeSubscribers() {
-    let total = 0;
-    for (const bus of activeBuses) total += bus.subscribers.size;
-    return total;
-  },
-  get rootObservers() {
-    return activeBuses.size;
-  },
-  get dispatches() {
-    return busStats.dispatches;
-  },
-  get subscriberCalls() {
-    return busStats.subscriberCalls;
-  },
-  get skippedOverlayBatches() {
-    return busStats.skippedOverlayBatches;
-  },
-  get skippedHiddenBatches() {
-    return busStats.skippedHiddenBatches;
-  },
-  get lastBatchMs() {
-    return busStats.lastBatchMs;
-  },
-  get activeIntervals() {
-    return activeIntervals.size;
-  },
-  get intervalTicks() {
-    return busStats.intervalTicks;
-  },
-  get intervalSkippedHidden() {
-    return busStats.intervalSkippedHidden;
-  },
-  get intervalSkippedGate() {
-    return busStats.intervalSkippedGate;
-  },
-  get intervalVisibilityCatchups() {
-    return busStats.intervalVisibilityCatchups;
-  },
-  resetForTests: resetDomObserverBusForTests,
-};
+let boundDiagnosticWin: BusWindowLike | null = null;
 
-function ensureGlobalDiagnosticHook(win?: BusWindowLike | null): void {
+function createDiagnosticHandle(win?: BusWindowLike | null): DomObserverBusGlobalHandle {
+  const handle: DomObserverBusGlobalHandle = {
+    getSnapshot: getDomObserverBusSnapshot,
+    flaps: () => getFlapAggregate(win ?? boundDiagnosticWin),
+    get activeSubscribers() {
+      let total = 0;
+      for (const bus of activeBuses) total += bus.subscribers.size;
+      return total;
+    },
+    get rootObservers() {
+      return activeBuses.size;
+    },
+    get dispatches() {
+      return busStats.dispatches;
+    },
+    get subscriberCalls() {
+      return busStats.subscriberCalls;
+    },
+    get skippedOverlayBatches() {
+      return busStats.skippedOverlayBatches;
+    },
+    get skippedHiddenBatches() {
+      return busStats.skippedHiddenBatches;
+    },
+    get lastBatchMs() {
+      return busStats.lastBatchMs;
+    },
+    get activeIntervals() {
+      return activeIntervals.size;
+    },
+    get intervalTicks() {
+      return busStats.intervalTicks;
+    },
+    get intervalSkippedHidden() {
+      return busStats.intervalSkippedHidden;
+    },
+    get intervalSkippedGate() {
+      return busStats.intervalSkippedGate;
+    },
+    get intervalVisibilityCatchups() {
+      return busStats.intervalVisibilityCatchups;
+    },
+    resetForTests: resetDomObserverBusForTests,
+  };
   try {
-    (globalThis as Record<string, unknown>).__paseoFinderDomBus = diagnosticHandle;
+    Object.defineProperty(handle, DOM_BUS_PROTOCOL_SYMBOL, {
+      value: POWERPACK_WINDOW_PROTOCOL,
+      enumerable: false,
+    });
+  } catch {
+    // Ignore
+  }
+  return handle;
+}
+
+const diagnosticHandle: DomObserverBusGlobalHandle = createDiagnosticHandle(null);
+
+const WINDOW_LEADER_REGISTRY_SYM = Symbol.for("paseo.powerpack.window-instances.v2");
+
+function hasExternalProtocolLeader(win: BusWindowLike | null | undefined): boolean {
+  if (!win || typeof win !== "object") return false;
+  const reg = (win as unknown as Record<symbol, unknown>)[WINDOW_LEADER_REGISTRY_SYM] as
+    | { currentLeaderId?: unknown; instances?: unknown }
+    | undefined;
+  return Boolean(
+    reg &&
+      typeof reg === "object" &&
+      typeof reg.currentLeaderId === "string" &&
+      reg.currentLeaderId.length > 0 &&
+      reg.instances instanceof Map &&
+      reg.instances.size > 0,
+  );
+}
+
+export function attachDomObserverBusGlobalHook(win?: BusWindowLike | null): void {
+  boundDiagnosticWin = win ?? boundDiagnosticWin;
+  const handle = win ? createDiagnosticHandle(win) : diagnosticHandle;
+  try {
+    (globalThis as Record<string, unknown>).__paseoFinderDomBus = handle;
   } catch {
     // Ignore read-only globalThis
   }
   if (win && typeof win === "object") {
     try {
-      (win as unknown as Record<string, unknown>).__paseoFinderDomBus = diagnosticHandle;
+      (win as unknown as Record<string, unknown>).__paseoFinderDomBus = handle;
     } catch {
       // Ignore frozen test windows
     }
   }
 }
 
-// Register diagnostic handle on module load so DevTools inspection works immediately.
+function ensureGlobalDiagnosticHook(win?: BusWindowLike | null): void {
+  // Never let a standby bundle overwrite an active protocol-2 leader's diagnostic handle on import.
+  if (win && hasExternalProtocolLeader(win)) {
+    const existing = (win as unknown as Record<string, unknown>).__paseoFinderDomBus as
+      | Record<symbol, unknown>
+      | undefined;
+    if (
+      existing &&
+      typeof existing === "object" &&
+      existing[DOM_BUS_PROTOCOL_SYMBOL] === POWERPACK_WINDOW_PROTOCOL
+    ) {
+      return;
+    }
+  }
+  attachDomObserverBusGlobalHook(win);
+}
+
+// Register diagnostic handle on module load unless an active protocol-2 leader already owns it.
 ensureGlobalDiagnosticHook(typeof window !== "undefined" ? (window as unknown as BusWindowLike) : null);
 
 /**
@@ -845,7 +1929,7 @@ ensureGlobalDiagnosticHook(typeof window !== "undefined" ? (window as unknown as
  */
 export function subscribeDomMutations(
   id: string,
-  callback: (ctx: DomMutationBatchContext) => void,
+  callback: (ctx: DomMutationBatchContext) => unknown,
   options?: DomMutationSubscribeOptions,
 ): DomMutationSubscription {
   const doc = resolveDoc(options?.doc, options?.win);
@@ -873,6 +1957,13 @@ export function subscribeDomMutations(
     ignoreSelectors: options?.ignoreSelectors ?? null,
     minIntervalMs: Math.max(0, options?.minIntervalMs ?? 0),
     runWhenHidden: Boolean(options?.runWhenHidden),
+    deliverOwnedMutations: Boolean(options?.deliverOwnedMutations),
+    syncDispatch: Boolean(options?.syncDispatch),
+    classifyDesiredTextWriter: options?.classifyDesiredTextWriter ?? null,
+    syncDispatchesThisFrame: 0,
+    syncReadonlyDispatchesThisFrame: 0,
+    activeSyncCalls: 0,
+    syncCappedThisFrame: false,
     lastDispatchedAtMs: 0,
     trailingTimerId: null,
     deferredCtx: null,

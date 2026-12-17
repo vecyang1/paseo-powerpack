@@ -16,63 +16,33 @@
  * - Zero emoji, single-language `en` / `zh-CN` (`unslop --strict` clean)
  */
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
-import { compareSessionBrands } from "../shared/model-brand-icons";
+import {
+  compareSessionBrands,
+  resolveModelBrandStatusPip,
+} from "../shared/model-brand-icons";
 import type {
   RaceContenderSpec,
   RaceProfileOption,
   manageMultiModelRaceRpc,
 } from "../shared/multi-model-race-contracts";
+import { createVisibilityAwareInterval } from "./dom-observer-bus";
 import {
+  PLUGIN_INJECTED_ATTR,
+  mountPluginModalPopover,
+  unmountPluginModalPopover,
+} from "./dom-overlay-guard";
+import { resolveExplicitWebWindow } from "./metro-registry";
+import {
+  createCompactModelTagElement,
   createModelBrandIconElement,
-  type ModelBrandStatusPip,
+  readSubsessionModelBadgeMode,
 } from "./model-brand-icon-web";
+import { NEW_WORKSPACE_SUBMIT_SELECTOR } from "./new-workspace-dedupe-web";
+import { extractCurrentWorkspaceAndAgent } from "./session-lineage-web";
 import {
   resolveActivePaseoTheme,
   syncPaseoThemeCssVariables,
 } from "./theme-web";
-
-const PLUGIN_INJECTED_ATTR = "data-paseo-finder-injected";
-const NEW_WORKSPACE_SUBMIT_SELECTOR =
-  '[data-testid="workspace-create-submit"], [data-testid="new-workspace-launch-submit"]';
-
-function resolveExplicitWebWindow(explicit?: Window | null): Window | null {
-  if (explicit === null) return null;
-  if (explicit !== undefined) return explicit;
-  if (
-    typeof window !== "undefined" &&
-    typeof (window as unknown as { document?: unknown }).document !== "undefined"
-  ) {
-    return window;
-  }
-  return null;
-}
-
-function mountPluginModalPopover(doc: Document, el: HTMLElement): void {
-  el.setAttribute(PLUGIN_INJECTED_ATTR, "true");
-  el.setAttribute("popover", "manual");
-  doc.body.appendChild(el);
-  try {
-    (el as HTMLElement & { showPopover?: () => void }).showPopover?.();
-  } catch {
-    // fallback when popover API unavailable
-  }
-}
-
-function unmountPluginModalPopover(el: HTMLElement): void {
-  try {
-    (el as HTMLElement & { hidePopover?: () => void }).hidePopover?.();
-  } catch {
-    // ignore
-  }
-  el.remove();
-}
-
-function mapRaceStatusPip(status?: string): ModelBrandStatusPip {
-  if (status === "running" || status === "working") return "running";
-  if (status === "failed" || status === "error") return "error";
-  if (status === "idle" || status === "done") return "finished";
-  return "none";
-}
 
 export type ManageMultiModelRaceFn = (
   input: RpcInput<typeof manageMultiModelRaceRpc>,
@@ -97,6 +67,9 @@ interface OpenRaceModalParams {
   initialPrompt?: string;
   initialCwd?: string;
   initialWorkspaceId?: string;
+  initialAgentId?: string;
+  initialParentTitle?: string;
+  launchedFromNewWorkspace?: boolean;
   initialTab?: "launch" | "races";
 }
 
@@ -132,7 +105,7 @@ function injectStyles(doc: Document): void {
   max-height: min(86vh, 780px);
   display: flex;
   flex-direction: column;
-  background: var(--paseo-finder-surface0, #ffffff);
+  background: var(--paseo-finder-surface-0, #ffffff);
   color: var(--paseo-finder-fg, #1a1a1e);
   border: 1px solid var(--paseo-finder-border, #e4e4e7);
   border-radius: 12px;
@@ -160,7 +133,7 @@ function injectStyles(doc: Document): void {
 }
 .paseo-race-tabs {
   display: inline-flex;
-  background: var(--paseo-finder-surface2, #f4f4f5);
+  background: var(--paseo-finder-surface-2, #f4f4f5);
   padding: 2px;
   border-radius: 7px;
   gap: 2px;
@@ -168,7 +141,7 @@ function injectStyles(doc: Document): void {
 .paseo-race-tab {
   border: none;
   background: transparent;
-  color: var(--paseo-finder-muted, #71717a);
+  color: var(--paseo-finder-fg-muted, #71717a);
   font-size: 12px;
   font-weight: 500;
   padding: 4px 10px;
@@ -176,14 +149,14 @@ function injectStyles(doc: Document): void {
   cursor: pointer;
 }
 .paseo-race-tab[data-active="true"] {
-  background: var(--paseo-finder-surface0, #ffffff);
+  background: var(--paseo-finder-surface-0, #ffffff);
   color: var(--paseo-finder-fg, #1a1a1e);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 .paseo-race-close {
   border: 1px solid var(--paseo-finder-border, #e4e4e7);
   background: transparent;
-  color: var(--paseo-finder-muted, #71717a);
+  color: var(--paseo-finder-fg-muted, #71717a);
   border-radius: 6px;
   font-size: 12px;
   padding: 4px 9px;
@@ -191,7 +164,7 @@ function injectStyles(doc: Document): void {
 }
 .paseo-race-close:hover {
   color: var(--paseo-finder-fg, #1a1a1e);
-  background: var(--paseo-finder-surface2, #f4f4f5);
+  background: var(--paseo-finder-surface-2, #f4f4f5);
 }
 .paseo-race-body {
   padding: 14px 16px;
@@ -216,11 +189,11 @@ function injectStyles(doc: Document): void {
 .paseo-race-label {
   font-size: 11px;
   font-weight: 600;
-  color: var(--paseo-finder-muted, #71717a);
+  color: var(--paseo-finder-fg-muted, #71717a);
 }
 .paseo-race-input, .paseo-race-select, .paseo-race-textarea {
   width: 100%;
-  background: var(--paseo-finder-surface1, #fafafa);
+  background: var(--paseo-finder-surface-1, #fafafa);
   color: var(--paseo-finder-fg, #1a1a1e);
   border: 1px solid var(--paseo-finder-border, #e4e4e7);
   border-radius: 8px;
@@ -232,6 +205,23 @@ function injectStyles(doc: Document): void {
   min-height: 82px;
   resize: vertical;
   line-height: 1.45;
+}
+.paseo-race-attach-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--paseo-finder-border, #e4e4e7);
+  background: var(--paseo-finder-surface-1, #fafafa);
+  font-size: 12px;
+  color: var(--paseo-finder-fg, #1a1a1e);
+  cursor: pointer;
+  user-select: none;
+}
+.paseo-race-attach-row input[type="checkbox"] {
+  margin: 0;
+  cursor: pointer;
 }
 .paseo-race-grid {
   display: grid;
@@ -245,7 +235,7 @@ function injectStyles(doc: Document): void {
   padding: 8px 10px;
   border-radius: 8px;
   border: 1px solid var(--paseo-finder-border, #e4e4e7);
-  background: var(--paseo-finder-surface1, #fafafa);
+  background: var(--paseo-finder-surface-1, #fafafa);
   cursor: pointer;
   text-align: left;
   color: var(--paseo-finder-fg, #1a1a1e);
@@ -253,7 +243,7 @@ function injectStyles(doc: Document): void {
 }
 .paseo-race-card[data-selected="true"] {
   border-color: var(--paseo-finder-primary, #18181b);
-  background: var(--paseo-finder-surface2, #f4f4f5);
+  background: var(--paseo-finder-surface-2, #f4f4f5);
 }
 .paseo-race-card-meta {
   display: flex;
@@ -270,7 +260,7 @@ function injectStyles(doc: Document): void {
 }
 .paseo-race-card-sub {
   font-size: 11px;
-  color: var(--paseo-finder-muted, #71717a);
+  color: var(--paseo-finder-fg-muted, #71717a);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -289,11 +279,11 @@ function injectStyles(doc: Document): void {
 .paseo-race-card[data-selected="true"] .paseo-race-check {
   background: var(--paseo-finder-primary, #18181b);
   border-color: var(--paseo-finder-primary, #18181b);
-  color: var(--paseo-finder-surface0, #ffffff);
+  color: var(--paseo-finder-primary-fg, #ffffff);
 }
 .paseo-race-box {
   border: 1px solid var(--paseo-finder-border, #e4e4e7);
-  background: var(--paseo-finder-surface1, #fafafa);
+  background: var(--paseo-finder-surface-1, #fafafa);
   border-radius: 8px;
   padding: 10px 12px;
   display: flex;
@@ -318,8 +308,8 @@ function injectStyles(doc: Document): void {
   border-radius: 999px;
   font-size: 11px;
   font-weight: 500;
-  background: var(--paseo-finder-surface2, #f4f4f5);
-  color: var(--paseo-finder-muted, #71717a);
+  background: var(--paseo-finder-surface-2, #f4f4f5);
+  color: var(--paseo-finder-fg-muted, #71717a);
 }
 .paseo-race-footer {
   display: flex;
@@ -336,7 +326,7 @@ function injectStyles(doc: Document): void {
 }
 .paseo-race-btn {
   border: 1px solid var(--paseo-finder-border, #e4e4e7);
-  background: var(--paseo-finder-surface1, #fafafa);
+  background: var(--paseo-finder-surface-1, #fafafa);
   color: var(--paseo-finder-fg, #1a1a1e);
   border-radius: 7px;
   padding: 6px 12px;
@@ -348,7 +338,7 @@ function injectStyles(doc: Document): void {
 .paseo-race-btn-primary {
   background: var(--paseo-finder-primary, #18181b);
   border-color: var(--paseo-finder-primary, #18181b);
-  color: var(--paseo-finder-surface0, #ffffff);
+  color: var(--paseo-finder-primary-fg, #ffffff);
 }
 #${NW_TRIGGER_ID} {
   display: inline-flex;
@@ -358,7 +348,7 @@ function injectStyles(doc: Document): void {
   margin-left: 6px;
   border-radius: 7px;
   border: 1px solid var(--paseo-finder-border, #e4e4e7);
-  background: var(--paseo-finder-surface1, #fafafa);
+  background: var(--paseo-finder-surface-1, #fafafa);
   color: var(--paseo-finder-fg, #1a1a1e);
   font-size: 12px;
   font-weight: 500;
@@ -366,7 +356,7 @@ function injectStyles(doc: Document): void {
   line-height: 1.2;
 }
 #${NW_TRIGGER_ID}:hover {
-  background: var(--paseo-finder-surface2, #f4f4f5);
+  background: var(--paseo-finder-surface-2, #f4f4f5);
 }
 `;
   doc.head.appendChild(style);
@@ -385,7 +375,12 @@ function appendBrandIcon(
     { provider, model: model ?? undefined },
     { provider: "__race__", model: undefined },
   );
-  const statusPip = status ? mapRaceStatusPip(status) : undefined;
+  const statusPip = status
+    ? resolveModelBrandStatusPip({
+        state: status,
+        standbyRing: true,
+      })
+    : undefined;
   const el = createModelBrandIconElement({
     doc,
     comparison,
@@ -396,6 +391,43 @@ function appendBrandIcon(
     alwaysEmphasize: true,
   });
   if (el) container.appendChild(el);
+}
+
+function appendCompactRaceModelTag(
+  doc: Document,
+  win: Window,
+  container: HTMLElement,
+  provider: string,
+  model: string | null,
+  selected = false,
+): void {
+  const theme = resolveActivePaseoTheme(doc, win);
+  const comparison = compareSessionBrands(
+    { provider, model: model ?? undefined },
+    { provider: "__race__", model: undefined },
+  );
+  const tag = createCompactModelTagElement(doc, {
+    comparison,
+    mode: readSubsessionModelBadgeMode(win),
+    tokens: theme,
+    selected,
+    win,
+  });
+  if (tag) container.appendChild(tag);
+}
+
+function resolveParentTitleFromDom(doc: Document, workspaceId: string | null): string {
+  const headerTitle = doc.querySelector<HTMLElement>('[data-testid="workspace-header-title"]');
+  const headerText = (headerTitle?.textContent ?? "").trim();
+  if (headerText) return headerText.slice(0, 64);
+  if (workspaceId) {
+    const row = doc.querySelector<HTMLElement>(
+      `[data-testid^="sidebar-workspace-row-"][data-testid$=":${workspaceId}"], [data-testid="sidebar-workspace-row-${workspaceId}"]`,
+    );
+    const rowText = (row?.textContent ?? "").trim();
+    if (rowText) return rowText.slice(0, 64);
+  }
+  return "";
 }
 
 function buildContenderSpecFromProfile(p: RaceProfileOption): RaceContenderSpec {
@@ -413,7 +445,7 @@ export async function openMultiModelRaceModal(
   opts: RaceModalOptions,
   params: OpenRaceModalParams = {},
 ): Promise<void> {
-  const win = resolveExplicitWebWindow(opts.win);
+  const win = resolveExplicitWebWindow<Window>(opts.win);
   if (!win || !win.document?.body) return;
   const doc = win.document;
 
@@ -426,6 +458,21 @@ export async function openMultiModelRaceModal(
   injectStyles(doc);
   const zh = isZhLocale(win, opts.getLocale);
 
+  const fromNewWorkspace =
+    Boolean(params.launchedFromNewWorkspace) || isOnNewWorkspacePage(win, doc);
+  const currentCtx = extractCurrentWorkspaceAndAgent(doc, win);
+  const resolvedParentAgentId = fromNewWorkspace
+    ? ""
+    : (params.initialAgentId ?? currentCtx.agentId ?? "").trim();
+  const resolvedParentWorkspaceId = fromNewWorkspace
+    ? ""
+    : (params.initialWorkspaceId ?? currentCtx.workspaceId ?? "").trim();
+  const hasParentContext = Boolean(resolvedParentAgentId || resolvedParentWorkspaceId);
+  const parentTitleLabel =
+    (params.initialParentTitle ?? "").trim() ||
+    resolveParentTitleFromDom(doc, resolvedParentWorkspaceId || null) ||
+    (resolvedParentAgentId ? `#${resolvedParentAgentId.slice(0, 8)}` : resolvedParentWorkspaceId.slice(0, 8));
+
   let activeTab: "launch" | "races" = params.initialTab ?? "launch";
   let snapshot: RaceSnapshot | null = null;
   let selectedKeys = new Set<string>();
@@ -436,6 +483,8 @@ export async function openMultiModelRaceModal(
   let isolation: "worktree" | "local" = "worktree";
   let baseRefText = "";
   let branchPrefixText = "race";
+  let attachToParent = hasParentContext && !fromNewWorkspace;
+  let attachTouchedByUser = false;
   let busy = false;
   let statusBanner = "";
   let statusError = false;
@@ -697,6 +746,28 @@ export async function openMultiModelRaceModal(
       row2.appendChild(prefField);
       body.appendChild(row2);
 
+      // Native-style attach-under-parent checkbox (only when launched inside a parent session)
+      if (hasParentContext) {
+        const attachRow = doc.createElement("label");
+        attachRow.className = "paseo-race-attach-row";
+        attachRow.setAttribute("data-testid", "paseo-race-attach-parent-row");
+        const chk = doc.createElement("input");
+        chk.type = "checkbox";
+        chk.checked = attachToParent;
+        chk.setAttribute("data-testid", "paseo-race-attach-parent-checkbox");
+        chk.addEventListener("change", () => {
+          attachTouchedByUser = true;
+          attachToParent = chk.checked;
+        });
+        const lbl = doc.createElement("span");
+        lbl.textContent = zh
+          ? `挂载在「${parentTitleLabel}」下`
+          : `Attach under "${parentTitleLabel}"`;
+        attachRow.appendChild(chk);
+        attachRow.appendChild(lbl);
+        body.appendChild(attachRow);
+      }
+
       // Multi-Select Profiles Grid
       const gridHead = doc.createElement("div");
       gridHead.style.display = "flex";
@@ -848,7 +919,14 @@ const CHECK_SVG_MARKUP =
           const r = doc.createElement("div");
           r.className = "paseo-race-row";
           const left = doc.createElement("span");
-          left.textContent = `${c.slotId} · ${c.profile}`;
+          left.style.display = "inline-flex";
+          left.style.alignItems = "center";
+          left.style.gap = "6px";
+          appendBrandIcon(doc, win, left, c.provider, c.model);
+          const txt = doc.createElement("span");
+          txt.textContent = `${c.slotId} · ${c.profile}`;
+          left.appendChild(txt);
+          appendCompactRaceModelTag(doc, win, left, c.provider, c.model);
           const right = doc.createElement("span");
           right.className = "paseo-race-pill";
           right.textContent = c.branch || c.workspaceTitle;
@@ -856,6 +934,15 @@ const CHECK_SVG_MARKUP =
           r.appendChild(right);
           pBox.appendChild(r);
         });
+        if (snapshot.preview.parentAgentId) {
+          const parentInfo = doc.createElement("div");
+          parentInfo.style.fontSize = "11px";
+          parentInfo.style.color = "var(--paseo-finder-fg-muted, #71717a)";
+          parentInfo.textContent = zh
+            ? `挂载父线程：#${snapshot.preview.parentAgentId.slice(0, 8)}`
+            : `Attached under parent: #${snapshot.preview.parentAgentId.slice(0, 8)}`;
+          pBox.appendChild(parentInfo);
+        }
         body.appendChild(pBox);
       }
     } else {
@@ -866,8 +953,8 @@ const CHECK_SVG_MARKUP =
         empty.className = "paseo-race-box";
         empty.style.fontSize = "12px";
         empty.textContent = zh
-          ? "暂无多模型赛马记录。切换到「并行发起」选择 2 个以上模型即可启动独立 Worktree 并行实现。"
-          : "No multi-model races recorded yet. Switch to Launch and select 2+ models to start isolated worktree runs.";
+          ? "暂无多模型赛马记录。切换到「并行发起」选择 2 个以上模型，或在终端运行 `antigravity-ops peers race`。"
+          : "No multi-model races recorded yet. Switch to Launch or run `antigravity-ops peers race`.";
         body.appendChild(empty);
       } else {
         races.forEach((race) => {
@@ -879,9 +966,23 @@ const CHECK_SVG_MARKUP =
           head.style.alignItems = "center";
           head.style.gap = "8px";
           const hLeft = doc.createElement("div");
+          hLeft.style.display = "flex";
+          hLeft.style.alignItems = "center";
+          hLeft.style.gap = "6px";
           hLeft.style.fontSize = "12px";
           hLeft.style.fontWeight = "600";
-          hLeft.textContent = `${race.title} · ${race.projectName}`;
+          const hTitle = doc.createElement("span");
+          hTitle.textContent = `${race.title} · ${race.projectName}`;
+          hLeft.appendChild(hTitle);
+          if (race.parentAgentId) {
+            const parentBadge = doc.createElement("span");
+            parentBadge.className = "paseo-race-pill";
+            parentBadge.setAttribute("data-testid", "paseo-race-parent-badge");
+            parentBadge.textContent = zh
+              ? `父线程 #${race.parentAgentId.slice(0, 8)}`
+              : `Parent #${race.parentAgentId.slice(0, 8)}`;
+            hLeft.appendChild(parentBadge);
+          }
           const hRight = doc.createElement("span");
           hRight.className = "paseo-race-pill";
           hRight.textContent = `${race.isolation} · ${race.createdBy} · ${race.raceId.slice(-6)}`;
@@ -901,12 +1002,18 @@ const CHECK_SVG_MARKUP =
             const info = doc.createElement("div");
             info.style.minWidth = "0";
             const l1 = doc.createElement("div");
+            l1.style.display = "flex";
+            l1.style.alignItems = "center";
+            l1.style.gap = "6px";
             l1.style.fontWeight = "500";
             const winTag = race.winnerWorkspaceId && race.winnerWorkspaceId === c.workspaceId ? (zh ? " [胜出]" : " [Winner]") : "";
-            l1.textContent = `${c.profile}${winTag}`;
+            const nameText = doc.createElement("span");
+            nameText.textContent = `${c.profile}${winTag}`;
+            l1.appendChild(nameText);
+            appendCompactRaceModelTag(doc, win, l1, c.provider, c.model);
             const l2 = doc.createElement("div");
             l2.style.fontSize = "11px";
-            l2.style.color = "var(--paseo-finder-muted, #71717a)";
+            l2.style.color = "var(--paseo-finder-fg-muted, #71717a)";
             const ds = c.diffStats;
             const diffText = ds
               ? `+${ds.insertions}/-${ds.deletions} (${ds.filesChanged}f, ${ds.aheadCommits}c)`
@@ -958,10 +1065,10 @@ const CHECK_SVG_MARKUP =
     footer.className = "paseo-race-footer";
     const hint = doc.createElement("span");
     hint.style.fontSize = "11px";
-    hint.style.color = "var(--paseo-finder-muted, #71717a)";
+    hint.style.color = "var(--paseo-finder-fg-muted, #71717a)";
     hint.textContent = zh
-      ? "快捷键 ⇧⌘M · 与 ~/.paseo/vec-races/races.json 台账实时同步"
-      : "Shortcut ⇧⌘M · Synced with ~/.paseo/vec-races/races.json ledger";
+      ? "快捷键 ⇧⌘M · 与 antigravity-ops peers race 共用同一台账"
+      : "Shortcut ⇧⌘M · Shared SSOT ledger with antigravity-ops peers race";
     footer.appendChild(hint);
 
     const actions = doc.createElement("div");
@@ -1018,6 +1125,9 @@ const CHECK_SVG_MARKUP =
       if (!cwdText && res.gitContext?.cwd) cwdText = res.gitContext.cwd;
       isolation = res.config.defaultIsolation ?? "worktree";
       branchPrefixText = res.config.defaultBranchPrefix ?? "race";
+      if (!attachTouchedByUser && hasParentContext && !fromNewWorkspace) {
+        attachToParent = res.config.attachToParentByDefault !== false;
+      }
       if (selectedKeys.size === 0 && res.profiles.length >= 2) {
         // Pre-select two distinct-provider profiles when available for immediate 1-click racing
         const first = res.profiles[0];
@@ -1054,6 +1164,13 @@ const CHECK_SVG_MARKUP =
         branchPrefix: branchPrefixText || undefined,
         contenders,
         createdBy: "ui",
+        ...(hasParentContext
+          ? {
+              parentAgentId: resolvedParentAgentId || undefined,
+              parentWorkspaceId: resolvedParentWorkspaceId || undefined,
+              attachToParent,
+            }
+          : { attachToParent: false }),
       });
       snapshot = res;
       statusError = !res.ok;
@@ -1106,7 +1223,7 @@ const CHECK_SVG_MARKUP =
     }
   };
 
-  mountPluginModalPopover(doc, overlay);
+  mountPluginModalPopover(overlay, doc.body);
   render();
   void refreshStatus();
 }
@@ -1128,7 +1245,7 @@ function readDraftComposerPrompt(doc: Document): string {
 }
 
 export function installMultiModelRaceEnhancer(opts: RaceModalOptions): () => void {
-  const win = resolveExplicitWebWindow(opts.win);
+  const win = resolveExplicitWebWindow<Window>(opts.win);
   if (!win || !win.document) return () => {};
   const doc = win.document;
 
@@ -1159,7 +1276,10 @@ export function installMultiModelRaceEnhancer(opts: RaceModalOptions): () => voi
       ev.preventDefault();
       ev.stopPropagation();
       const draftPrompt = readDraftComposerPrompt(doc);
-      void openMultiModelRaceModal(opts, { initialPrompt: draftPrompt });
+      void openMultiModelRaceModal(opts, {
+        initialPrompt: draftPrompt,
+        launchedFromNewWorkspace: true,
+      });
     });
     parent.insertBefore(btn, submitBtn);
   };
@@ -1168,18 +1288,26 @@ export function installMultiModelRaceEnhancer(opts: RaceModalOptions): () => voi
     if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "m") {
       ev.preventDefault();
       ev.stopPropagation();
-      const draftPrompt = isOnNewWorkspacePage(win, doc) ? readDraftComposerPrompt(doc) : "";
-      void openMultiModelRaceModal(opts, { initialPrompt: draftPrompt });
+      const onNew = isOnNewWorkspacePage(win, doc);
+      const draftPrompt = onNew ? readDraftComposerPrompt(doc) : "";
+      const ctx = onNew ? { workspaceId: null, agentId: null } : extractCurrentWorkspaceAndAgent(doc, win);
+      void openMultiModelRaceModal(opts, {
+        initialPrompt: draftPrompt,
+        initialAgentId: ctx.agentId ?? undefined,
+        initialWorkspaceId: ctx.workspaceId ?? undefined,
+        launchedFromNewWorkspace: onNew,
+      });
     }
   };
 
   win.addEventListener("keydown", onKeyDown, true);
   ensureNewWorkspaceTrigger();
-  const intervalId = win.setInterval(() => {
-    if (doc.visibilityState !== "hidden") {
-      ensureNewWorkspaceTrigger();
-    }
-  }, 1_500);
+  const intervalHandle = createVisibilityAwareInterval(
+    "multi-model-race-nw-trigger",
+    ensureNewWorkspaceTrigger,
+    1_500,
+    { win, doc },
+  );
 
   (win as unknown as Record<string, unknown>)[GLOBAL_BRIDGE_KEY] = {
     open: (params?: OpenRaceModalParams) => openMultiModelRaceModal(opts, params),
@@ -1190,7 +1318,7 @@ export function installMultiModelRaceEnhancer(opts: RaceModalOptions): () => voi
   };
 
   return () => {
-    win.clearInterval(intervalId);
+    intervalHandle.stop();
     win.removeEventListener("keydown", onKeyDown, true);
     doc.getElementById(NW_TRIGGER_ID)?.remove();
     const ov = doc.getElementById(OVERLAY_ID);

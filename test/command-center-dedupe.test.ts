@@ -301,3 +301,59 @@ test("reload: a hook left by an earlier plugin copy is replaced, and patching ag
   assert.equal(nativeCalls.builtIn, 1, "one search must reach Paseo's function once");
   assert.equal((win as any).__paseoFinderCommandCenterDedupe.status().hiddenAgentRows, 1);
 });
+
+test("0.16+ buildCommandCenterSections hook indexes #shortAgentId and marks nativeUpstreamDedupe", () => {
+  resetCommandCenterDedupeForTests();
+  const wsMatch = {
+    serverId: "local",
+    workspaceId: "wks_f66d0965f065aafb",
+    title: "Fix Paseo restart popup clearing session history",
+    subtitle: "2026-11-08 Meta harness · main",
+    agents: [{ id: "80fe3e7c-6e5f-4e86-aba4-320bb173c38d", title: "Gemini" }],
+    openedAgent: "" as string,
+    openAgent(id: string) {
+      this.openedAgent = id;
+    },
+    run() {},
+  };
+  const wsOther = {
+    serverId: "local",
+    workspaceId: "wks_other",
+    title: "Unrelated task",
+    subtitle: "other · main",
+    agents: [{ id: "11111111-2222-3333-4444-555555555555", title: "Other" }],
+    openAgent() {},
+    run() {},
+  };
+  const exports: Record<string, any> = {
+    buildCommandCenterSections(spec: any) {
+      const ranked = spec.rankWorkspaces(spec.workspaces, spec.query);
+      return [{ id: "workspaces", title: "Workspaces", results: ranked }];
+    },
+  };
+  const win = {
+    __c: new Map([[4479, { isInitialized: true, publicModule: { exports } }]]),
+    localStorage: fakeStorage(),
+  } as unknown as Window;
+
+  assert.equal(patchCommandCenterSearch(win), true, "patch must hook buildCommandCenterSections");
+  const sections = exports.buildCommandCenterSections({
+    tab: "all",
+    query: "#80fe3e7",
+    workspaces: [wsMatch, wsOther],
+    rankWorkspaces(workspaces: any[], query: string) {
+      const needle = query.trim().toLowerCase();
+      return workspaces
+        .filter((ws) => `${ws.title} ${ws.subtitle}`.toLowerCase().includes(needle))
+        .map((ws) => ({ ...ws }));
+    },
+  });
+  assert.equal(sections[0].results.length, 1);
+  assert.equal(sections[0].results[0].workspaceId, "wks_f66d0965f065aafb");
+  assert.equal(sections[0].results[0].subtitle, "2026-11-08 Meta harness · main · #80fe3e7");
+  sections[0].results[0].run();
+  assert.equal(wsMatch.openedAgent, "80fe3e7c-6e5f-4e86-aba4-320bb173c38d");
+  const st = (win as any).__paseoFinderCommandCenterDedupe.status();
+  assert.equal(st.nativeUpstreamDedupe, true);
+  assert.equal(st.shownWorkspaceRows, 1);
+});

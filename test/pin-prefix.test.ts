@@ -3,7 +3,9 @@ import test from "node:test";
 import {
   DEFAULT_PIN_PREFIX,
   applyPinPrefix,
+  assertPinTitleBasePreserved,
   computePinSyncedTitle,
+  detectPinTitleMismatches,
   hasPinPrefix,
   normalizePinPrefix,
   removePinPrefix,
@@ -16,9 +18,11 @@ import {
   type PinTitleApplyContext,
   type SessionStoreLike,
   inspectSessionStorePinnedWorkspaces,
+  installPinTitlePrefixSync,
   readPinPrefixPrefs,
   readPinPrefixReceipts,
   reconcilePinTitlePrefixes,
+  runPinPrefixSafetySelfTest,
   syncPinPrefixPrefs,
 } from "../client/pin-prefix-web";
 import { handleManagePinPrefix } from "../server/handlers";
@@ -344,4 +348,284 @@ test("Pin Prefix 6: link-first-retitle recognizes link-shaped titles under [pin]
   assert.equal(entry.ok, true);
   assert.equal(entry.to, "[pin] Benchmark Instagram creator damianodesu");
   assert.equal(writes.length, 0);
+});
+
+test("Pin Prefix 7: assertPinTitleBasePreserved blocks cross-workspace foreign title contamination", () => {
+  // Valid add/remove transitions
+  assert.equal(assertPinTitleBasePreserved("VN visa", "[pin] VN visa", true).ok, true);
+  assert.equal(assertPinTitleBasePreserved("[pin] VN visa", "VN visa", false).ok, true);
+  assert.equal(assertPinTitleBasePreserved("d VN visa", "[pin] d VN visa", true).ok, true);
+  assert.equal(assertPinTitleBasePreserved("d [pin] VN visa", "d VN visa", false).ok, true);
+  assert.equal(assertPinTitleBasePreserved("", "[pin]", true).ok, true);
+  assert.equal(assertPinTitleBasePreserved("main", "[pin]", true).ok, true);
+  assert.equal(assertPinTitleBasePreserved("[pin]", null, false).ok, true);
+
+  // Foreign workspace title contamination MUST be rejected
+  const foreignPin = assertPinTitleBasePreserved(
+    "i wanna search my past thread where 140w charger in paseo or",
+    "[pin] VN visa",
+    true,
+  );
+  assert.equal(foreignPin.ok, false);
+  assert.equal(foreignPin.reason, "base_title_mismatch");
+
+  const foreignUnpin = assertPinTitleBasePreserved("[pin] Analyze 美的", "Install OpenMotion", false);
+  assert.equal(foreignUnpin.ok, false);
+  assert.equal(foreignUnpin.reason, "base_title_mismatch");
+
+  const missingPrefix = assertPinTitleBasePreserved("VN visa", "VN visa", true);
+  assert.equal(missingPrefix.ok, false);
+  assert.equal(missingPrefix.reason, "missing_pin_prefix_on_pin");
+
+  const lingeringPrefix = assertPinTitleBasePreserved("[pin] VN visa", "[pin] VN visa", false);
+  assert.equal(lingeringPrefix.ok, false);
+  assert.equal(lingeringPrefix.reason, "unexpected_pin_prefix_on_unpin");
+});
+
+test("Pin Prefix 8: Mobile React Native Hermes guard (win: null no-op & storage: null skips auto-backfill)", async () => {
+  // Simulate React Native Hermes where globalThis.window === globalThis (no document, no localStorage)
+  const prevWin = (globalThis as Record<string, unknown>).window;
+  let applyCalls = 0;
+  try {
+    (globalThis as Record<string, unknown>).window = {
+      __r: () => {},
+      // Note: intentionally no `document` and no `localStorage`, matching Hermes
+    };
+    const dispose = installPinTitlePrefixSync({
+      win: null,
+      onApplyTitle: () => {
+        applyCalls += 1;
+      },
+    });
+    dispose();
+    assert.equal(applyCalls, 0);
+  } finally {
+    if (prevWin === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = prevWin;
+  }
+
+  // Stateless client (storage: null) MUST skip automatic background backfill so it never fights F2 edits
+  const fakeStore: SessionStoreLike = {
+    getState: () => ({
+      sessions: {
+        srv_local: {
+          workspaces: new Map([
+            ["wks_pin_manual", { id: "wks_pin_manual", title: "VN visa", pinnedAt: "2026-11-24T09:27:32Z" }],
+            ["wks_tail_unpinned", { id: "wks_tail_unpinned", title: "140w charger", pinnedAt: null }],
+          ]),
+        },
+      },
+    }),
+  };
+
+  const bgRes = await reconcilePinTitlePrefixes({
+    store: fakeStore,
+    storage: null,
+    forceBackfill: false,
+    onApplyTitle: () => {
+      applyCalls += 1;
+    },
+  });
+  assert.equal(bgRes.updated, 0);
+  assert.equal(applyCalls, 0);
+
+  // Explicit forceBackfill: true still works when user triggers manual sync
+  const forcedWrites: PinTitleApplyContext[] = [];
+  const forcedRes = await reconcilePinTitlePrefixes({
+    store: fakeStore,
+    storage: null,
+    forceBackfill: true,
+    onApplyTitle: (ctx) => {
+      forcedWrites.push(ctx);
+    },
+  });
+  assert.equal(forcedRes.updated, 1);
+  assert.equal(forcedWrites.length, 1);
+  assert.equal(forcedWrites[0]?.workspaceId, "wks_pin_manual");
+  assert.equal(forcedWrites[0]?.nextTitle, "[pin] VN visa");
+});
+
+test("Pin Prefix 9: Multi-workspace isolation and live-store drift guard abort stale writes", async () => {
+  const storage = createMemStorage();
+  const wsList = [
+    { id: "wks_vn", title: "VN visa", pinnedAt: "2026-11-24T09:27:32Z" as string | null },
+    { id: "wks_bfcm", title: "BFCM plan", pinnedAt: "2026-11-24T10:08:46Z" as string | null },
+    { id: "wks_unpinned_1", title: "Other chat", pinnedAt: null },
+    { id: "wks_unpinned_tail", title: "140w charger search", pinnedAt: null },
+  ];
+  const fakeStore: SessionStoreLike = {
+    getState: () => ({
+      sessions: {
+        srv_local: {
+          workspaces: new Map(wsList.map((w) => [w.id, w])),
+        },
+      },
+    }),
+  };
+
+  // Mutate wks_bfcm title mid-flight while wks_vn is being written to simulate concurrent F2 rename
+  const applied: PinTitleApplyContext[] = [];
+  const res = await reconcilePinTitlePrefixes({
+    store: fakeStore,
+    storage,
+    onApplyTitle: async (ctx) => {
+      applied.push(ctx);
+      if (ctx.workspaceId === "wks_vn") {
+        wsList[1].title = "User renamed BFCM live";
+      }
+    },
+  });
+
+  // wks_vn succeeds with its exact title; wks_bfcm is blocked by live-store drift guard; trailing unpinned untouched!
+  assert.equal(res.updated, 1);
+  assert.equal(res.blocked, 1);
+  assert.equal(applied.length, 1);
+  assert.equal(applied[0]?.workspaceId, "wks_vn");
+  assert.equal(applied[0]?.nextTitle, "[pin] VN visa");
+  assert.equal(wsList[3].title, "140w charger search");
+
+  const receipts = readPinPrefixReceipts(storage);
+  assert.ok(receipts.some((r) => r.workspaceId === "wks_bfcm" && r.action === "blocked"));
+});
+
+test("Pin Prefix 10: runPinPrefixSafetySelfTest passes all 4 anti-contamination guards", async () => {
+  const res = await runPinPrefixSafetySelfTest();
+  assert.equal(res.ok, true);
+  assert.equal(res.checks.length, 4);
+  for (const chk of res.checks) {
+    assert.equal(chk.pass, true, `${chk.name}: ${chk.detail}`);
+  }
+});
+
+test("Pin Prefix 11: detectPinTitleMismatches & handleManagePinPrefix audit and repair corrupted titles", async () => {
+  const auditWorkspaces = [
+    // Real owner of "d VN visa"
+    {
+      workspaceId: "wks_2232661667ad3553",
+      title: "d VN visa",
+      pinned: false,
+      createdAt: "2026-11-24T04:41:54Z",
+      primaryAgentTitle: "VN visa application steps",
+    },
+    // Corrupted victim of Nov 24 incident
+    {
+      workspaceId: "wks_3168025c44a4f819",
+      title: "d VN visa",
+      pinned: false,
+      createdAt: "2026-11-24T10:03:00Z",
+      primaryAgentTitle: "i wanna search my past thread where 140w charger in paseo or",
+    },
+    // Real owner of 美的
+    {
+      workspaceId: "wks_08e6693fb311bfd9",
+      title: "[pin] Analyze 美的 Africa/Middle East pay-equity recording",
+      pinned: true,
+      createdAt: "2026-11-19T16:07:46Z",
+      primaryAgentTitle: "Analyze 美的 Africa/Middle East pay-equity recording",
+    },
+    // Corrupted duplicate pinned victim
+    {
+      workspaceId: "wks_1c026e7fcdfc5b87",
+      title: "[pin] Analyze 美的 Africa/Middle East pay-equity recording",
+      pinned: true,
+      createdAt: "2026-11-20T14:33:37Z",
+      primaryAgentTitle: "Install configured well open motion app github",
+    },
+    // Unpinned victim carrying [pin]
+    {
+      workspaceId: "wks_ffaf9c853401b370",
+      title: "[pin] 船长 精力 盘点",
+      pinned: false,
+      createdAt: "2026-11-07T18:05:24Z",
+      primaryAgentTitle: "已启动对订单 RCP-8XYYYR 及 Beeper 合伙人扫描器状态的实时检查",
+    },
+    // Real owner of 船长 (manually renamed while pinned; created AFTER unpinned victim wks_ffaf9c85)
+    {
+      workspaceId: "wks_daf48fd3c6a05192",
+      title: "[pin] 船长 精力 盘点",
+      pinned: true,
+      createdAt: "2026-11-12T12:36:22Z",
+      primaryAgentTitle: "plan for me: ; /memory-vault check or note down if need;",
+    },
+    // Legitimate repeated topic sessions sharing the exact same primary prompt (must NOT be flagged)
+    {
+      workspaceId: "wks_repeat_1",
+      title: "d Look up 孙润田 identity",
+      pinned: false,
+      createdAt: "2026-11-14T11:27:52Z",
+      primaryAgentTitle: "孙润田是谁",
+    },
+    {
+      workspaceId: "wks_repeat_2",
+      title: "d Look up 孙润田 identity",
+      pinned: false,
+      createdAt: "2026-11-14T11:30:30Z",
+      primaryAgentTitle: "孙润田是谁",
+    },
+  ];
+
+  const found = detectPinTitleMismatches(auditWorkspaces);
+  assert.equal(found.length, 3);
+  const byId = new Map(found.map((m) => [m.workspaceId, m]));
+  assert.equal(byId.get("wks_3168025c44a4f819")?.kind, "duplicate_foreign_title");
+  assert.equal(
+    byId.get("wks_3168025c44a4f819")?.suggestedTitle,
+    "i wanna search my past thread where 140w charger in paseo or",
+  );
+  assert.equal(byId.get("wks_1c026e7fcdfc5b87")?.kind, "duplicate_pin_title");
+  assert.equal(
+    byId.get("wks_1c026e7fcdfc5b87")?.suggestedTitle,
+    "[pin] Install configured well open motion app github",
+  );
+  assert.equal(byId.get("wks_ffaf9c853401b370")?.kind, "unpinned_with_pin_prefix");
+  assert.equal(byId.has("wks_2232661667ad3553"), false);
+  assert.equal(byId.has("wks_08e6693fb311bfd9"), false);
+  assert.equal(byId.has("wks_daf48fd3c6a05192"), false);
+
+  // Verify RPC audit_mismatches & repair_mismatch (dryRun + apply)
+  const renamed: Array<{ id: string; title: string | null }> = [];
+  const fakeCtx = {
+    paseo: {
+      workspaces: {
+        list: async () => ({ entries: [] }),
+        ref: (id: string) => ({
+          setTitle: async (title: string | null) => {
+            renamed.push({ id, title });
+            return { title };
+          },
+        }),
+      },
+    },
+  } as never;
+
+  const auditRes = await handleManagePinPrefix(
+    { action: "audit_mismatches" },
+    fakeCtx,
+    { auditWorkspaces },
+  );
+  assert.equal(auditRes.ok, true);
+  assert.equal(auditRes.mismatchCount, 3);
+
+  const dryRepair = await handleManagePinPrefix(
+    { action: "repair_mismatch", workspaceId: "wks_1c026e7fcdfc5b87", dryRun: true },
+    fakeCtx,
+    { auditWorkspaces },
+  );
+  assert.equal(dryRepair.ok, true);
+  assert.equal(dryRepair.repairedCount, 0);
+  assert.equal(renamed.length, 0);
+
+  const applyRepair = await handleManagePinPrefix(
+    { action: "repair_mismatch", workspaceId: "wks_1c026e7fcdfc5b87" },
+    fakeCtx,
+    { auditWorkspaces },
+  );
+  assert.equal(applyRepair.ok, true);
+  assert.equal(applyRepair.repairedCount, 1);
+  assert.deepEqual(renamed, [
+    {
+      id: "wks_1c026e7fcdfc5b87",
+      title: "[pin] Install configured well open motion app github",
+    },
+  ]);
 });

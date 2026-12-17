@@ -1,0 +1,35 @@
+id: ts-no-react-hooks-in-metro-hook-wrapper
+language: typescript
+severity: error
+files:
+  - "client/**/*.ts"
+  - "client/**/*.tsx"
+message: "Never call React hooks (including aliased `metroUseState`/`metroUseEffect`/`metroUseMemo` references) inside a Metro-patched hook wrapper (`exp.use* = ...`). Host components like `CommandCenter` are already mounted before plugin load/hot-reload, so adding or removing hooks inside a wrapper shifts the fiber hook linked list and crashes React with error #311 or `Cannot read properties of undefined (reading 'length')` in `areHookInputsEqual`. Keep all wrapper state/timers in module scope and delegate solely to the original hook (see `client/thread-search-web.ts` `patchUseArchivedWorkspaceSearch`)."
+rule:
+  kind: assignment_expression
+  all:
+    - has:
+        field: left
+        kind: member_expression
+        has:
+          field: property
+          regex: "^use[A-Z]"
+    - has:
+        field: right
+        any:
+          - kind: function_expression
+          - kind: arrow_function
+        has:
+          stopBy: end
+          kind: call_expression
+          any:
+            - has:
+                field: function
+                kind: identifier
+                regex: "^(?:use|[a-z][A-Za-z0-9_]*Use)(State|Effect|LayoutEffect|InsertionEffect|Memo|Callback|Ref|Reducer|Context|SyncExternalStore|DeferredValue|Transition|ImperativeHandle|Id|Optimistic|ActionState)$"
+            - has:
+                field: function
+                kind: member_expression
+                has:
+                  field: property
+                  regex: "^(?:use|[a-z][A-Za-z0-9_]*Use)(State|Effect|LayoutEffect|InsertionEffect|Memo|Callback|Ref|Reducer|Context|SyncExternalStore|DeferredValue|Transition|ImperativeHandle|Id|Optimistic|ActionState)$"

@@ -16,17 +16,20 @@
 // `resolve_commit_origin` agent tool (index.server.ts).
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { execCommand } from "@getpaseo/plugin/server";
-import { createReadStream } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as readline from "node:readline";
 import {
   COMMIT_SHA_TOKEN_RE,
   type CommitOriginResult,
   type CommitOriginSession,
   resolveCommitOriginRpc,
 } from "../shared/commit-origin-contracts";
+import {
+  getAgentIndex,
+  readJsonFileCached,
+  runWithConcurrency,
+} from "./agent-index-cache";
 
 /** An agent step can start before its `git commit` finishes (agy `created_at` is step start). */
 export const ATTRIBUTION_WINDOW_BEFORE_MS = 10 * 60_000;
@@ -127,16 +130,92 @@ export function parseGitLogBatch(stdout: string, tokens: string[]): Map<string, 
 
 /**
  * How strongly one transcript line says "this session made the commit":
- *   proof  - git commit's own output, `[main 714efcf] subject` (also merge, cherry-pick, rebase);
+ *   proof  - git commit's own output, `[main 714efcf] subject` (also merge, cherry-pick, rebase),
+ *            or authoritative GitHub PR merge output (`pull_request_merged` / `Merged pull request #N`)
+ *            matching the commit subject's `(#N)` PR suffix and repository slug;
  *   strong - `714efcf (HEAD -> main)`, `714efcf <subject>` (git's one-line format; no decoration when stdout
- *            is not a terminal) or the full 40-char hash, as printed right after commit / commit-tree;
- *   weak   - any other mention (prose, a later `git log`, a push summary).
+ *            is not a terminal) or the full 40-char hash printed locally (not solely inside a remote
+ *            GitHub URL or CI/workflow JSON payload);
+ *   weak   - any other local/prose mention (a later `git log`, a push summary);
+ *   reader - read-only remote hosting URL (`github.com/.../blob/<sha>`) or CI API JSON (`headSha`,
+ *            `blob_href`, `annotation_level`, `workflow_runs`, `check_runs`): never treated as authorship.
  */
-export type MentionStrength = "proof" | "strong" | "weak";
+export type MentionStrength = "proof" | "strong" | "weak" | "reader";
 
-const STRENGTH_RANK: Record<MentionStrength, number> = { weak: 0, strong: 1, proof: 2 };
+const STRENGTH_RANK: Record<MentionStrength, number> = { reader: -1, weak: 0, strong: 1, proof: 2 };
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const REMOTE_GIT_URL_SHA_RE =
+  /https?:\/\/[^\s"'\\<>]+\/(?:blob|commit|commits|tree|compare|runs|actions)\/[^\s"'\\<>]*/gi;
+const CI_API_SHA_FIELD_RE =
+  /\\?"(?:headSha|head_sha|blob_href|commit_id|base_sha|target_commitish|html_url|commits_url|statuses_url)\\?"\s*:\s*\\?"[^"\\]*\\?"/gi;
+const CI_API_MARKER_RE =
+  /\\?"(?:blob_href|annotation_level|headSha|head_sha|workflow_runs|check_runs|check_suites|databaseId)\\?"\s*:/;
+
+export function extractPrNumberFromSubject(subject?: string | null): number | null {
+  const m = /\(#(\d+)\)\s*$/.exec(String(subject ?? "").trim());
+  if (!m?.[1]) return null;
+  const n = Number.parseInt(m[1], 10);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+export function normalizeGithubRepoSlug(remoteUrl?: string | null): string | null {
+  const raw = String(remoteUrl ?? "").trim();
+  if (!raw) return null;
+  const m = /github\.com[:/]([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+?)(?:\.git)?(?:\/)?$/i.exec(raw);
+  return m?.[1] ? m[1].toLowerCase() : null;
+}
+
+/** True when every occurrence of `needle` on the line sits inside remote GitHub URLs / CI JSON payloads. */
+export function isReadOnlyRemoteShaLine(
+  line: string,
+  needle: string,
+  fullSha?: string | null,
+): boolean {
+  if (!line.includes(needle)) return false;
+  if (!line.includes("github.com/") && !CI_API_MARKER_RE.test(line)) return false;
+  const scrubbed = line
+    .replace(REMOTE_GIT_URL_SHA_RE, " ")
+    .replace(CI_API_SHA_FIELD_RE, " ");
+  if (scrubbed.includes(needle)) return false;
+  if (fullSha && scrubbed.includes(fullSha)) return false;
+  return true;
+}
+
+/** True when a transcript line records this session merging the exact PR that created a squash/merge commit. */
+export function isPrMergeProofLine(
+  line: string,
+  prNumber: number | null | undefined,
+  repoSlug?: string | null,
+): boolean {
+  if (!prNumber || prNumber <= 0) return false;
+  const pullToken = `/pull/${prNumber}`;
+  const mergedPhrase = `Merged pull request #${prNumber}`;
+  const hasPrRef =
+    line.includes(pullToken) ||
+    line.includes(mergedPhrase) ||
+    new RegExp(`pull/${prNumber}(?:[^0-9]|$)`).test(line);
+  if (!hasPrRef) return false;
+  if (repoSlug) {
+    const lower = line.toLowerCase();
+    const slugLower = repoSlug.toLowerCase();
+    const hasRepoRef = lower.includes(slugLower);
+    const hasOtherGithubRepo =
+      /github\.com\/[a-z0-9._-]+\/[a-z0-9._-]+\/pull\/\d+/i.test(lower) && !hasRepoRef;
+    if (hasOtherGithubRepo) return false;
+    // Require matching repoSlug whenever a GitHub PR URL is present or when relying on JSON merge fields.
+    if (!hasRepoRef && !line.includes(mergedPhrase)) return false;
+  }
+  return (
+    line.includes("pull_request_merged") ||
+    /\\?"pr_state\\?"\s*:\s*\\?"MERGED\\?"/.test(line) ||
+    /\\?"state\\?"\s*:\s*\\?"merged_clean\\?"/.test(line) ||
+    line.includes(mergedPhrase) ||
+    new RegExp(`Squashed and merged pull request #${prNumber}(?:\\D|$)`).test(line) ||
+    new RegExp(`Rebased and merged pull request #${prNumber}(?:\\D|$)`).test(line)
+  );
+}
 
 export function mentionStrength(
   line: string,
@@ -145,6 +224,7 @@ export function mentionStrength(
   subject?: string | null,
 ): MentionStrength {
   if (new RegExp(`\\[[^\\]\\s]+(?: \\(root-commit\\))? ${needle}[0-9a-f]*\\]`).test(line)) return "proof";
+  if (isReadOnlyRemoteShaLine(line, needle, fullSha)) return "reader";
   if ((fullSha && line.includes(fullSha)) || new RegExp(`${needle}[0-9a-f]* \\(HEAD -> `).test(line)) return "strong";
   const head = (subject ?? "").slice(0, 16);
   if (head.length >= 6) {
@@ -170,17 +250,18 @@ export interface CommitOriginPick {
   agentId: string;
   firstMentionMs: number;
   lagMs: number;
-  strength: MentionStrength;
+  strength: Exclude<MentionStrength, "reader">;
   mentioningInWindow: number;
 }
 
 /**
  * Earliest first mention inside the attribution window, then a confidence gate, because a session
  * that only read the hash must not be named as its author:
- *   - proof wins outright;
- *   - strong wins when it is at most STRONG_LAG_MAX_MS after the commit (any time before is the
+ *   - `reader` (remote GitHub URL / CI API payload) is excluded from authorship candidates;
+ *   - `proof` wins outright (prioritized over weaker mentions if both appear in the window);
+ *   - `strong` wins when it is at most STRONG_LAG_MAX_MS after the commit (any time before is the
  *     step that ran it);
- *   - weak wins only when no session active then is unreadable and nobody else mentions it.
+ *   - `weak` wins only when no session active then is unreadable and nobody else mentions it.
  * Two sessions tied on the earliest timestamp (a forked transcript) give no answer.
  */
 export function pickCommitOrigin(
@@ -192,14 +273,19 @@ export function pickCommitOrigin(
     .filter(
       (m): m is SessionMention & { firstMentionMs: number } =>
         m.firstMentionMs !== null &&
+        m.strength !== "reader" &&
         m.firstMentionMs >= committedAtMs - ATTRIBUTION_WINDOW_BEFORE_MS &&
         m.firstMentionMs <= committedAtMs + ATTRIBUTION_WINDOW_AFTER_MS,
     )
     .sort((a, b) => a.firstMentionMs - b.firstMentionMs || a.agentId.localeCompare(b.agentId));
-  const first = inWindow[0];
+  const proofOnly = inWindow.filter((m) => m.strength === "proof");
+  const pool = proofOnly.length > 0 ? proofOnly : inWindow;
+  const first = pool[0];
   if (!first) return null;
-  if (inWindow[1] && inWindow[1].firstMentionMs === first.firstMentionMs) return null;
-  const strength = first.strength ?? "weak";
+  if (pool[1] && pool[1].firstMentionMs === first.firstMentionMs) return null;
+  const rawStrength = first.strength ?? "weak";
+  if (rawStrength === "reader") return null;
+  const strength: Exclude<MentionStrength, "reader"> = rawStrength;
   const lagMs = first.firstMentionMs - committedAtMs;
   const confident =
     strength === "proof" ||
@@ -226,6 +312,8 @@ export interface MentionProbe {
   lowerBound: number;
   fullSha?: string | null;
   subject?: string | null;
+  prNumber?: number | null;
+  repoSlug?: string | null;
 }
 
 export interface FirstMention {
@@ -234,46 +322,147 @@ export interface FirstMention {
   strength: MentionStrength;
 }
 
+const TRANSCRIPT_SCAN_CHUNK_BYTES = 256 * 1024;
+const NEWLINE_BYTE = 0x0a;
+
 /**
  * One pass over a transcript: for every needle, the first line that mentions it at or after its
  * lower bound, upgraded to the strongest shape seen shortly after (a Claude tool_use line can
  * precede the tool_result that prints `[main <hash>]`). Transcripts are chronological, so the
  * pass stops once every needle is settled.
+ *
+ * Reads 256 KB raw buffers and skips entire chunks via native C++ `Buffer.indexOf` when none
+ * of the pending ASCII commit hashes (or PR merge needles) appear in the chunk.
  */
 export async function scanTranscriptMentions(
   filePath: string,
   probes: Map<string, MentionProbe>,
 ): Promise<Map<string, FirstMention>> {
   const pending = new Map(probes);
+  const needleBufs = new Map<string, Buffer[]>();
+  for (const [needle, probe] of pending.entries()) {
+    const bufs = [Buffer.from(needle, "utf8")];
+    if (probe.prNumber && probe.prNumber > 0) {
+      bufs.push(Buffer.from(`/pull/${probe.prNumber}`, "utf8"));
+      bufs.push(Buffer.from(`pull request #${probe.prNumber}`, "utf8"));
+    }
+    needleBufs.set(needle, bufs);
+  }
   const found = new Map<string, FirstMention>();
   if (!pending.size) return found;
-  const stream = createReadStream(filePath, { encoding: "utf8" });
-  const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
-  try {
-    for await (const line of lines) {
-      for (const [needle, probe] of pending) {
-        if (!line.includes(needle)) continue;
-        const ms = transcriptLineTimestampMs(line);
-        if (ms === null || ms < probe.lowerBound) continue;
-        const strength = mentionStrength(line, needle, probe.fullSha, probe.subject);
-        const prior = found.get(needle);
-        if (!prior) {
-          found.set(needle, { ms, strength });
-        } else if (ms - prior.ms > STRONG_LAG_MAX_MS) {
+
+  const processLine = (line: string): void => {
+    for (const [needle, probe] of pending) {
+      const hasSha = line.includes(needle);
+      const hasPrProof =
+        !hasSha && probe.prNumber
+          ? isPrMergeProofLine(line, probe.prNumber, probe.repoSlug)
+          : false;
+      if (!hasSha && !hasPrProof) continue;
+      const ms = transcriptLineTimestampMs(line);
+      if (ms === null || ms < probe.lowerBound) continue;
+      const strength: MentionStrength = hasPrProof
+        ? "proof"
+        : probe.prNumber && isPrMergeProofLine(line, probe.prNumber, probe.repoSlug)
+          ? "proof"
+          : mentionStrength(line, needle, probe.fullSha, probe.subject);
+      const prior = found.get(needle);
+      if (!prior) {
+        found.set(needle, { ms, strength });
+      } else if (prior.strength === "reader" && strength !== "reader") {
+        // A later real proof/mention supersedes an earlier remote read-only URL hit.
+        found.set(needle, { ms, strength });
+      } else if (ms - prior.ms > STRONG_LAG_MAX_MS) {
+        if (strength === "proof") {
+          found.set(needle, { ms, strength: "proof" });
+        } else {
           pending.delete(needle);
+          needleBufs.delete(needle);
           continue;
-        } else if (STRENGTH_RANK[strength] > STRENGTH_RANK[prior.strength]) {
-          found.set(needle, { ms: prior.ms, strength });
         }
-        if (found.get(needle)!.strength === "proof") pending.delete(needle);
+      } else if (STRENGTH_RANK[strength] > STRENGTH_RANK[prior.strength]) {
+        found.set(needle, { ms: prior.ms, strength });
       }
-      if (!pending.size) break;
+      if (found.get(needle)!.strength === "proof") {
+        pending.delete(needle);
+        needleBufs.delete(needle);
+      }
+    }
+  };
+
+  const inspectCompleteSegment = (segment: Buffer): void => {
+    if (segment.length === 0 || !pending.size) return;
+    let anyHit = false;
+    for (const bufs of needleBufs.values()) {
+      for (const nb of bufs) {
+        if (segment.indexOf(nb) !== -1) {
+          anyHit = true;
+          break;
+        }
+      }
+      if (anyHit) break;
+    }
+    if (!anyHit) return;
+
+    let lineStart = 0;
+    while (lineStart < segment.length && pending.size > 0) {
+      let lineEnd = segment.indexOf(NEWLINE_BYTE, lineStart);
+      if (lineEnd === -1) lineEnd = segment.length;
+      if (lineEnd > lineStart) {
+        const lineBuf = segment.subarray(lineStart, lineEnd);
+        let lineHasNeedle = false;
+        for (const bufs of needleBufs.values()) {
+          for (const nb of bufs) {
+            if (lineBuf.indexOf(nb) !== -1) {
+              lineHasNeedle = true;
+              break;
+            }
+          }
+          if (lineHasNeedle) break;
+        }
+        if (lineHasNeedle) {
+          const trimEnd = lineEnd > lineStart && segment[lineEnd - 1] === 0x0d ? lineEnd - 1 : lineEnd;
+          processLine(segment.toString("utf8", lineStart, trimEnd));
+        }
+      }
+      lineStart = lineEnd + 1;
+    }
+  };
+
+  let handle: fs.FileHandle | null = null;
+  try {
+    handle = await fs.open(filePath, "r");
+    const readBuf = Buffer.allocUnsafe(TRANSCRIPT_SCAN_CHUNK_BYTES);
+    let carry: Buffer = Buffer.alloc(0);
+    let offset = 0;
+
+    while (pending.size > 0) {
+      const { bytesRead } = await handle.read(readBuf, 0, readBuf.length, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+
+      const chunk = readBuf.subarray(0, bytesRead);
+      const lastNl = chunk.lastIndexOf(NEWLINE_BYTE);
+      if (lastNl === -1) {
+        carry = carry.length > 0 ? Buffer.concat([carry, chunk]) : Buffer.from(chunk);
+        continue;
+      }
+
+      const headSlice = chunk.subarray(0, lastNl + 1);
+      const completeBuf = carry.length > 0 ? Buffer.concat([carry, headSlice]) : headSlice;
+      inspectCompleteSegment(completeBuf);
+
+      const tailStart = lastNl + 1;
+      carry = tailStart < bytesRead ? Buffer.from(chunk.subarray(tailStart)) : Buffer.alloc(0);
+    }
+
+    if (carry.length > 0 && pending.size > 0) {
+      inspectCompleteSegment(carry);
     }
   } catch {
     // unreadable tail: keep what was found
   } finally {
-    lines.close();
-    stream.destroy();
+    await handle?.close();
   }
   return found;
 }
@@ -302,90 +491,40 @@ export interface CommitOriginAgent {
   conversationId: string | null;
 }
 
-interface RawAgentJson {
-  id?: string;
-  provider?: string;
-  cwd?: string;
-  title?: string | null;
-  workspaceId?: string;
-  createdAt?: string | null;
-  updatedAt?: string | null;
-  lastActivityAt?: string | null;
-  lastStatus?: string | null;
-  archivedAt?: string | null;
-  labels?: Record<string, string>;
-  persistence?: {
-    sessionId?: string | null;
-    metadata?: { pluginProviderPersistence?: { data?: { conversationId?: string | null } } };
-  } | null;
-}
-
 function parseMs(value: string | null | undefined): number | null {
   const ms = Date.parse(value ?? "");
   return Number.isFinite(ms) ? ms : null;
 }
 
-function readPersistenceIds(rec: RawAgentJson): { sessionId: string | null; conversationId: string | null } {
-  let conversationId = rec.persistence?.metadata?.pluginProviderPersistence?.data?.conversationId ?? null;
-  let sessionId = (rec.persistence?.sessionId ?? "").trim() || null;
-  if (sessionId?.startsWith("plugin:")) {
-    try {
-      const parsed = JSON.parse(sessionId.slice("plugin:".length)) as { data?: { conversationId?: string } };
-      conversationId = conversationId ?? parsed.data?.conversationId ?? null;
-    } catch {
-      // not plugin persistence JSON
-    }
-    sessionId = null;
-  }
-  return { sessionId, conversationId: conversationId?.trim() || null };
-}
-
-function effectiveStatus(rec: RawAgentJson, archived: boolean): string {
-  if (archived || rec.archivedAt) return "archived";
-  const raw = String(rec.lastStatus ?? "idle").toLowerCase();
+function effectiveStatusFromCached(lastStatus: string | null, archived: boolean): string {
+  if (archived) return "archived";
+  const raw = String(lastStatus ?? "idle").toLowerCase();
   if (raw === "running" || raw === "starting") return "running";
   if (raw === "failed" || raw === "error") return "failed";
   return "done";
 }
 
 export async function loadCommitOriginAgents(paseoDir: string): Promise<CommitOriginAgent[]> {
-  const root = path.join(paseoDir, "agents");
+  const snap = await getAgentIndex({
+    agentsRoot: path.join(paseoDir, "agents"),
+    hotMemoTtlMs: AGENTS_TTL_MS,
+  });
   const out: CommitOriginAgent[] = [];
-  let buckets: string[] = [];
-  try {
-    buckets = await fs.readdir(root);
-  } catch {
-    return out;
-  }
-  for (const bucket of buckets) {
-    let files: string[] = [];
-    try {
-      files = await fs.readdir(path.join(root, bucket));
-    } catch {
-      continue;
-    }
-    for (const file of files) {
-      if (!file.endsWith(".json")) continue;
-      try {
-        const rec = JSON.parse(await fs.readFile(path.join(root, bucket, file), "utf8")) as RawAgentJson;
-        const id = (rec.id ?? "").trim();
-        if (!id || rec.labels?.["paseo.internal"] === "true") continue;
-        const ids = readPersistenceIds(rec);
-        out.push({
-          id,
-          provider: String(rec.provider ?? ""),
-          cwd: rec.cwd ?? null,
-          title: String(rec.title ?? "").trim(),
-          workspaceId: String(rec.workspaceId ?? ""),
-          createdAtMs: parseMs(rec.createdAt),
-          lastActiveMs: parseMs(rec.lastActivityAt) ?? parseMs(rec.updatedAt),
-          status: effectiveStatus(rec, bucket === "archived"),
-          ...ids,
-        });
-      } catch {
-        // malformed record
-      }
-    }
+  for (const rec of snap.records) {
+    if (!rec.id || rec.internal) continue;
+    const lastActiveMs = parseMs(rec.lastActivityAt) ?? parseMs(rec.updatedAt);
+    out.push({
+      id: rec.id,
+      provider: rec.provider,
+      cwd: rec.cwd,
+      title: rec.title ?? "",
+      workspaceId: rec.workspaceId ?? "",
+      createdAtMs: rec.createdAtMs,
+      lastActiveMs,
+      status: effectiveStatusFromCached(rec.lastStatus, rec.archived),
+      sessionId: rec.sessionId,
+      conversationId: rec.conversationId,
+    });
   }
   return out;
 }
@@ -486,38 +625,43 @@ async function childDirs(dir: string): Promise<string[]> {
 export async function discoverRepos(env: CommitOriginEnv, agents: CommitOriginAgent[]): Promise<string[]> {
   const repos = new Set<string>();
   const cwds = new Set(agents.map((a) => a.cwd).filter((c): c is string => Boolean(c)));
-  for (const parent of env.extraRepoParents) {
-    for (const child of await childDirs(parent)) cwds.add(child);
+  const parentChildren = await Promise.all(env.extraRepoParents.map((p) => childDirs(p)));
+  for (const list of parentChildren) {
+    for (const child of list) cwds.add(child);
   }
   const toplevels = new Set<string>();
-  for (const cwd of cwds) {
+  await runWithConcurrency(Array.from(cwds), 16, async (cwd) => {
     try {
-      if (!(await fs.stat(cwd)).isDirectory()) continue;
+      if (!(await fs.stat(cwd)).isDirectory()) return;
     } catch {
-      continue;
+      return;
     }
     const top = await gitToplevel(cwd);
     if (top) toplevels.add(top);
-  }
-  for (const top of toplevels) {
+  });
+  await runWithConcurrency(Array.from(toplevels), 8, async (top) => {
+    if (repos.size >= DISCOVERY_CAP) return;
     repos.add(top);
     // Repos nested inside a container repo (A-coding/<project>, A-coding/A-Sync/<project>) are
     // separate repositories the container's history does not include.
-    for (const child of await childDirs(top)) {
-      if (repos.size >= DISCOVERY_CAP) break;
+    const children = await childDirs(top);
+    await runWithConcurrency(children, 16, async (child) => {
+      if (repos.size >= DISCOVERY_CAP) return;
       if (await hasGitDir(child)) {
         repos.add(child);
-        continue;
+        return;
       }
-      for (const grandchild of await childDirs(child)) {
+      const grandchildren = await childDirs(child);
+      for (const grandchild of grandchildren) {
         if (repos.size >= DISCOVERY_CAP) break;
         if (await hasGitDir(grandchild)) repos.add(grandchild);
       }
-    }
-  }
-  const ranked = await Promise.all(
-    Array.from(repos).map(async (repo) => ({ repo, at: await repoRecencyMs(repo) })),
-  );
+    });
+  });
+  const ranked = await runWithConcurrency(Array.from(repos), 24, async (repo) => ({
+    repo,
+    at: await repoRecencyMs(repo),
+  }));
   ranked.sort((a, b) => b.at - a.at);
   return ranked.slice(0, MAX_REPOS).map((r) => r.repo);
 }
@@ -705,29 +849,29 @@ async function loadWorkspaceTitles(paseoDir: string): Promise<{
 }> {
   const workspaces = new Map<string, { title: string; projectId: string | null }>();
   const projects = new Map<string, string>();
-  try {
-    const raw = JSON.parse(await fs.readFile(path.join(paseoDir, "projects", "workspaces.json"), "utf8")) as Array<Record<string, unknown>>;
-    for (const w of Array.isArray(raw) ? raw : []) {
-      const id = String(w.workspaceId ?? w.id ?? "").trim();
-      if (!id) continue;
-      const display = String(w.displayName ?? "");
-      workspaces.set(id, {
-        title: String(w.title ?? "").trim() || (display && display !== "main" ? display : ""),
-        projectId: (w.projectId as string | undefined) ?? null,
-      });
-    }
-  } catch {
-    // no workspace titles; the agent title is used instead
+  const [wsRaw, projRaw] = await Promise.all([
+    readJsonFileCached<Array<Record<string, unknown>>>(
+      path.join(paseoDir, "projects", "workspaces.json"),
+      { statTtlMs: 3_000 },
+    ),
+    readJsonFileCached<Array<Record<string, unknown>>>(
+      path.join(paseoDir, "projects", "projects.json"),
+      { statTtlMs: 3_000 },
+    ),
+  ]);
+  for (const w of Array.isArray(wsRaw) ? wsRaw : []) {
+    const id = String(w.workspaceId ?? w.id ?? "").trim();
+    if (!id) continue;
+    const display = String(w.displayName ?? "");
+    workspaces.set(id, {
+      title: String(w.title ?? "").trim() || (display && display !== "main" ? display : ""),
+      projectId: (w.projectId as string | undefined) ?? null,
+    });
   }
-  try {
-    const raw = JSON.parse(await fs.readFile(path.join(paseoDir, "projects", "projects.json"), "utf8")) as Array<Record<string, unknown>>;
-    for (const p of Array.isArray(raw) ? raw : []) {
-      const id = String(p.projectId ?? "").trim();
-      const name = String(p.customName ?? p.displayName ?? "").trim();
-      if (id && name) projects.set(id, name);
-    }
-  } catch {
-    // project names are optional
+  for (const p of Array.isArray(projRaw) ? projRaw : []) {
+    const id = String(p.projectId ?? "").trim();
+    const name = String(p.customName ?? p.displayName ?? "").trim();
+    if (id && name) projects.set(id, name);
   }
   return { workspaces, projects };
 }
@@ -755,51 +899,89 @@ function emptyResult(sha: string, status: CommitOriginResult["status"], evidence
 export function createCommitOriginResolver(env: CommitOriginEnv = defaultCommitOriginEnv()): CommitOriginResolver {
   const cache = new Map<string, CachedResult>();
   let agentsCache: { at: number; agents: CommitOriginAgent[] } | null = null;
+  let agentsInFlight: Promise<CommitOriginAgent[]> | null = null;
   let reposCache: { at: number; repos: string[] } | null = null;
+  let reposInFlight: Promise<string[]> | null = null;
   let claudeDirsCache: { at: number; dirs: string[] } | null = null;
+  let claudeDirsInFlight: Promise<string[]> | null = null;
 
   const agentsNow = async () => {
-    if (!agentsCache || env.now() - agentsCache.at > AGENTS_TTL_MS) {
-      agentsCache = { at: env.now(), agents: await loadCommitOriginAgents(env.paseoDir) };
+    if (agentsCache && env.now() - agentsCache.at <= AGENTS_TTL_MS) {
+      return agentsCache.agents;
     }
-    return agentsCache.agents;
+    if (!agentsInFlight) {
+      agentsInFlight = loadCommitOriginAgents(env.paseoDir)
+        .then((agents) => {
+          agentsCache = { at: env.now(), agents };
+          return agents;
+        })
+        .finally(() => {
+          agentsInFlight = null;
+        });
+    }
+    return agentsInFlight;
   };
   const reposNow = async (agents: CommitOriginAgent[], refresh: boolean) => {
-    if (refresh || !reposCache || env.now() - reposCache.at > REPOS_TTL_MS) {
-      reposCache = { at: env.now(), repos: await discoverRepos(env, agents) };
+    if (!refresh && reposCache && env.now() - reposCache.at <= REPOS_TTL_MS) {
+      return reposCache.repos;
     }
-    return reposCache.repos;
+    if (!refresh && reposInFlight) {
+      return reposInFlight;
+    }
+    const p = discoverRepos(env, agents)
+      .then((repos) => {
+        reposCache = { at: env.now(), repos };
+        return repos;
+      })
+      .finally(() => {
+        if (reposInFlight === p) reposInFlight = null;
+      });
+    reposInFlight = p;
+    return p;
   };
   const claudeDirs = async () => {
-    if (!claudeDirsCache || env.now() - claudeDirsCache.at > REPOS_TTL_MS) {
-      let dirs: string[] = [];
-      try {
-        dirs = await fs.readdir(env.claudeProjectsDir);
-      } catch {
-        dirs = [];
-      }
-      claudeDirsCache = { at: env.now(), dirs };
+    if (claudeDirsCache && env.now() - claudeDirsCache.at <= REPOS_TTL_MS) {
+      return claudeDirsCache.dirs;
     }
-    return claudeDirsCache.dirs;
+    if (!claudeDirsInFlight) {
+      claudeDirsInFlight = fs
+        .readdir(env.claudeProjectsDir)
+        .catch(() => [] as string[])
+        .then((dirs) => {
+          claudeDirsCache = { at: env.now(), dirs };
+          return dirs;
+        })
+        .finally(() => {
+          claudeDirsInFlight = null;
+        });
+    }
+    return claudeDirsInFlight;
   };
 
   /**
-   * Object-store prefilter over every repository (file reads only), then git only where an object
-   * with that prefix exists, most recently changed repository first.
+   * Object-store prefilter over repositories in recency-ordered batches of 16 (file reads only),
+   * running git only where an object with that prefix exists and stopping immediately once all
+   * requested tokens are resolved (skipping hundreds of older repos on recent commits).
    */
   const findCommits = async (repos: string[], tokens: string[]) => {
     const found = new Map<string, { repo: string; hit: GitCommitHit }>();
-    const present = await mapLimit(repos, 16, async (repo) => ({
-      repo,
-      prefixes: await repoObjectPrefixes(repo, tokens),
-    }));
-    for (const { repo, prefixes } of present) {
-      const wanted = tokens.filter((t) => prefixes.has(t) && !found.has(t));
-      if (!wanted.length) continue;
-      for (const [token, hit] of await findCommitsInRepo(env, repo, wanted)) {
-        if (!found.has(token)) found.set(token, { repo, hit });
+    const BATCH_SIZE = 16;
+    for (let i = 0; i < repos.length && found.size < tokens.length; i += BATCH_SIZE) {
+      const remaining = tokens.filter((t) => !found.has(t));
+      if (!remaining.length) break;
+      const batch = repos.slice(i, i + BATCH_SIZE);
+      const present = await mapLimit(batch, BATCH_SIZE, async (repo) => ({
+        repo,
+        prefixes: await repoObjectPrefixes(repo, remaining),
+      }));
+      for (const { repo, prefixes } of present) {
+        const wanted = remaining.filter((t) => prefixes.has(t) && !found.has(t));
+        if (!wanted.length) continue;
+        for (const [token, hit] of await findCommitsInRepo(env, repo, wanted)) {
+          if (!found.has(token)) found.set(token, { repo, hit });
+        }
+        if (found.size === tokens.length) break;
       }
-      if (found.size === tokens.length) break;
     }
     return found;
   };
@@ -817,13 +999,30 @@ export function createCommitOriginResolver(env: CommitOriginEnv = defaultCommitO
         lowerBound: number;
         fullSha: string;
         subject: string;
+        prNumber: number | null;
+        repoSlug: string | null;
         filesByAgent: Map<string, string[]>;
         unreadable: number;
       }
     >();
+    const repoSlugCache = new Map<string, string | null>();
+    const repoSlugFor = async (repo: string): Promise<string | null> => {
+      if (repoSlugCache.has(repo)) return repoSlugCache.get(repo)!;
+      try {
+        const remote = await env.run("git", ["remote", "get-url", "origin"], { cwd: repo, timeout: 3_000 });
+        const slug = normalizeGithubRepoSlug(remote);
+        repoSlugCache.set(repo, slug);
+        return slug;
+      } catch {
+        repoSlugCache.set(repo, null);
+        return null;
+      }
+    };
     const allFiles = new Set<string>();
-    for (const [token, { hit }] of found) {
+    for (const [token, { repo, hit }] of found) {
       const lowerBound = hit.committedAtMs - ATTRIBUTION_WINDOW_BEFORE_MS;
+      const prNumber = extractPrNumberFromSubject(hit.subject);
+      const repoSlug = prNumber ? await repoSlugFor(repo) : null;
       const filesByAgent = new Map<string, string[]>();
       let unreadable = 0;
       for (const agent of agents.filter((a) => isActiveAt(a, hit.committedAtMs))) {
@@ -850,6 +1049,8 @@ export function createCommitOriginResolver(env: CommitOriginEnv = defaultCommitO
         lowerBound,
         fullSha: hit.fullSha,
         subject: hit.subject,
+        prNumber,
+        repoSlug,
         filesByAgent,
         unreadable,
       });
@@ -866,6 +1067,8 @@ export function createCommitOriginResolver(env: CommitOriginEnv = defaultCommitO
             lowerBound: Math.min(prior?.lowerBound ?? Infinity, plan.lowerBound),
             fullSha: plan.fullSha,
             subject: plan.subject,
+            prNumber: plan.prNumber,
+            repoSlug: plan.repoSlug,
           });
         }
       }
@@ -889,6 +1092,7 @@ export function createCommitOriginResolver(env: CommitOriginEnv = defaultCommitO
       const inWindow = mentions.filter(
         (m) =>
           m.firstMentionMs !== null &&
+          m.strength !== "reader" &&
           m.firstMentionMs >= hit.committedAtMs - ATTRIBUTION_WINDOW_BEFORE_MS &&
           m.firstMentionMs <= hit.committedAtMs + ATTRIBUTION_WINDOW_AFTER_MS,
       ).length;
@@ -935,7 +1139,7 @@ export function createCommitOriginResolver(env: CommitOriginEnv = defaultCommitO
         evidenceStrength: pick.strength,
         evidence:
           `Session ${originAgent.id.slice(0, 7)} first mentions ${plan.needle} (${pick.strength}: ` +
-          `${pick.strength === "proof" ? "git commit output" : pick.strength === "strong" ? "hash printed with its subject, HEAD or in full" : "only session to mention it, every active session readable"}) ` +
+          `${pick.strength === "proof" ? "git commit or PR merge output" : pick.strength === "strong" ? "hash printed with its subject, HEAD or in full" : "only session to mention it, every active session readable"}) ` +
           `${Math.abs(lagSeconds)}s ` +
           `${lagSeconds < 0 ? "before the commit time (its step started first)" : "after the commit time"}; ` +
           `${pick.mentioningInWindow} of ${checked} sessions active then mention it in the window, earliest wins.`,

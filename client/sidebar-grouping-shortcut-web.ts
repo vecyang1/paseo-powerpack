@@ -13,6 +13,8 @@
  */
 
 import type { SidebarGroupingPreset } from "../shared/contracts";
+import { subscribeDomMutations, type DomMutationSubscription } from "./dom-observer-bus";
+import { markPluginInjected } from "./dom-overlay-guard";
 import { requireMetroExport } from "./metro-registry";
 import {
   captureKeyboardEventAsShortcut,
@@ -434,6 +436,7 @@ function showGroupingToast(
         transform: "translateY(6px)",
       });
     }
+    markPluginInjected(toastEl);
     doc.body.appendChild?.(toastEl);
   }
 
@@ -647,66 +650,108 @@ export function annotateSidebarGroupingMenu(
       );
       if (!display) {
         for (const b of existingBadges) b.remove?.();
+        const children = item.children ? Array.from(item.children) : [];
+        for (const child of children) {
+          if (child?.getAttribute?.("data-paseo-finder-trailing-margin-reset") === "true") {
+            if (child.style) child.style.marginLeft = "";
+            child.removeAttribute?.("data-paseo-finder-trailing-margin-reset");
+          }
+        }
         continue;
       }
 
-      if (existingBadges.length > 0) {
+      // Detect Paseo's native trailing checkmark slot (3rd child, or 2nd child when no leading icon).
+      const nativeChildren = (item.children ? Array.from(item.children) : []).filter(
+        (c) => (c.getAttribute?.("data-testid") ?? "") !== pair.badgeTestId,
+      );
+      const lastNative = nativeChildren.length > 1 ? nativeChildren[nativeChildren.length - 1] : null;
+      const hasTrailingCheck = Boolean(
+        lastNative &&
+          (nativeChildren.length >= 3 ||
+            (nativeChildren.length === 2 &&
+              lastNative !== nativeChildren[0] &&
+              ((lastNative.tagName ?? "").toUpperCase() === "SVG" ||
+                Boolean(lastNative.querySelector?.("svg"))) &&
+              (nativeChildren[0]?.textContent ?? "").trim().length > 0)),
+      );
+
+      let badge: ElementLike | null = existingBadges[0] ?? null;
+      if (existingBadges.length > 1) {
         for (let i = 1; i < existingBadges.length; i += 1) {
           existingBadges[i]?.remove?.();
         }
-        const first = existingBadges[0];
-        if (first && first.textContent !== display) {
-          first.textContent = display;
-          updated += 1;
-        }
-        continue;
       }
-
-      if (typeof doc.createElement !== "function") continue;
-      const badge = doc.createElement("span");
-      badge.textContent = display;
-      badge.setAttribute?.("data-testid", pair.badgeTestId);
+      let didChange = false;
+      if (!badge) {
+        if (typeof doc.createElement !== "function") continue;
+        badge = doc.createElement("span");
+        badge.setAttribute?.("data-testid", pair.badgeTestId);
+        badge.setAttribute?.("data-paseo-finder-shortcut-hint", "true");
+        didChange = true;
+      }
+      if (badge.textContent !== display) {
+        badge.textContent = display;
+        didChange = true;
+      }
       if (badge.style) {
         Object.assign(badge.style, {
           marginLeft: "auto",
-          marginRight: "6px",
-          fontSize: "11px",
-          lineHeight: "14px",
-          padding: "1px 5px",
-          borderRadius: "4px",
+          marginRight: hasTrailingCheck ? "-2px" : "0px",
+          fontSize: "12px",
+          lineHeight: "15px",
+          padding: "2px 5px",
+          borderRadius: "6px",
           backgroundColor: "rgba(128, 128, 128, 0.14)",
           color: "currentColor",
-          opacity: "0.68",
+          opacity: "0.72",
           pointerEvents: "none",
           userSelect: "none",
           fontWeight: "400",
-          letterSpacing: "0.02em",
+          letterSpacing: "0.01em",
+          whiteSpace: "nowrap",
+          flexShrink: "0",
           display: "inline-flex",
           alignItems: "center",
+          justifyContent: "center",
         });
       }
 
-      // If the item has a trailing checkmark svg, place badge neatly before it
-      const children = item.children ? Array.from(item.children) : [];
-      const trailingCheck = children.find((c) => {
-        const tag = (c.tagName ?? "").toUpperCase();
-        return tag === "SVG" || Boolean(c.querySelector?.("svg"));
-      });
-      // Only treat the last child as trailing checkmark (first svg is the leading icon)
-      const lastChild = children.length > 1 ? children[children.length - 1] : null;
-      const hasTrailingCheck =
-        lastChild &&
-        lastChild !== children[0] &&
-        ((lastChild.tagName ?? "").toUpperCase() === "SVG" ||
-          Boolean(lastChild.querySelector?.("svg")));
-      if (hasTrailingCheck && lastChild && typeof item.insertBefore === "function") {
-        item.insertBefore(badge, lastChild);
-      } else if (trailingCheck && children.length > 1 && lastChild && typeof item.insertBefore === "function") {
-        item.appendChild?.(badge);
+      if (hasTrailingCheck && lastNative) {
+        // Reset Paseo's native `trailingSlot.marginLeft = "auto"` so two `marginLeft: auto`
+        // siblings do not split free space 50/50 and float the shortcut badge in mid-row.
+        if (lastNative.style && lastNative.style.marginLeft !== "0px") {
+          lastNative.style.marginLeft = "0px";
+          didChange = true;
+        }
+        lastNative.setAttribute?.("data-paseo-finder-trailing-margin-reset", "true");
+        const curChildren = item.children ? Array.from(item.children) : [];
+        const bIdx = curChildren.indexOf(badge);
+        const tIdx = curChildren.indexOf(lastNative);
+        if (bIdx === -1 || (tIdx !== -1 && bIdx !== tIdx - 1)) {
+          if (typeof item.insertBefore === "function") {
+            item.insertBefore(badge, lastNative);
+          } else {
+            item.appendChild?.(badge);
+          }
+          didChange = true;
+        }
       } else {
-        item.appendChild?.(badge);
+        const curChildren = item.children ? Array.from(item.children) : [];
+        for (const child of curChildren) {
+          if (child?.getAttribute?.("data-paseo-finder-trailing-margin-reset") === "true") {
+            if (child.style) child.style.marginLeft = "";
+            child.removeAttribute?.("data-paseo-finder-trailing-margin-reset");
+          }
+        }
+        const bIdx = curChildren.indexOf(badge);
+        if (bIdx === -1 || bIdx !== curChildren.length - 1) {
+          item.appendChild?.(badge);
+          didChange = true;
+        }
       }
-      updated += 1;
+      if (didChange) {
+        updated += 1;
+      }
     }
   }
   return updated;
@@ -781,7 +826,7 @@ export function installSidebarGroupingShortcut(
   const dom = doc as unknown as DocLike;
   const isMac = isMacPlatform(win.navigator);
 
-  let observer: MutationObserver | null = null;
+  let domSub: DomMutationSubscription | null = null;
   let frame = 0;
 
   const reconcile = () => {
@@ -867,15 +912,19 @@ export function installSidebarGroupingShortcut(
   win.addEventListener(SIDEBAR_GROUPING_SHORTCUT_EVENT, onPrefsSync);
   win.addEventListener("storage", onStorageSync);
 
-  if (typeof MutationObserver !== "undefined") {
-    observer = new MutationObserver(() => {
+  domSub = subscribeDomMutations(
+    "sidebar-grouping-shortcut",
+    () => {
       schedule();
-    });
-    observer.observe(doc.body, {
-      childList: true,
-      subtree: true,
-    });
-  }
+    },
+    {
+      doc,
+      win,
+      childListOnly: true,
+      ignoreSelectors: '[data-testid="agent-timeline"],[data-testid="agent-composer"]',
+      minIntervalMs: 100,
+    },
+  );
 
   const owner = {};
   installedOwner = owner;
@@ -908,7 +957,8 @@ export function installSidebarGroupingShortcut(
     win.removeEventListener("keydown", onKeyDown, true);
     win.removeEventListener(SIDEBAR_GROUPING_SHORTCUT_EVENT, onPrefsSync);
     win.removeEventListener("storage", onStorageSync);
-    observer?.disconnect();
+    domSub?.unsubscribe();
+    domSub = null;
     if (frame && typeof win.cancelAnimationFrame === "function") win.cancelAnimationFrame(frame);
   }) as SidebarGroupingShortcutHandle;
 

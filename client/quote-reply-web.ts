@@ -33,6 +33,8 @@
  * Inspector & Finder (read / test / tune).
  */
 
+import { createVisibilityAwareInterval, subscribeDomMutations } from "./dom-observer-bus";
+import { markPluginInjected } from "./dom-overlay-guard";
 import { syncPaseoThemeCssVariables } from "./theme-web";
 
 // ---------------------------------------------------------------------------
@@ -110,6 +112,10 @@ export interface QuoteReplySelfTestResult {
 const PREFS_KEY = "paseo:finder-plugin:quote-reply-prefs";
 const TRAYS_KEY = "paseo:finder-plugin:quote-reply-trays";
 const RECEIPTS_KEY = "paseo:finder-plugin:quote-reply-receipts";
+const IN_FLIGHT_KEY = "paseo:finder-plugin:quote-reply-in-flight";
+const IN_FLIGHT_VERSION = 1;
+/** A fold still running refreshes its backup at least this often; an older one has lost its window. */
+const ORPHAN_AFTER_MS = 2_000;
 const MAX_RECEIPTS = 20;
 const MAX_TRAY_SESSIONS = 40;
 export const QUOTE_REPLY_EVENT = "paseo-finder:quote-reply";
@@ -140,15 +146,25 @@ const CONFIRM_POLL_MS = 400;
 const CONFIRM_SETTLE_MS = 3000;
 const CONFIRM_WINDOW_MS = 10_000;
 
-/** Regions where a selection may be quoted. Anything editable is always excluded. */
+/** Regions where a selection may be quoted. Anything editable (except file-pane CodeMirror viewers) is excluded. */
 const QUOTABLE_REGION_SELECTOR = [
   '[data-testid="agent-chat-scroll"]',
   '[data-testid="assistant-message"]',
   '[data-testid="user-message"]',
   '[data-testid="workspace-file-pane"]',
+  '[data-testid="markdown-preview-frame"]',
   '[data-testid="file-mode-preview"]',
   '[data-testid="file-mode-source"]',
+  ".cm-editor",
   '[data-testid="provider-subagent-panel"]',
+].join(",");
+
+const FILE_PANE_SOURCE_SELECTOR = [
+  '[data-testid="workspace-file-pane"]',
+  '[data-testid="markdown-preview-frame"]',
+  ".cm-editor",
+  '[data-testid="file-mode-preview"]',
+  '[data-testid="file-mode-source"]',
 ].join(",");
 
 /**
@@ -278,11 +294,13 @@ function readJson<T>(key: string, fallback: T): T {
   }
 }
 
-function writeJson(key: string, value: unknown): void {
+function writeJson(key: string, value: unknown): boolean {
   try {
-    storage()?.setItem(key, JSON.stringify(value));
+    const s = storage();
+    s?.setItem(key, JSON.stringify(value));
+    return Boolean(s);
   } catch {
-    // quota or private mode: the tray still works in memory for this page
+    return false; // quota or private mode: the caller keeps the quotes where they are
   }
 }
 
@@ -337,7 +355,7 @@ export function readQuoteTray(sessionKey: string): QuoteItem[] {
   return Array.isArray(entry?.quotes) ? entry.quotes : [];
 }
 
-export function writeQuoteTray(sessionKey: string, quotes: QuoteItem[]): void {
+export function writeQuoteTray(sessionKey: string, quotes: QuoteItem[]): boolean {
   const store = readTrays();
   if (quotes.length === 0) {
     delete store[sessionKey];
@@ -351,8 +369,9 @@ export function writeQuoteTray(sessionKey: string, quotes: QuoteItem[]): void {
       .slice(0, keys.length - MAX_TRAY_SESSIONS)
       .forEach((k) => delete store[k]);
   }
-  writeJson(TRAYS_KEY, store);
+  const ok = writeJson(TRAYS_KEY, store);
   emitChange();
+  return ok;
 }
 
 export function readQuoteReplyReceipts(): QuoteReplyReceipt[] {
@@ -364,6 +383,51 @@ export function recordQuoteReplyReceipt(receipt: Omit<QuoteReplyReceipt, "at">):
   const list = [{ at: new Date().toISOString(), ...receipt }, ...readQuoteReplyReceipts()];
   writeJson(RECEIPTS_KEY, list.slice(0, MAX_RECEIPTS));
   emitChange();
+}
+
+/** Quotes taken out of the shared tray while a send is being verified, so a closed window cannot lose them. */
+interface InFlightQuotes { v: 1; id: string; sessionKey: string; quotes: QuoteItem[]; seenAt: number }
+
+const isKnownInFlight = (e: unknown): e is InFlightQuotes => {
+  const r = e as Partial<InFlightQuotes> | null;
+  return Boolean(r && typeof r === "object" && r.v === IN_FLIGHT_VERSION && typeof r.id === "string" && typeof r.sessionKey === "string" && Array.isArray(r.quotes) && typeof r.seenAt === "number");
+};
+const readRawInFlight = (): unknown[] => { const l = readJson<unknown[]>(IN_FLIGHT_KEY, []); return Array.isArray(l) ? l : []; };
+const readInFlight = (): InFlightQuotes[] => readRawInFlight().filter(isKnownInFlight);
+const writeRawInFlight = (items: unknown[]): boolean => {
+  if (!items.length) { try { storage()?.removeItem(IN_FLIGHT_KEY); return true; } catch { return false; } }
+  return writeJson(IN_FLIGHT_KEY, items);
+};
+/** Preserves unrecognized future-version records verbatim so newer builds never lose backups. */
+const saveInFlight = (entry: InFlightQuotes): boolean =>
+  writeRawInFlight([...readRawInFlight().filter((e) => !isKnownInFlight(e) || e.id !== entry.id), entry]);
+const dropInFlight = (id: string): void => {
+  const raw = readRawInFlight();
+  const next = raw.filter((e) => !isKnownInFlight(e) || e.id !== id);
+  if (next.length !== raw.length) writeRawInFlight(next);
+};
+
+function takeFromTray(sessionKey: string, quotes: QuoteItem[]): boolean {
+  const ids = new Set(quotes.map((q) => q.id));
+  const current = readQuoteTray(sessionKey);
+  const next = current.filter((q) => !ids.has(q.id));
+  return next.length === current.length ? true : writeQuoteTray(sessionKey, next);
+}
+
+function putBackInTray(sessionKey: string, quotes: QuoteItem[]): boolean {
+  const current = readQuoteTray(sessionKey);
+  const missing = quotes.filter((q) => !current.some((c) => c.id === q.id));
+  return missing.length === 0 ? true : writeQuoteTray(sessionKey, [...missing, ...current]);
+}
+
+/** Puts back quotes whose window went away before it knew whether they were sent. Age alone never discards them. */
+function recoverOrphans(): void {
+  const raw = (() => { try { return storage()?.getItem(IN_FLIGHT_KEY); } catch { return null; } })();
+  if (!raw || raw === "[]") return;
+  for (const e of readInFlight()) {
+    if (Date.now() - e.seenAt < ORPHAN_AFTER_MS) continue;
+    if (putBackInTray(e.sessionKey, e.quotes)) dropInFlight(e.id);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -429,6 +493,13 @@ export function composeQuotedMessage(
 export function stripQuotedPrefix(value: string, prefix: string): string | null {
   if (!prefix || !value.startsWith(prefix)) return null;
   return value.slice(prefix.length);
+}
+
+/** True when the message already starts with these quotes: another plugin copy folded them, or they were pasted. */
+export function composerAlreadyHasQuotePrefix(value: string, quotes: ReadonlyArray<Pick<QuoteItem, "text" | "comment" | "source">>): boolean {
+  const prefix = formatQuotePrefix(quotes);
+  const text = value.trimStart();
+  return Boolean(prefix) && text.startsWith(prefix) && /^[ \t]*(?:$|\r?\n[ \t]*\r?\n)/.test(text.slice(prefix.length));
 }
 
 /** Session key for the tray: agent id from `/agent/<id>` (or `/ag/<id>`), else workspace id, else a shared draft key. */
@@ -564,10 +635,52 @@ function isVisible(el: Element | null): el is HTMLElement {
   return rect.width > 0 && rect.height > 0;
 }
 
-function isEditable(node: Node | null): boolean {
+/**
+ * Returns true when `node` lives inside an editable input/composer that must NOT show the Quote toolbar.
+ * CodeMirror 6 `.cm-content` (`contenteditable="true"`) inside a sidebar/file-pane `.cm-editor`
+ * IS quotable (as long as it is not inside the chat composer or settings).
+ */
+export function isEditable(node: Node | null): boolean {
   const el = (node && (node.nodeType === 1 ? (node as Element) : node.parentElement)) as HTMLElement | null;
+  
+  // Debug Log
+  if (el) {
+      console.log('isEditable check:', {
+          tagName: el.tagName,
+          contentEditable: el.getAttribute('contenteditable'),
+          matchesComposer: !!el.closest('[data-composer-input]'),
+          classList: Array.from(el.classList)
+      });
+  }
+
   if (!el) return false;
-  return Boolean(el.closest("textarea, input, [contenteditable=''], [contenteditable='true']"));
+
+  // 强制白名单：聊天消息即使含有 contenteditable 属性，也允许 quote
+  if (el.closest('[data-testid="assistant-message"]') || 
+      el.closest('[data-testid="user-message"]')) {
+      return false; // 明确标记为不可编辑 -> 即为可引用
+  }
+
+  if (el.closest(`textarea, input, ${COMPOSER_ROOT_SELECTOR}, #${TRAY_ID}, #${TOOLBAR_ID}`)) {
+    return true;
+  }
+  const editableHost = el.closest("[contenteditable=''], [contenteditable='true']");
+  if (!editableHost) return false;
+  // Allow CodeMirror file source editors/viewers (.cm-content inside .cm-editor)
+  if (
+    (editableHost.classList?.contains("cm-content") || Boolean(editableHost.closest?.(".cm-editor"))) &&
+    !editableHost.closest?.(`${COMPOSER_ROOT_SELECTOR}, [data-testid^="settings-"]`)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isQuotableSelectionAnchor(node: Node | null): boolean {
+  const el = elementOf(node);
+  if (!el || isEditable(el)) return false;
+  if (el.closest(`#${TRAY_ID}, #${TOOLBAR_ID}`)) return false;
+  return Boolean(el.closest(QUOTABLE_REGION_SELECTOR));
 }
 
 function elementOf(node: Node | null): Element | null {
@@ -630,22 +743,49 @@ function describeSource(anchor: Element): QuoteSource {
   if (anchor.closest('[data-testid="assistant-message"]')) return { kind: "assistant" };
   if (anchor.closest('[data-testid="user-message"]')) return { kind: "user" };
   if (anchor.closest('[data-testid="provider-subagent-panel"]')) return { kind: "subagent" };
-  const pane = anchor.closest('[data-testid="workspace-file-pane"], [data-testid="file-mode-preview"], [data-testid="file-mode-source"]');
+  const pane = anchor.closest(FILE_PANE_SOURCE_SELECTOR);
   if (pane) {
     return { kind: "file", label: resolveFileLabel(pane) };
   }
   return { kind: "other" };
 }
 
-function resolveFileLabel(pane: Element): string | undefined {
-  // Walk up to the pane that owns a selected tab and read its title.
+function readActiveTabLabel(root: Element): string | undefined {
+  const tab =
+    root.querySelector('[data-testid^="workspace-tab-file_"][aria-selected="true"]') ??
+    root.querySelector(
+      '[data-testid^="workspace-tab-"][aria-selected="true"]:not([data-testid^="workspace-tab-agent_"])',
+    ) ??
+    root.querySelector('[role="tab"][aria-selected="true"], [data-selected="true"]');
+  if (!tab) return undefined;
+  const text = (tab.textContent ?? "").replace(/\s+/g, " ").trim();
+  if (text) return text.slice(0, 80);
+  const testId = tab.getAttribute("data-testid") ?? "";
+  if (testId.startsWith("workspace-tab-file_")) {
+    const rawPath = testId.slice("workspace-tab-file_".length);
+    const base = rawPath.split(/[\\/]/).filter(Boolean).pop();
+    if (base) return base.slice(0, 80);
+  }
+  return undefined;
+}
+
+export function resolveFileLabel(pane: Element): string | undefined {
+  const splitPaneRoot = typeof pane.closest === "function" ? pane.closest('[data-testid^="workspace-pane-"]') : null;
+  if (splitPaneRoot) {
+    return readActiveTabLabel(splitPaneRoot);
+  }
+  // Walk up within the owning pane (without crossing into sibling split panes) and read its active tab title.
   let el: Element | null = pane;
-  for (let depth = 0; el && depth < 12; depth += 1) {
-    const tab = el.querySelector('[role="tab"][aria-selected="true"]');
-    if (tab) {
-      const text = (tab.textContent ?? "").replace(/\s+/g, " ").trim();
-      if (text) return text.slice(0, 80);
+  for (let depth = 0; el && depth < 16; depth += 1) {
+    if (
+      depth > 0 &&
+      (el.querySelectorAll('[data-testid="file-panel-bar"]').length > 1 ||
+        el.querySelectorAll('[data-testid="workspace-file-pane"]').length > 1)
+    ) {
+      break;
     }
+    const label = readActiveTabLabel(el);
+    if (label) return label;
     el = el.parentElement;
   }
   return undefined;
@@ -839,10 +979,19 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
   let lastComposer: HTMLTextAreaElement | null = null;
   let pendingSelection: { text: string; source: QuoteSource } | null = null;
   let focusCommentId: string | null = null;
+  let guardedCommentId: string | null = null;
+  let guardedCommentUntil = 0;
   let rafToolbar = 0;
   let rafTray = 0;
-  /** True between folding the tray into a send and verifying it, so the tray stays hidden. */
-  let folding = false;
+  let pointerDownInToolbar = false;
+  let pointerDownInDoc = false;
+  let disposed = false;
+  /** Sends being verified. Each holds its own quotes, so a second send never waits for or clears the first. */
+  interface OpenFold { composer: HTMLTextAreaElement; prefix: string; close: () => void }
+  const openFolds = new Set<OpenFold>();
+  /** Quotes that stay in shared storage but are on their way: folded by an older copy, or not backed up. */
+  const held = new Map<string, () => boolean>();
+  const readOpenTray = (key: string) => readQuoteTray(key).filter((q) => !held.get(q.id)?.());
 
   try {
     syncPaseoThemeCssVariables(doc, win);
@@ -876,8 +1025,12 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
       ?? elementOf(sel.anchorNode)?.closest(QUOTABLE_REGION_SELECTOR)
       ?? null;
     if (!region) return null;
-    const rects = range.getClientRects();
-    const rect = rects.length ? rects[rects.length - 1] : range.getBoundingClientRect();
+    const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0 || r.height > 0);
+    let rect = rects.length ? rects[rects.length - 1]! : range.getBoundingClientRect();
+    if ((!rect || (rect.width === 0 && rect.height === 0)) && sel.focusNode) {
+      const focusEl = elementOf(sel.focusNode);
+      if (focusEl) rect = focusEl.getBoundingClientRect();
+    }
     const sourceEl = elementOf(sel.anchorNode) ?? anchor;
     return { text, source: describeSource(sourceEl), rect };
   };
@@ -890,7 +1043,7 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
     }
     const picked = readSelection();
     if (!picked) {
-      hideToolbar();
+      if (!pointerDownInToolbar) hideToolbar();
       return;
     }
     pendingSelection = { text: picked.text, source: picked.source };
@@ -904,16 +1057,24 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
       bar.innerHTML =
         `<button type="button" data-act="quote" data-testid="quote-reply-quote">${ICON_QUOTE}<span>${c.quote}</span></button>` +
         `<button type="button" data-act="comment" data-testid="quote-reply-comment">${ICON_COMMENT}<span>${c.comment}</span></button>`;
-      // Keep the page selection alive while pressing the toolbar.
-      bar.addEventListener("mousedown", (e) => e.preventDefault());
-      bar.addEventListener("pointerdown", (e) => e.preventDefault());
+      // Keep the page selection alive while pressing the toolbar (including inside CodeMirror Source mode).
+      bar.addEventListener("mousedown", (e) => {
+        pointerDownInToolbar = true;
+        e.preventDefault();
+      });
+      bar.addEventListener("pointerdown", (e) => {
+        pointerDownInToolbar = true;
+        e.preventDefault();
+      });
       bar.addEventListener("click", (e) => {
+        pointerDownInToolbar = false;
         const btn = (e.target as Element).closest("button");
         if (!btn) return;
         e.preventDefault();
         e.stopPropagation();
         addPending(btn.getAttribute("data-act") === "comment");
       });
+      markPluginInjected(bar);
       doc.body.appendChild(bar);
     }
     const width = bar.offsetWidth || 130;
@@ -950,6 +1111,12 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
       });
     }
     focusCommentId = focusComment ? result.item.id : null;
+    if (focusComment) {
+      guardedCommentId = result.item.id;
+      guardedCommentUntil = Date.now() + 1600;
+    } else {
+      guardedCommentId = null;
+    }
     renderTray();
     if (!focusComment) {
       const composer = findComposer(doc, lastComposer);
@@ -987,11 +1154,11 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
   const renderTray = () => {
     rafTray = 0;
     const key = getSessionKey();
-    const quotes = readQuoteTray(key);
+    const quotes = readOpenTray(key);
     const existing = doc.getElementById(TRAY_ID);
     const composer = findComposer(doc, lastComposer);
     const card = composer ? findComposerCard(composer) : null;
-    if (folding || !quotes.length || !card || !readQuoteReplyPreferences().enabled) {
+    if (!quotes.length || !card || !readQuoteReplyPreferences().enabled) {
       existing?.remove();
       return;
     }
@@ -1001,9 +1168,16 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
       tray = doc.createElement("div");
       tray.id = TRAY_ID;
       tray.setAttribute("data-testid", "quote-reply-tray");
+      markPluginInjected(tray);
       tray.addEventListener("click", onTrayClick);
       tray.addEventListener("input", onTrayInput);
       tray.addEventListener("keydown", onTrayKeyDown);
+      // Keep tray focus/pointer events from bubbling to Paseo's split-pane React root, which
+      // would otherwise trigger pane autofocus (`focusWithRetries`) and steal focus into the composer.
+      tray.addEventListener("focusin", (e) => e.stopPropagation());
+      tray.addEventListener("focusout", (e) => e.stopPropagation());
+      tray.addEventListener("mousedown", (e) => e.stopPropagation());
+      tray.addEventListener("pointerdown", (e) => e.stopPropagation());
       card.insertBefore(tray, card.firstChild);
     }
     // Rebuild only when the set of quotes changes, so typing in a comment never loses focus.
@@ -1080,7 +1254,7 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
 
   const flushIntoComposer = () => {
     const key = getSessionKey();
-    const quotes = readQuoteTray(key);
+    const quotes = readOpenTray(key);
     const composer = findComposer(doc, lastComposer);
     if (!quotes.length || !composer) return;
     const composed = composeQuotedMessage(quotes, composer.value);
@@ -1101,6 +1275,7 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
   const onTrayClick = (event: Event) => {
     const btn = (event.target as Element).closest("button");
     if (!btn) return;
+    guardedCommentId = null;
     event.preventDefault();
     event.stopPropagation();
     const act = btn.getAttribute("data-act");
@@ -1136,13 +1311,19 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
     const composing = event.isComposing || event.keyCode === 229;
     // Cmd/Ctrl+Enter in a comment sends the quotes and comments as they are.
     if (event.key === "Enter" && !composing && (event.metaKey || event.ctrlKey)) {
+      guardedCommentId = null;
       event.preventDefault();
       event.stopPropagation();
       sendFromTray("comment-mod-enter");
       return;
     }
+    if (event.key === "Tab") {
+      guardedCommentId = null;
+      return;
+    }
     // Plain Enter or Escape returns to the message; it never sends by itself.
     if ((event.key === "Enter" && !composing) || event.key === "Escape") {
+      guardedCommentId = null;
       event.preventDefault();
       event.stopPropagation();
       findComposer(doc, lastComposer)?.focus();
@@ -1151,8 +1332,6 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
   };
 
   // ---- send folding -------------------------------------------------------
-
-  let verifyTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** User bubbles of one chat pane, each marked new when it was not on screen before the send. */
   const readPaneBubbles = (pane: Element | null, before: ReadonlySet<Element>) =>
@@ -1166,23 +1345,24 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
    * is gone (a new session navigated to its chat), the single visible chat list stands in; with
    * none or several visible there is no safe answer and the check stays silent.
    */
-  const resolveSendPane = (composer: HTMLTextAreaElement): Element | null => {
+  const resolveSendPane = (composer: HTMLTextAreaElement, sessionKey: string): Element | null => {
+    if (sessionKey !== "draft" && getSessionKey() !== sessionKey) return null;
     if (composer.isConnected) return findChatPaneFor(composer);
+    if (sessionKey !== "draft") return null;
     const visible = Array.from(doc.querySelectorAll(CHAT_SCROLL_SELECTOR)).filter((el) => isVisible(el));
     return visible.length === 1 ? visible[0] : null;
   };
 
   /** Folds the tray and presses Paseo's own send button: the tray's Send and Cmd/Ctrl+Enter in a comment. */
   const sendFromTray = (via: string) => {
-    if (folding) return; // a send is already being verified; folding again would write the quotes twice
     const composer = findComposer(doc, lastComposer);
-    if (!composer || !readQuoteTray(getSessionKey()).length) return;
+    if (!composer || !readOpenTray(getSessionKey()).length) return;
     lastComposer = composer;
-    foldTrayIntoComposer(composer, via);
-    if (!folding) return;
+    if (!foldTrayIntoComposer(composer, via)) return;
     // The composed text is in the composer now, so Paseo renders its send button. If it never
     // appears (offline, composer disabled), the verifier below puts the text back and keeps the tray.
     const clickSend = (attempt: number) => {
+      if (disposed) return;
       const btn = findNativeSendButton(composer);
       if (btn) {
         btn.click();
@@ -1194,26 +1374,67 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
     clickSend(0);
   };
 
-  const foldTrayIntoComposer = (composer: HTMLTextAreaElement, via: string) => {
-    if (folding) return;
+  const foldTrayIntoComposer = (composer: HTMLTextAreaElement, via: string): boolean => {
+    // This text already carries its quotes; a second fold would write them twice.
+    if (Array.from(openFolds).some((f) => f.composer === composer && composer.value.startsWith(f.prefix))) return false;
     const key = getSessionKey();
-    const quotes = readQuoteTray(key);
-    if (!quotes.length) return;
+    const quotes = readOpenTray(key);
+    if (!quotes.length) return false;
+    if (composerAlreadyHasQuotePrefix(composer.value, quotes)) {
+      // Folded by an older copy on this same key press. It clears shared storage itself once sent and keeps it when
+      // the send fails, so leave storage alone and only keep these quotes out of a quick second message.
+      const until = Date.now() + FOLD_CHECK_MS + 100;
+      const prefix = formatQuotePrefix(quotes);
+      for (const q of quotes) held.set(q.id, () => Date.now() < until || (composer.isConnected && (composer.readOnly || composer.disabled) && composer.value.startsWith(prefix)));
+      renderTray();
+      const since = new Date().toISOString();
+      setTimeout(() => {
+        if (disposed) return;
+        const reverted = readQuoteReplyReceipts().some((r) => r.trigger === "send-reverted" && r.sessionKey === key && r.at >= since);
+        if (!reverted && !(composer.isConnected && composer.value.trimStart().startsWith(prefix))) takeFromTray(key, quotes);
+        scheduleTray();
+      }, FOLD_CHECK_MS + 150);
+      return true;
+    }
     const typed = composer.value;
     const leading = typed.length - typed.replace(/^\s+/, "").length;
     const caret = Math.max(0, (composer.selectionStart ?? typed.length) - leading);
     const composed = composeQuotedMessage(quotes, typed);
     // Every user bubble on screen before the send, in any pane: anything else is new afterwards.
     const before = new Set<Element>(Array.from(doc.querySelectorAll(USER_MESSAGE_SELECTOR)));
+    // Out of the shared tray before any other copy's listener runs, with a backup written first. Without
+    // a backup (storage full) they stay in the tray and are only held back here.
+    const entry: InFlightQuotes = { v: IN_FLIGHT_VERSION, id: newQuoteId(), sessionKey: key, quotes, seenAt: Date.now() };
+    const backedUp = saveInFlight(entry);
+    if (backedUp) takeFromTray(key, quotes);
+    else for (const q of quotes) held.set(q.id, () => true);
     setComposerText(composer, composed.text, composed.prefix.length + caret);
-    folding = true;
     const foldedAt = Date.now();
-    if (verifyTimer) clearTimeout(verifyTimer);
-    // Hide the tray right away so the UI reads as "sent"; storage is cleared once verified.
+    // Hide the tray right away so the UI reads as "sent".
     doc.getElementById(TRAY_ID)?.remove();
+    let verifyTimer: ReturnType<typeof setTimeout> | null = null;
+    let done = false;
+    const finish = (sent: boolean) => {
+      if (done) return;
+      done = true;
+      if (verifyTimer) clearTimeout(verifyTimer);
+      openFolds.delete(fold);
+      for (const q of quotes) held.delete(q.id);
+      const ok = sent ? takeFromTray(key, quotes) : putBackInTray(key, quotes);
+      if (backedUp && (sent || ok)) dropInFlight(entry.id);
+    };
+    const judge = () =>
+      judgeFoldedComposer({
+        connected: composer.isConnected,
+        value: composer.isConnected ? composer.value : "",
+        prefix: composed.prefix,
+        locked: composer.isConnected && (composer.readOnly || composer.disabled),
+      });
+    const fold: OpenFold = { composer, prefix: composed.prefix, close: () => finish(judge() === "sent") };
+    openFolds.add(fold);
 
     const keepTray = (outcome: string, toast: boolean) => {
-      folding = false;
+      finish(false);
       recordQuoteReplyReceipt({ trigger: "send-reverted", sessionKey: key, quoteCount: quotes.length, chars: 0, ok: true, outcome: `${via}: ${outcome}` });
       if (toast) options.notify?.(copy().revertedToast);
       renderTray();
@@ -1223,18 +1444,19 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
     const confirmInBubble = (sentAt: number) => {
       const elapsed = Date.now() - sentAt;
       const verdict = judgeQuoteSend({
-        bubbles: readPaneBubbles(resolveSendPane(composer), before),
+        bubbles: readPaneBubbles(resolveSendPane(composer, key), before),
         quotes,
         typed,
         settled: elapsed >= CONFIRM_SETTLE_MS,
       });
       if (verdict === "confirmed") return;
       if (verdict === "dropped") {
-        const current = readQuoteTray(key);
-        writeQuoteTray(key, [...quotes, ...current.filter((q) => !quotes.some((o) => o.id === q.id))]);
+        putBackInTray(key, quotes);
         recordQuoteReplyReceipt({ trigger: "send-restored", sessionKey: key, quoteCount: quotes.length, chars: 0, ok: false, outcome: `${via}: the message went out as the typed text only, tray restored` });
-        options.notify?.(copy().restoredToast);
-        renderTray();
+        if (!disposed) {
+          options.notify?.(copy().restoredToast);
+          renderTray();
+        }
         return;
       }
       // No bubble yet (a queued send, a slow echo): keep looking, then stop without touching anything.
@@ -1244,15 +1466,10 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
     // Step 1: did the key / press send at all?
     const settle = () => {
       verifyTimer = null;
-      const connected = composer.isConnected;
-      const outcome = judgeFoldedComposer({
-        connected,
-        value: connected ? composer.value : "",
-        prefix: composed.prefix,
-        locked: connected && (composer.readOnly || composer.disabled),
-      });
+      const outcome = judge();
       if (outcome === "in-flight") {
         if (Date.now() - foldedAt < LOCKED_WAIT_MS) {
+          if (backedUp) saveInFlight({ ...entry, seenAt: Date.now() });
           verifyTimer = setTimeout(settle, LOCKED_POLL_MS);
           return;
         }
@@ -1267,14 +1484,14 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
         keepTray("did not send, message text restored, tray kept", true);
         return;
       }
-      folding = false;
-      writeQuoteTray(key, []);
+      finish(true);
       recordQuoteReplyReceipt({ trigger: "send", sessionKey: key, quoteCount: quotes.length, chars: composed.text.length, ok: true, outcome: `${via}: folded ${quotes.length} quote(s) into the message` });
       renderTray();
       const sentAt = Date.now();
       setTimeout(() => confirmInBubble(sentAt), CONFIRM_POLL_MS);
     };
     verifyTimer = setTimeout(settle, FOLD_CHECK_MS);
+    return true;
   };
 
   const onKeyDownCapture = (event: KeyboardEvent) => {
@@ -1282,9 +1499,8 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
     const target = event.target as Element | null;
     if (!(target instanceof HTMLTextAreaElement) || !target.matches(COMPOSER_SELECTOR)) return;
     if (!readQuoteReplyPreferences().enabled) return;
-    if (!readQuoteTray(getSessionKey()).length) return;
+    if (!readOpenTray(getSessionKey()).length) return;
     if (doc.querySelector(AUTOCOMPLETE_SELECTOR)) return; // Enter picks a slash / @ suggestion
-    if (folding) return; // the text already carries the quotes; a second fold would write them twice
     lastComposer = target;
     foldTrayIntoComposer(target, event.metaKey || event.ctrlKey ? "mod-enter" : "enter");
   };
@@ -1295,8 +1511,7 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
     const btn = target.closest("button, [role='button']");
     if (!btn || !btn.closest(COMPOSER_ROOT_SELECTOR)) return;
     if (!isQuoteReplySendLabel(btn.getAttribute("aria-label"))) return;
-    if (!readQuoteReplyPreferences().enabled || !readQuoteTray(getSessionKey()).length) return;
-    if (folding) return;
+    if (!readQuoteReplyPreferences().enabled || !readOpenTray(getSessionKey()).length) return;
     const composer = btn.closest(COMPOSER_ROOT_SELECTOR)?.querySelector<HTMLTextAreaElement>(COMPOSER_SELECTOR);
     if (!composer) return;
     lastComposer = composer;
@@ -1305,9 +1520,28 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
 
   // ---- wiring -------------------------------------------------------------
 
-  const onMouseUp = (event: MouseEvent) => {
+  const onMouseDownDoc = (event: MouseEvent) => {
     const t = event.target as Element | null;
-    if (t && typeof t.closest === "function" && t.closest(`#${TOOLBAR_ID}`)) return;
+    if (t && typeof t.closest === "function" && t.closest(`#${TOOLBAR_ID}`)) {
+      pointerDownInToolbar = true;
+      return;
+    }
+    if (t && typeof t.closest === "function" && t.closest(`#${TRAY_ID}`)) {
+      pointerDownInToolbar = false;
+      return;
+    }
+    guardedCommentId = null;
+    pointerDownInToolbar = false;
+    pointerDownInDoc = true;
+  };
+  const onMouseUp = (event: MouseEvent) => {
+    pointerDownInDoc = false;
+    const t = event.target as Element | null;
+    if (t && typeof t.closest === "function" && t.closest(`#${TOOLBAR_ID}`)) {
+      pointerDownInToolbar = false;
+      return;
+    }
+    pointerDownInToolbar = false;
     scheduleToolbar();
   };
   const onKeyUp = (event: KeyboardEvent) => {
@@ -1317,7 +1551,13 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
   };
   const onSelectionChange = () => {
     const sel = win.getSelection();
-    if (!sel || sel.isCollapsed) hideToolbar();
+    if (!sel || sel.isCollapsed) {
+      if (!pointerDownInToolbar) hideToolbar();
+      return;
+    }
+    if (!pointerDownInDoc) {
+      scheduleToolbar();
+    }
   };
   const onScroll = () => {
     if (doc.getElementById(TOOLBAR_ID)) scheduleToolbar();
@@ -1325,6 +1565,15 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
   const onFocusIn = (event: FocusEvent) => {
     const t = event.target;
     if (t instanceof HTMLTextAreaElement && t.matches(COMPOSER_SELECTOR)) {
+      if (guardedCommentId && Date.now() < guardedCommentUntil) {
+        const commentInput = doc
+          .getElementById(TRAY_ID)
+          ?.querySelector<HTMLInputElement>(`.qr-item[data-id="${guardedCommentId}"] .qr-comment`);
+        if (commentInput && commentInput.isConnected) {
+          commentInput.focus();
+          return;
+        }
+      }
       if (lastComposer !== t) {
         lastComposer = t;
         scheduleTray();
@@ -1338,7 +1587,9 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
   win.addEventListener("keydown", onKeyDownCapture, true);
   win.addEventListener("pointerdown", onPointerDownCapture, true);
   win.addEventListener("keydown", onKeyDownEscape);
-  doc.addEventListener("mouseup", onMouseUp);
+  doc.addEventListener("mousedown", onMouseDownDoc, true);
+  doc.addEventListener("mouseup", onMouseUp, true);
+  win.addEventListener("mouseup", onMouseUp, true);
   doc.addEventListener("keyup", onKeyUp);
   doc.addEventListener("selectionchange", onSelectionChange);
   doc.addEventListener("scroll", onScroll, true);
@@ -1346,17 +1597,33 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
   win.addEventListener(QUOTE_REPLY_EVENT, scheduleTray);
   win.addEventListener("popstate", scheduleTray);
 
-  const observer = typeof MutationObserver !== "undefined" ? new MutationObserver(() => scheduleTray()) : null;
-  observer?.observe(doc.body, { childList: true, subtree: true });
+  const domSub = subscribeDomMutations(
+    "quote-reply",
+    () => {
+      scheduleTray();
+    },
+    {
+      doc,
+      win,
+      childListOnly: true,
+      minIntervalMs: 120,
+    },
+  );
   // Route changes in the SPA do not always mutate the composer; poll the key cheaply.
   let lastKey = getSessionKey();
-  const routeTimer = setInterval(() => {
-    const key = getSessionKey();
-    if (key !== lastKey) {
-      lastKey = key;
-      scheduleTray();
-    }
-  }, 800);
+  const routeTimer = createVisibilityAwareInterval(
+    "quote-reply:route-poll",
+    () => {
+      recoverOrphans();
+      const key = getSessionKey();
+      if (key !== lastKey) {
+        lastKey = key;
+        scheduleTray();
+      }
+    },
+    800,
+    { doc, win },
+  );
 
   installed = true;
   runtime = {
@@ -1368,22 +1635,24 @@ export function installQuoteReply(options: QuoteReplyInstallOptions = {}): () =>
   scheduleTray();
 
   return () => {
+    disposed = true;
     installed = false;
     runtime = null;
     win.removeEventListener("keydown", onKeyDownCapture, true);
     win.removeEventListener("pointerdown", onPointerDownCapture, true);
     win.removeEventListener("keydown", onKeyDownEscape);
-    doc.removeEventListener("mouseup", onMouseUp);
+    doc.removeEventListener("mousedown", onMouseDownDoc, true);
+    doc.removeEventListener("mouseup", onMouseUp, true);
+    win.removeEventListener("mouseup", onMouseUp, true);
     doc.removeEventListener("keyup", onKeyUp);
     doc.removeEventListener("selectionchange", onSelectionChange);
     doc.removeEventListener("scroll", onScroll, true);
     doc.removeEventListener("focusin", onFocusIn);
     win.removeEventListener(QUOTE_REPLY_EVENT, scheduleTray);
     win.removeEventListener("popstate", scheduleTray);
-    observer?.disconnect();
-    clearInterval(routeTimer);
-    if (verifyTimer) clearTimeout(verifyTimer);
-    folding = false;
+    domSub.unsubscribe();
+    routeTimer.stop();
+    for (const f of Array.from(openFolds)) f.close();
     if (rafToolbar) win.cancelAnimationFrame(rafToolbar);
     if (rafTray) win.cancelAnimationFrame(rafTray);
     doc.getElementById(TOOLBAR_ID)?.remove();

@@ -9,7 +9,11 @@ export const RaceConfigSchema = z.object({
   defaultBranchPrefix: z.string().min(1).max(24).default("race"),
   maxContenders: z.number().int().min(2).max(8).default(6),
   showNewWorkspaceTrigger: z.boolean().default(true),
+  /** Launches from inside a session mount their contenders under it in the sidebar. */
+  attachToParentByDefault: z.boolean().default(true),
 });
+/** Contract alias (spec name) for the race config schema. */
+export const MultiModelRaceConfigSchema = RaceConfigSchema;
 export type RaceConfig = z.infer<typeof RaceConfigSchema>;
 
 export const DEFAULT_RACE_CONFIG: RaceConfig = {
@@ -17,6 +21,7 @@ export const DEFAULT_RACE_CONFIG: RaceConfig = {
   defaultBranchPrefix: "race",
   maxContenders: 6,
   showNewWorkspaceTrigger: true,
+  attachToParentByDefault: true,
 };
 
 export const RaceContenderSpecSchema = z.object({
@@ -93,6 +98,9 @@ export const RaceRecordSchema = z.object({
   createdBy: z.enum(["ui", "cli", "agent"]).default("ui"),
   winnerWorkspaceId: z.string().nullable(),
   archivedAt: z.string().nullable(),
+  /** Session the race was launched from; contenders nest under it (labels `race-parent-*`). */
+  parentAgentId: z.string().nullable().optional(),
+  parentWorkspaceId: z.string().nullable().optional(),
   contenders: z.array(RaceContenderRecordSchema),
 });
 export type RaceRecord = z.infer<typeof RaceRecordSchema>;
@@ -129,6 +137,10 @@ export const RaceDryRunPreviewSchema = z.object({
   baseRef: z.string().nullable(),
   branchPrefix: z.string(),
   contenders: z.array(RacePlanPreviewItemSchema),
+  /** Mount target the launch will write, echoed by `dry_run`. */
+  attachToParent: z.boolean().optional(),
+  parentAgentId: z.string().nullable().optional(),
+  parentWorkspaceId: z.string().nullable().optional(),
 });
 export type RaceDryRunPreview = z.infer<typeof RaceDryRunPreviewSchema>;
 
@@ -148,12 +160,19 @@ export const manageMultiModelRaceRpc = defineRpc({
     winnerWorkspaceId: z.string().optional(),
     archiveAll: z.boolean().optional(),
     createdBy: z.enum(["ui", "cli", "agent"]).optional(),
+    /** Session launching the race (agent tool passes the caller). */
+    parentAgentId: z.string().optional(),
+    /** Its workspace; alone, the handler looks up that workspace's root session. */
+    parentWorkspaceId: z.string().optional(),
+    /** `false` launches detached contenders; default follows `config.attachToParentByDefault`. */
+    attachToParent: z.boolean().optional(),
     config: z
       .object({
         defaultIsolation: RaceIsolationSchema.optional(),
         defaultBranchPrefix: z.string().optional(),
         maxContenders: z.number().int().min(2).max(8).optional(),
         showNewWorkspaceTrigger: z.boolean().optional(),
+        attachToParentByDefault: z.boolean().optional(),
       })
       .optional(),
   }),

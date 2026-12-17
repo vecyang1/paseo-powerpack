@@ -228,51 +228,19 @@ export function syncPaseoThemeCssVariables(
   return tokens;
 }
 
-/**
- * Resolves the exact project square icon badge (`backgroundColor`, `initial`, or `iconDataUri`)
- * matching Paseo's left sidebar `ProjectIconView` (`sidebar-project-row-${viewKey}`).
- */
-export function resolveSidebarProjectVisual(
-  doc: MinimalThemeDoc | null | undefined,
-  win: MinimalThemeWin | null | undefined,
-  project: {
-    projectId: string;
-    projectKey?: string | null;
-    projectName: string;
-  },
-): {
+export interface ResolvedSidebarProjectVisual {
   backgroundColor: string;
   initial: string;
   iconDataUri: string | null;
   viewKey: string;
-} {
-  const initial = deriveProjectIconInitial(project.projectName);
-  const cleanName = project.projectName.trim().toLowerCase();
-  const cleanId = project.projectId.trim();
-  const cleanKey = (project.projectKey ?? "").trim();
+}
 
-  let matchedRow: MinimalElement | null = null;
-  let matchedViewKey = cleanKey || cleanId || project.projectName;
-
-  const rows = doc?.querySelectorAll?.('[data-testid^="sidebar-project-row-"]');
-  if (rows) {
-    for (let i = 0; i < rows.length; i += 1) {
-      const row = rows[i];
-      if (!row) continue;
-      const tid = row.getAttribute?.("data-testid") ?? "";
-      const viewKey = tid.replace(/^sidebar-project-row-/, "");
-      if (
-        (cleanKey && (viewKey === cleanKey || tid.endsWith(`:${cleanKey}`))) ||
-        (cleanId && (viewKey === cleanId || tid.endsWith(`:${cleanId}`))) ||
-        (cleanName && (row.textContent ?? "").trim().toLowerCase() === cleanName)
-      ) {
-        matchedRow = row;
-        if (viewKey) matchedViewKey = viewKey;
-        break;
-      }
-    }
-  }
-
+function extractVisualFromMatchedProjectRow(
+  matchedRow: MinimalElement | null,
+  matchedViewKey: string,
+  initial: string,
+  win: MinimalThemeWin | null | undefined,
+): ResolvedSidebarProjectVisual {
   let iconDataUri: string | null = null;
   let domBgColor: string | null = null;
 
@@ -308,4 +276,112 @@ export function resolveSidebarProjectVisual(
     iconDataUri,
     viewKey: matchedViewKey,
   };
+}
+
+/**
+ * Builds a single-pass O(1) lookup resolver for sidebar project visuals so rendering
+ * 50+ rows in `Cmd+J` never repeats `querySelectorAll('[data-testid^="sidebar-project-row-"]')`
+ * or `getComputedStyle` per row.
+ */
+export function createSidebarProjectVisualResolver(
+  doc: MinimalThemeDoc | null | undefined,
+  win: MinimalThemeWin | null | undefined,
+): (project: {
+  projectId: string;
+  projectKey?: string | null;
+  projectName: string;
+}) => ResolvedSidebarProjectVisual {
+  const byExactViewKey = new Map<string, { row: MinimalElement; viewKey: string }>();
+  const bySuffixId = new Map<string, { row: MinimalElement; viewKey: string }>();
+  const byLowerName = new Map<string, { row: MinimalElement; viewKey: string }>();
+  const memoByCacheKey = new Map<string, ResolvedSidebarProjectVisual>();
+
+  const rows = doc?.querySelectorAll?.('[data-testid^="sidebar-project-row-"]');
+  if (rows && rows.length > 0) {
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      if (!row) continue;
+      const tid = row.getAttribute?.("data-testid") ?? "";
+      const viewKey = tid.replace(/^sidebar-project-row-/, "");
+      const entry = { row, viewKey };
+      if (viewKey && !byExactViewKey.has(viewKey)) {
+        byExactViewKey.set(viewKey, entry);
+      }
+      const colonIdx = tid.lastIndexOf(":");
+      if (colonIdx >= 0) {
+        const suffix = tid.slice(colonIdx + 1);
+        if (suffix && !bySuffixId.has(suffix)) {
+          bySuffixId.set(suffix, entry);
+        }
+      }
+      const nameLower = (row.textContent ?? "").trim().toLowerCase();
+      if (nameLower && !byLowerName.has(nameLower)) {
+        byLowerName.set(nameLower, entry);
+      }
+    }
+  }
+
+  return (project) => {
+    const cleanId = project.projectId.trim();
+    const cleanKey = (project.projectKey ?? "").trim();
+    const cleanName = project.projectName.trim().toLowerCase();
+    const cacheKey = `${cleanId}|${cleanKey}|${cleanName}`;
+    const cached = memoByCacheKey.get(cacheKey);
+    if (cached) return cached;
+
+    const initial = deriveProjectIconInitial(project.projectName);
+    const hit =
+      (cleanKey ? byExactViewKey.get(cleanKey) ?? bySuffixId.get(cleanKey) : undefined) ??
+      (cleanId ? byExactViewKey.get(cleanId) ?? bySuffixId.get(cleanId) : undefined) ??
+      (cleanName ? byLowerName.get(cleanName) : undefined) ??
+      null;
+
+    const matchedViewKey = hit?.viewKey || cleanKey || cleanId || project.projectName;
+    const resolved = extractVisualFromMatchedProjectRow(hit?.row ?? null, matchedViewKey, initial, win);
+    memoByCacheKey.set(cacheKey, resolved);
+    return resolved;
+  };
+}
+
+/**
+ * Resolves the exact project square icon badge (`backgroundColor`, `initial`, or `iconDataUri`)
+ * matching Paseo's left sidebar `ProjectIconView` (`sidebar-project-row-${viewKey}`).
+ */
+export function resolveSidebarProjectVisual(
+  doc: MinimalThemeDoc | null | undefined,
+  win: MinimalThemeWin | null | undefined,
+  project: {
+    projectId: string;
+    projectKey?: string | null;
+    projectName: string;
+  },
+): ResolvedSidebarProjectVisual {
+  const initial = deriveProjectIconInitial(project.projectName);
+  const cleanName = project.projectName.trim().toLowerCase();
+  const cleanId = project.projectId.trim();
+  const cleanKey = (project.projectKey ?? "").trim();
+
+  let matchedRow: MinimalElement | null = null;
+  let matchedViewKey = cleanKey || cleanId || project.projectName;
+
+  const rows = doc?.querySelectorAll?.('[data-testid^="sidebar-project-row-"]');
+  if (rows) {
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      if (!row) continue;
+      const tid = row.getAttribute?.("data-testid") ?? "";
+      const viewKey = tid.replace(/^sidebar-project-row-/, "");
+      if (
+        (cleanKey && (viewKey === cleanKey || tid.endsWith(`:${cleanKey}`))) ||
+        (cleanId && (viewKey === cleanId || tid.endsWith(`:${cleanId}`))) ||
+        (cleanName && (row.textContent ?? "").trim().toLowerCase() === cleanName)
+      ) {
+        matchedRow = row;
+        if (viewKey) matchedViewKey = viewKey;
+        break;
+      }
+    }
+  }
+
+  return extractVisualFromMatchedProjectRow(matchedRow, matchedViewKey, initial, win);
 }

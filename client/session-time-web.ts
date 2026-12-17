@@ -1,4 +1,12 @@
 /// <reference lib="dom" />
+import {
+  createVisibilityAwareInterval,
+  getFlapClockNowMs,
+  markOwned,
+  recordFlap,
+  subscribeDomMutations,
+  type DomMutationBatchContext,
+} from "./dom-observer-bus";
 import { isChineseLocale } from "./i18n";
 
 export type SessionTimeClockFormat = "24h" | "12h";
@@ -8,6 +16,7 @@ export interface SessionTimePreferences {
   clockFormat: SessionTimeClockFormat;
   showFinishedTimeInSidebar: boolean;
   showRelativeAgeInTurnFooter: boolean;
+  repairCollapsedTurnTimings: boolean;
   sourceBadge: "plugin-settings" | "localStorage" | "default";
 }
 
@@ -22,6 +31,7 @@ export interface SessionTimeHealthSnapshot {
   clockFormat: SessionTimeClockFormat;
   showFinishedTimeInSidebar: boolean;
   showRelativeAgeInTurnFooter: boolean;
+  repairCollapsedTurnTimings: boolean;
   sourceBadge: "plugin-settings" | "localStorage" | "default";
   timeZone: string;
   offsetLabel: string;
@@ -50,6 +60,7 @@ export interface SessionTimeSelfTestResult {
 
 export const SESSION_TIME_STORAGE_KEY = "paseo:finder-plugin:session-time-config";
 export const SESSION_TIME_EVENT = "paseo-finder:session-time-updated";
+export const SESSION_TIME_ROOT_FLAG_ATTR = "data-paseo-session-time";
 const STYLE_ELEMENT_ID = "paseo-finder-session-time-styles";
 
 const EN_SHORT_MONTHS = [
@@ -72,8 +83,13 @@ let activePrefs: SessionTimePreferences = {
   clockFormat: "24h",
   showFinishedTimeInSidebar: true,
   showRelativeAgeInTurnFooter: true,
+  repairCollapsedTurnTimings: true,
   sourceBadge: "default",
 };
+
+export function isRepairCollapsedTurnTimingsEnabled(): boolean {
+  return activePrefs.repairCollapsedTurnTimings !== false;
+}
 
 const durationMsToCompletedAt = new Map<number, Date>();
 const compactLabelToDate = new Map<string, Date>();
@@ -488,6 +504,8 @@ export function readSessionTimePreferences(): SessionTimePreferences {
           parsed.showFinishedTimeInSidebar ?? activePrefs.showFinishedTimeInSidebar,
         showRelativeAgeInTurnFooter:
           parsed.showRelativeAgeInTurnFooter ?? activePrefs.showRelativeAgeInTurnFooter,
+        repairCollapsedTurnTimings:
+          parsed.repairCollapsedTurnTimings ?? activePrefs.repairCollapsedTurnTimings,
         sourceBadge: parsed.sourceBadge ?? "localStorage",
       };
     }
@@ -511,6 +529,8 @@ export function syncSessionTimePreferences(
       next.showFinishedTimeInSidebar ?? activePrefs.showFinishedTimeInSidebar,
     showRelativeAgeInTurnFooter:
       next.showRelativeAgeInTurnFooter ?? activePrefs.showRelativeAgeInTurnFooter,
+    repairCollapsedTurnTimings:
+      next.repairCollapsedTurnTimings ?? activePrefs.repairCollapsedTurnTimings,
     sourceBadge,
   };
   if (typeof window !== "undefined") {
@@ -522,6 +542,9 @@ export function syncSessionTimePreferences(
     } catch {
       // ignore
     }
+  }
+  if (typeof document !== "undefined") {
+    syncSessionTimeRootFlag(document, activePrefs.enabled);
   }
   globalRefreshDomFn?.();
   dispatchSessionTimeEvent();
@@ -584,6 +607,8 @@ export function extractTimestampFromReactFiber(
     enteredAt?: Date;
     activityAt?: Date;
   } = {};
+  let fallbackMemoDurationMs: number | undefined;
+  let fallbackMemoCompletedAt: Date | undefined;
 
   for (let depth = 0; cur && depth < 16; depth += 1) {
     const props = cur.memoizedProps ?? cur.pendingProps;
@@ -622,6 +647,9 @@ export function extractTimestampFromReactFiber(
       }
     }
 
+    // Read-only fallback for React Compiler's `useMemoCache` slots matching AssistantTurnFooter
+    // (supports both Paseo <0.21 `c(29)` and Paseo 0.21.3 `c(30)` via shape check on slots 2/4/5/6).
+    // Never write to `memoCache` (T-196 Invariant I6).
     const caches = [
       cur.updateQueue?.memoCache?.data,
       cur.alternate?.updateQueue?.memoCache?.data,
@@ -629,78 +657,34 @@ export function extractTimestampFromReactFiber(
     for (const data of caches) {
       if (!Array.isArray(data)) continue;
       for (const slots of data) {
-        if (!Array.isArray(slots) || slots.length < 7) continue;
-        if (out.durationMs === undefined && typeof slots[2] === "number") {
-          out.durationMs = slots[2];
+        if (
+          !Array.isArray(slots) ||
+          slots.length < 29 ||
+          typeof slots[2] !== "number" ||
+          typeof slots[4] !== "string" ||
+          typeof slots[6] !== "string"
+        ) {
+          continue;
         }
-        if (!out.completedAt && slots[5]) {
+        if (fallbackMemoDurationMs === undefined) {
+          fallbackMemoDurationMs = slots[2];
+        }
+        if (!fallbackMemoCompletedAt && slots[5]) {
           const d = coerceToValidDate(slots[5] as Date | string | number);
-          if (d) out.completedAt = d;
+          if (d) fallbackMemoCompletedAt = d;
         }
       }
     }
 
     cur = cur.return as typeof cur;
   }
-  return out;
-}
-
-/**
- * Synchronizes React Compiler's `useMemoCache(29)` slots on Paseo's `AssistantTurnFooter`
- * fiber (`l[4]` = `C` duration label, `l[6]` = `k` hover label) so hovering (`onHoverIn`)
- * and moving the mouse away (`onHoverOut`) never revert the DOM text to an unformatted
- * or shrunk string.
- */
-export function syncTurnFooterFiberMemoCache(
-  el: Element | null,
-  desiredText: string,
-  hoverText: string,
-): boolean {
-  if (!el || !desiredText) return false;
-  const rec = el as unknown as Record<string, unknown>;
-  const fiberKey = Object.keys(rec).find(
-    (k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"),
-  );
-  if (!fiberKey) return false;
-
-  type FiberNode = {
-    updateQueue?: {
-      memoCache?: {
-        data?: Array<Array<unknown>>;
-      } | null;
-    } | null;
-    alternate?: FiberNode | null;
-    return?: FiberNode | null;
-  };
-
-  let cur = rec[fiberKey] as FiberNode | undefined | null;
-  let updated = false;
-
-  for (let depth = 0; cur && depth < 16; depth += 1) {
-    const fibers = [cur, cur.alternate];
-    for (const f of fibers) {
-      const data = f?.updateQueue?.memoCache?.data;
-      if (!Array.isArray(data)) continue;
-      for (const slots of data) {
-        if (
-          Array.isArray(slots) &&
-          slots.length === 29 &&
-          typeof slots[4] === "string" &&
-          typeof slots[6] === "string"
-        ) {
-          if (slots[4] !== desiredText || slots[6] !== hoverText) {
-            slots[4] = desiredText;
-            slots[6] = hoverText;
-            // Invalidate slot 19 (`C` dependency of Pressable JSX at slot 24) so next hover/unhover rebuilds VDOM
-            slots[19] = null;
-            updated = true;
-          }
-        }
-      }
-    }
-    cur = cur.return;
+  if (out.durationMs === undefined && fallbackMemoDurationMs !== undefined) {
+    out.durationMs = fallbackMemoDurationMs;
   }
-  return updated;
+  if (!out.completedAt && fallbackMemoCompletedAt) {
+    out.completedAt = fallbackMemoCompletedAt;
+  }
+  return out;
 }
 
 /**
@@ -1146,12 +1130,8 @@ export function patchMetroSessionTimeModules(win: MetroWindow): boolean {
   return hookedAny;
 }
 
-export function ensureSessionTimeStyles(doc: Document): void {
-  if (doc.getElementById(STYLE_ELEMENT_ID)) return;
-  const style = doc.createElement("style");
-  style.id = STYLE_ELEMENT_ID;
-  style.textContent = `
-    /* Prevent Sessions/Archive AgentList timestamp column from truncating "7h ago · 01:38" */
+const SESSION_TIME_STYLE_CSS = `
+    /* Prevent Sessions/Archive AgentList timestamp column from truncating "7h ago · 01:38" (kept for Paseo <=0.17.x) */
     [data-testid^="agent-row-"] > div:last-child {
       width: auto !important;
       min-width: 72px !important;
@@ -1162,8 +1142,645 @@ export function ensureSessionTimeStyles(doc: Document): void {
     [data-testid="command-center-result-timestamp"] {
       font-variant-numeric: tabular-nums;
     }
+    /* Lock AssistantTurnFooter to the primary [dir="auto"] span on hover (T-196 I4, RB-M3, RB-L4).
+       Covers both decorated footers ([data-paseo-turn-desired-text]) and freshly mounted undecorated
+       footers while session-time is enabled (html[data-paseo-session-time="1"]). When session-time
+       is disabled or disposed, both attributes are removed so native Paseo hover works normally. */
+    [data-paseo-turn-desired-text] {
+      font-variant-numeric: tabular-nums;
+    }
+    [data-paseo-turn-desired-text] > [dir="auto"]:not([dir="auto"] + [dir="auto"]),
+    html[data-paseo-session-time="1"] [role="button"][aria-label*=", ended "] > [dir="auto"]:not([dir="auto"] + [dir="auto"]) {
+      opacity: 1 !important;
+    }
+    [data-paseo-turn-desired-text] > [dir="auto"] + [dir="auto"],
+    html[data-paseo-session-time="1"] [role="button"][aria-label*=", ended "] > [dir="auto"] + [dir="auto"] {
+      visibility: hidden !important;
+    }
   `;
-  (doc.head ?? doc.documentElement)?.appendChild(style);
+
+export function syncSessionTimeRootFlag(
+  doc: Document | null | undefined,
+  enabled: boolean,
+): void {
+  const root = doc?.documentElement;
+  if (!root) return;
+  if (enabled) {
+    if (root.getAttribute(SESSION_TIME_ROOT_FLAG_ATTR) !== "1") {
+      root.setAttribute(SESSION_TIME_ROOT_FLAG_ATTR, "1");
+    }
+  } else if (root.getAttribute(SESSION_TIME_ROOT_FLAG_ATTR) !== null) {
+    root.removeAttribute(SESSION_TIME_ROOT_FLAG_ATTR);
+  }
+}
+
+export function ensureSessionTimeStyles(doc: Document): void {
+  syncSessionTimeRootFlag(doc, activePrefs.enabled);
+  let style = doc.getElementById(STYLE_ELEMENT_ID) as HTMLStyleElement | null;
+  if (!style) {
+    style = doc.createElement("style");
+    style.id = STYLE_ELEMENT_ID;
+    markOwned(style, "session-time:style", STYLE_ELEMENT_ID);
+    style.textContent = SESSION_TIME_STYLE_CSS;
+    (doc.head ?? doc.documentElement)?.appendChild(style);
+    return;
+  }
+  if (style.getAttribute("data-paseo-finder-owner") !== "session-time:style") {
+    markOwned(style, "session-time:style", STYLE_ELEMENT_ID);
+  }
+  if (style.textContent !== SESSION_TIME_STYLE_CSS) {
+    style.textContent = SESSION_TIME_STYLE_CSS;
+  }
+}
+
+function stampSessionTimeOwnedText(
+  el: HTMLElement,
+  desiredText: string,
+  owner: string,
+): void {
+  if (el.getAttribute("data-paseo-finder-owner") !== owner) {
+    el.setAttribute("data-paseo-finder-owner", owner);
+  }
+  if (el.getAttribute("data-paseo-finder-desired-text") !== desiredText) {
+    el.setAttribute("data-paseo-finder-desired-text", desiredText);
+  }
+}
+
+/**
+ * Updates a React-owned leaf text element without destroying element children (I6).
+ * When the element holds a single text node (`nodeType === 3`), writes `firstChild.nodeValue`
+ * so the mutation is `characterData` rather than `childList` (preventing foreign wakeups on
+ * `childListOnly` observers like `sidebar-child-sessions`).
+ */
+export function writeLeafElementText(el: HTMLElement, nextText: string): boolean {
+  if (el.textContent === nextText) return false;
+  const childNodes = el.childNodes;
+  const first = el.firstChild ?? childNodes?.[0] ?? null;
+  if (childNodes && childNodes.length === 1 && first && first.nodeType === 3) {
+    if (first.nodeValue !== nextText) {
+      first.nodeValue = nextText;
+      return true;
+    }
+    return false;
+  }
+  const hasElementChild =
+    (el.children && el.children.length > 0) ||
+    Array.from(childNodes ?? []).some((n) => Boolean(n && n.nodeType === 1));
+  if (hasElementChild) return false;
+  el.textContent = nextText;
+  return true;
+}
+
+/**
+ * Writes the decorated turn-footer label onto Paseo's `[dir="auto"]` text spans.
+ * - With >= 2 spans: updates both sizer and overlay spans.
+ * - With 1 span: updates only that single span.
+ * - With 0 spans: skips cleanly; NEVER assigns `targetBtn.textContent` on the Pressable host (I6).
+ */
+export function applyTurnButtonDomText(
+  targetBtn: HTMLElement,
+  fallbackDesiredText = "",
+): boolean {
+  const targetText =
+    targetBtn.getAttribute("data-paseo-turn-desired-text") ?? fallbackDesiredText;
+  if (!targetText) return false;
+  const textSpans = targetBtn.querySelectorAll<HTMLElement>('[dir="auto"]');
+  let changed = false;
+  if (textSpans.length >= 2) {
+    const sizer = textSpans[0];
+    const overlay = textSpans[1];
+    if (sizer) {
+      stampSessionTimeOwnedText(sizer, targetText, "session-time:turn-footer");
+      if (writeLeafElementText(sizer, targetText)) {
+        changed = true;
+      }
+    }
+    if (overlay) {
+      stampSessionTimeOwnedText(overlay, targetText, "session-time:turn-footer");
+      if (writeLeafElementText(overlay, targetText)) {
+        changed = true;
+      }
+    }
+  } else if (textSpans.length === 1) {
+    const onlySpan = textSpans[0];
+    if (onlySpan) {
+      stampSessionTimeOwnedText(onlySpan, targetText, "session-time:turn-footer");
+      if (writeLeafElementText(onlySpan, targetText)) {
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+const TURN_BUTTON_SELECTOR =
+  '[data-testid="agent-timeline"] [role="button"][aria-label*=", ended "], [role="button"][aria-label^="Worked for "][aria-label*=", ended "], [role="button"][data-paseo-turn-base-duration]';
+const SIDEBAR_TIMESTAMP_SELECTOR = '[data-testid="sidebar-workspace-timestamp"]';
+const CMD_TIMESTAMP_SELECTOR = '[data-testid="command-center-result-timestamp"]';
+const AGENT_ROW_SELECTOR =
+  '[data-testid^="agent-row-"]:not([data-testid^="agent-row-title-"]):not([data-testid^="agent-row-workspace-"])';
+
+/**
+ * D27 (W2 amended): Per-node synchronous re-apply backoff constants.
+ * - `TURN_SYNC_BACKOFF_ADJACENT_FRAME_MS` (40 ms): maximum elapsed time between two re-applies on
+ *   the same node for them to count as consecutive (adjacent frames); wider gaps restart at 1.
+ * - `TURN_SYNC_BACKOFF_STREAK_FRAMES` (K = 3): consecutive adjacent-frame re-applies on the same
+ *   node before suspending microtask re-apply for that node (spaced host rewrites never trigger it).
+ * - `TURN_SYNC_BACKOFF_MS` (2000 ms): duration of per-node sync backoff while a disagreeing
+ *   writer fights; frame path continues at pre-D13 cadence (`TURN_SYNC_BACKOFF_FRAME_RATE_MS`).
+ * - `TURN_SYNC_BACKOFF_QUIET_MS` (1500 ms): quiet period after backoff expiry during which the
+ *   node stays as written before synchronous microtask re-apply resumes.
+ * - `TURN_SYNC_BACKOFF_FRAME_RATE_MS` (125 ms): minimum interval between frame-path fallback
+ *   writes while backed off (<= 4 writes / 500 ms, matching the pre-D13 B4 baseline of 4–5);
+ *   rewrites inside this window schedule one trailing timer+rAF restore so nothing is dropped.
+ */
+export const TURN_SYNC_BACKOFF_ADJACENT_FRAME_MS = 40;
+export const TURN_SYNC_BACKOFF_STREAK_FRAMES = 3;
+export const TURN_SYNC_BACKOFF_MS = 2_000;
+export const TURN_SYNC_BACKOFF_QUIET_MS = 1_500;
+export const TURN_SYNC_BACKOFF_FRAME_RATE_MS = 125;
+
+interface TurnNodeBackoffState {
+  lastRewriteAtMs: number;
+  consecutiveFrames: number;
+  inBackoff: boolean;
+  backoffUntilMs: number;
+  lastFallbackWriteMs: number;
+  lastConflictAtMs: number;
+  fallbackRafId: number | null;
+  fallbackTimerId: unknown | null;
+}
+
+interface TurnSyncBackoffController {
+  evaluateAndWrite(btn: HTMLElement, nowMs: number, performWrite: () => boolean): boolean;
+  cancelAll(): void;
+}
+
+function resolveTurnButtonDesiredText(btn: HTMLElement, nowMs: number): string | null {
+  const fiberInfo = extractTimestampFromReactFiber(btn);
+  const aria = btn.getAttribute("aria-label") ?? "";
+  const parsed = parseEndedTimestampFromAriaLabel(aria, nowMs);
+  const completedAt =
+    fiberInfo.completedAt ??
+    coerceToValidDate(btn.getAttribute("data-paseo-completed-at")) ??
+    parsed?.completedAt ??
+    null;
+  if (!completedAt) return null;
+
+  const storedBase = btn.getAttribute("data-paseo-turn-base-duration");
+  const fiberDurationLabel =
+    typeof fiberInfo.durationMs === "number" &&
+    Number.isFinite(fiberInfo.durationMs) &&
+    fiberInfo.durationMs >= 0
+      ? `Worked for ${formatTurnDurationMs(fiberInfo.durationMs)}`
+      : "";
+  const currentTextTrimmed = (btn.textContent ?? "").trim();
+  const currentTextBase = currentTextTrimmed.startsWith("Worked for ")
+    ? stripExistingTurnTimeSuffix(currentTextTrimmed)
+    : "";
+  const baseDuration =
+    fiberDurationLabel ||
+    parsed?.durationLabel ||
+    currentTextBase ||
+    storedBase ||
+    "";
+  if (!baseDuration) return null;
+
+  return activePrefs.enabled
+    ? formatTurnWorkedForWithFinishedTime(baseDuration, completedAt, { nowMs })
+    : baseDuration;
+}
+
+function turnButtonNeedsDomWrite(btn: HTMLElement, nowMs: number): boolean {
+  const desiredText = resolveTurnButtonDesiredText(btn, nowMs);
+  if (!desiredText) return false;
+  if (activePrefs.enabled && btn.getAttribute("data-paseo-turn-desired-text") !== desiredText) {
+    return true;
+  }
+  const textSpans = btn.querySelectorAll<HTMLElement>('[dir="auto"]');
+  if (activePrefs.enabled) {
+    if (textSpans.length >= 2) {
+      return (
+        textSpans[0]?.textContent !== desiredText || textSpans[1]?.textContent !== desiredText
+      );
+    }
+    if (textSpans.length === 1) {
+      return textSpans[0]?.textContent !== desiredText;
+    }
+    return false;
+  }
+  return btn.getAttribute("data-paseo-turn-desired-text") !== null;
+}
+
+function createTurnSyncBackoffController(
+  win: Window,
+  isDisposed: () => boolean,
+): TurnSyncBackoffController {
+  const stateByBtn = new WeakMap<HTMLElement, TurnNodeBackoffState>();
+  const activeFallbackRafs = new Set<number>();
+  const activeFallbackTimers = new Set<unknown>();
+
+  const cancelNodePending = (st: TurnNodeBackoffState) => {
+    if (st.fallbackRafId !== null && typeof win.cancelAnimationFrame === "function") {
+      win.cancelAnimationFrame(st.fallbackRafId);
+      activeFallbackRafs.delete(st.fallbackRafId);
+      st.fallbackRafId = null;
+    }
+    if (st.fallbackTimerId !== null) {
+      if (typeof win.clearTimeout === "function") {
+        win.clearTimeout(st.fallbackTimerId as number);
+      } else {
+        clearTimeout(st.fallbackTimerId as ReturnType<typeof setTimeout>);
+      }
+      activeFallbackTimers.delete(st.fallbackTimerId);
+      st.fallbackTimerId = null;
+    }
+  };
+
+  const enqueueFallbackRaf = (
+    st: TurnNodeBackoffState,
+    performWrite: () => boolean,
+  ) => {
+    if (st.fallbackRafId !== null || isDisposed()) return;
+    if (typeof win.requestAnimationFrame !== "function") {
+      st.lastFallbackWriteMs = getFlapClockNowMs();
+      performWrite();
+      return;
+    }
+    const rafId = win.requestAnimationFrame(() => {
+      activeFallbackRafs.delete(rafId);
+      st.fallbackRafId = null;
+      if (isDisposed()) return;
+      st.lastFallbackWriteMs = getFlapClockNowMs();
+      performWrite();
+    });
+    st.fallbackRafId = rafId;
+    activeFallbackRafs.add(rafId);
+  };
+
+  /**
+   * Schedules at most one pending fallback restore per node:
+   * - If `lastFallbackWriteMs === 0` (just entered backoff) or `>= TURN_SYNC_BACKOFF_FRAME_RATE_MS`
+   *   elapsed since the last fallback write -> schedules a next-frame rAF immediately.
+   * - If inside the 125 ms rate window -> schedules a trailing timer for the remaining ms, which
+   *   then schedules a single rAF so nothing is ever dropped.
+   */
+  const scheduleFallbackWrite = (
+    st: TurnNodeBackoffState,
+    nowMs: number,
+    performWrite: () => boolean,
+  ) => {
+    if (st.fallbackRafId !== null || st.fallbackTimerId !== null) return;
+    const elapsed =
+      st.lastFallbackWriteMs > 0 ? nowMs - st.lastFallbackWriteMs : Number.POSITIVE_INFINITY;
+    if (elapsed >= TURN_SYNC_BACKOFF_FRAME_RATE_MS) {
+      enqueueFallbackRaf(st, performWrite);
+      return;
+    }
+    const remainingMs = Math.max(1, TURN_SYNC_BACKOFF_FRAME_RATE_MS - elapsed);
+    const onTimer = () => {
+      if (st.fallbackTimerId !== null) {
+        activeFallbackTimers.delete(st.fallbackTimerId);
+        st.fallbackTimerId = null;
+      }
+      if (isDisposed()) return;
+      enqueueFallbackRaf(st, performWrite);
+    };
+    const timerId =
+      typeof win.setTimeout === "function"
+        ? win.setTimeout(onTimer, remainingMs)
+        : setTimeout(onTimer, remainingMs);
+    (timerId as { unref?: () => void } | null)?.unref?.();
+    st.fallbackTimerId = timerId;
+    activeFallbackTimers.add(timerId);
+  };
+
+  return {
+    evaluateAndWrite(btn: HTMLElement, nowMs: number, performWrite: () => boolean): boolean {
+      const needsWrite = turnButtonNeedsDomWrite(btn, nowMs);
+      let st = stateByBtn.get(btn);
+
+      if (st?.inBackoff) {
+        // Clear backoff once the backoff window has expired AND the node has stayed free of
+        // rewrites for at least `TURN_SYNC_BACKOFF_QUIET_MS`.
+        const quietAnchorMs = Math.max(st.backoffUntilMs, st.lastConflictAtMs);
+        if (nowMs >= st.backoffUntilMs && nowMs - quietAnchorMs >= TURN_SYNC_BACKOFF_QUIET_MS) {
+          cancelNodePending(st);
+          stateByBtn.delete(btn);
+          st = undefined;
+        } else {
+          if (!needsWrite) return false;
+          st.lastConflictAtMs = nowMs;
+          if (nowMs >= st.backoffUntilMs) {
+            // Still fighting when backoff expires -> extend backoff without spamming sync-backoff events.
+            st.backoffUntilMs = nowMs + TURN_SYNC_BACKOFF_MS;
+          }
+          scheduleFallbackWrite(st, nowMs, performWrite);
+          return false;
+        }
+      }
+
+      if (!needsWrite) {
+        if (st && nowMs - st.lastRewriteAtMs > TURN_SYNC_BACKOFF_ADJACENT_FRAME_MS) {
+          stateByBtn.delete(btn);
+        }
+        return false;
+      }
+
+      // D27 (amended): Count consecutive only when previous re-apply on the same node happened
+      // within `TURN_SYNC_BACKOFF_ADJACENT_FRAME_MS` (~40 ms, adjacent frames). Wider gaps restart at 1.
+      if (!st) {
+        st = {
+          lastRewriteAtMs: nowMs,
+          consecutiveFrames: 1,
+          inBackoff: false,
+          backoffUntilMs: 0,
+          lastFallbackWriteMs: 0,
+          lastConflictAtMs: nowMs,
+          fallbackRafId: null,
+          fallbackTimerId: null,
+        };
+        stateByBtn.set(btn, st);
+      } else if (nowMs === st.lastRewriteAtMs) {
+        st.lastConflictAtMs = nowMs;
+      } else if (
+        nowMs > st.lastRewriteAtMs &&
+        nowMs - st.lastRewriteAtMs <= TURN_SYNC_BACKOFF_ADJACENT_FRAME_MS
+      ) {
+        st.consecutiveFrames += 1;
+        st.lastRewriteAtMs = nowMs;
+        st.lastConflictAtMs = nowMs;
+      } else {
+        st.consecutiveFrames = 1;
+        st.lastRewriteAtMs = nowMs;
+        st.lastConflictAtMs = nowMs;
+      }
+
+      if (st.consecutiveFrames >= TURN_SYNC_BACKOFF_STREAK_FRAMES) {
+        st.inBackoff = true;
+        st.backoffUntilMs = nowMs + TURN_SYNC_BACKOFF_MS;
+        // Do NOT pre-set `lastFallbackWriteMs` on entry so the K-th restore schedules immediately
+        // for the very next animation frame instead of being dropped.
+        st.lastFallbackWriteMs = 0;
+        recordFlap(
+          {
+            module: "session-time",
+            surface: "turn-footer",
+            kind: "sync-backoff",
+            writer: "native",
+            trigger: "consecutive-frame-rewrites",
+            detail: `suspended sync re-apply after ${TURN_SYNC_BACKOFF_STREAK_FRAMES} consecutive frames`,
+          },
+          win,
+        );
+        scheduleFallbackWrite(st, nowMs, performWrite);
+        return false;
+      }
+
+      return performWrite();
+    },
+    cancelAll() {
+      if (typeof win.cancelAnimationFrame === "function") {
+        for (const id of activeFallbackRafs) {
+          win.cancelAnimationFrame(id);
+        }
+      }
+      activeFallbackRafs.clear();
+      for (const id of activeFallbackTimers) {
+        if (typeof win.clearTimeout === "function") {
+          win.clearTimeout(id as number);
+        } else {
+          clearTimeout(id as ReturnType<typeof setTimeout>);
+        }
+      }
+      activeFallbackTimers.clear();
+    },
+  };
+}
+
+function isTurnFooterButtonEl(el: HTMLElement): boolean {
+  if (el.getAttribute("role") !== "button") return false;
+  if (el.getAttribute("data-paseo-turn-base-duration") !== null) return true;
+  const aria = el.getAttribute("aria-label") ?? "";
+  return aria.includes(", ended ");
+}
+
+function isAgentRowTimestampEl(el: HTMLElement): boolean {
+  const testId = el.getAttribute("data-testid") ?? "";
+  return (
+    testId.startsWith("agent-row-") &&
+    !testId.startsWith("agent-row-title-") &&
+    !testId.startsWith("agent-row-workspace-")
+  );
+}
+
+function decorateSingleTurnButton(btn: HTMLElement, nowMs: number): boolean {
+  const fiberInfo = extractTimestampFromReactFiber(btn);
+  if (typeof fiberInfo.durationMs === "number" && fiberInfo.completedAt) {
+    registerTurnTimingCompletedAt(fiberInfo.durationMs, fiberInfo.completedAt);
+  }
+
+  const aria = btn.getAttribute("aria-label") ?? "";
+  const parsed = parseEndedTimestampFromAriaLabel(aria, nowMs);
+  const completedAt =
+    fiberInfo.completedAt ??
+    coerceToValidDate(btn.getAttribute("data-paseo-completed-at")) ??
+    parsed?.completedAt ??
+    null;
+  if (!completedAt) return false;
+
+  const completedIso = completedAt.toISOString();
+  if (btn.getAttribute("data-paseo-completed-at") !== completedIso) {
+    btn.setAttribute("data-paseo-completed-at", completedIso);
+  }
+
+  const storedBase = btn.getAttribute("data-paseo-turn-base-duration");
+  const fiberDurationLabel =
+    typeof fiberInfo.durationMs === "number" &&
+    Number.isFinite(fiberInfo.durationMs) &&
+    fiberInfo.durationMs >= 0
+      ? `Worked for ${formatTurnDurationMs(fiberInfo.durationMs)}`
+      : "";
+  const currentTextTrimmed = (btn.textContent ?? "").trim();
+  const currentTextBase = currentTextTrimmed.startsWith("Worked for ")
+    ? stripExistingTurnTimeSuffix(currentTextTrimmed)
+    : "";
+  // Always prioritize live React Fiber `durationMs` and `aria-label` over `storedBase`
+  // so mid-turn snapshots (e.g. `44m 20s` before turn completion at `53m 42s`) never stick.
+  const baseDuration =
+    fiberDurationLabel ||
+    parsed?.durationLabel ||
+    currentTextBase ||
+    storedBase ||
+    "";
+  if (!baseDuration) return false;
+
+  if (storedBase !== baseDuration) {
+    btn.setAttribute("data-paseo-turn-base-duration", baseDuration);
+  }
+
+  const desiredText = activePrefs.enabled
+    ? formatTurnWorkedForWithFinishedTime(baseDuration, completedAt, { nowMs })
+    : baseDuration;
+  const fullTooltip = formatFullLocalFinishedTooltip(completedAt);
+
+  if (btn.getAttribute("title") !== fullTooltip) {
+    btn.setAttribute("title", fullTooltip);
+  }
+
+  let updated = false;
+  if (activePrefs.enabled) {
+    if (btn.getAttribute("data-paseo-turn-desired-text") !== desiredText) {
+      btn.setAttribute("data-paseo-turn-desired-text", desiredText);
+    }
+    if (applyTurnButtonDomText(btn, desiredText)) {
+      updated = true;
+    }
+  } else {
+    if (btn.getAttribute("data-paseo-turn-desired-text") !== null) {
+      btn.removeAttribute("data-paseo-turn-desired-text");
+    }
+    const textSpans = btn.querySelectorAll<HTMLElement>('[dir="auto"]');
+    const nativeHover = formatClockPart(completedAt, "12h");
+    if (textSpans[0]) {
+      if (textSpans[0].getAttribute("data-paseo-finder-desired-text") !== null) {
+        textSpans[0].removeAttribute("data-paseo-finder-desired-text");
+      }
+      if (writeLeafElementText(textSpans[0], baseDuration)) updated = true;
+    }
+    if (textSpans[1]) {
+      if (textSpans[1].getAttribute("data-paseo-finder-desired-text") !== null) {
+        textSpans[1].removeAttribute("data-paseo-finder-desired-text");
+      }
+      if (writeLeafElementText(textSpans[1], nativeHover)) updated = true;
+    }
+  }
+
+  if (btn.getAttribute("data-paseo-turn-hover-bound") !== "1") {
+    btn.setAttribute("data-paseo-turn-hover-bound", "1");
+    const syncOnPointer = () => {
+      if (!activePrefs.enabled) return;
+      applyTurnButtonDomText(btn);
+      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(() => {
+          if (!activePrefs.enabled) return;
+          applyTurnButtonDomText(btn);
+        });
+      }
+    };
+    btn.addEventListener("pointerenter", syncOnPointer);
+    btn.addEventListener("pointerleave", syncOnPointer);
+    btn.addEventListener("mouseenter", syncOnPointer);
+    btn.addEventListener("mouseleave", syncOnPointer);
+  }
+  return updated;
+}
+
+function decorateSingleSidebarTimestamp(el: HTMLElement, nowMs: number): boolean {
+  const fiberInfo = extractTimestampFromReactFiber(el);
+  const enteredAt =
+    fiberInfo.enteredAt ??
+    coerceToValidDate(el.getAttribute("data-paseo-entered-at"));
+  if (!enteredAt) return false;
+
+  const iso = enteredAt.toISOString();
+  if (el.getAttribute("data-paseo-entered-at") !== iso) {
+    el.setAttribute("data-paseo-entered-at", iso);
+  }
+
+  const formatted = formatRelativeWithLocalTime(enteredAt, {
+    nowMs,
+    compact: true,
+    clockFormat: activePrefs.clockFormat,
+    includeLocalTime:
+      activePrefs.enabled && activePrefs.showFinishedTimeInSidebar,
+  });
+  let updated = false;
+  if (formatted.label) {
+    stampSessionTimeOwnedText(el, formatted.label, "session-time:sidebar-timestamp");
+    if (writeLeafElementText(el, formatted.label)) {
+      updated = true;
+    }
+  }
+  const fullTooltip = formatFullLocalFinishedTooltip(enteredAt);
+  if (el.getAttribute("title") !== fullTooltip) {
+    el.setAttribute("title", fullTooltip);
+  }
+  return updated;
+}
+
+function decorateSingleCommandCenterTimestamp(el: HTMLElement, nowMs: number): boolean {
+  const fiberInfo = extractTimestampFromReactFiber(el);
+  const activityAt =
+    fiberInfo.activityAt ??
+    coerceToValidDate(el.getAttribute("data-paseo-activity-at"));
+  if (!activityAt) return false;
+
+  const iso = activityAt.toISOString();
+  if (el.getAttribute("data-paseo-activity-at") !== iso) {
+    el.setAttribute("data-paseo-activity-at", iso);
+  }
+
+  const formatted = formatRelativeWithLocalTime(activityAt, {
+    nowMs,
+    compact: false,
+    clockFormat: activePrefs.clockFormat,
+    includeLocalTime: activePrefs.enabled,
+  });
+  const rawCurrent = el.textContent ?? "";
+  const hasLeadingDot = rawCurrent.startsWith("\u00a0\u00b7 ") || rawCurrent.startsWith(" · ");
+  const desired = hasLeadingDot
+    ? `\u00a0\u00b7 ${formatted.label}`
+    : formatted.label;
+  let updated = false;
+  if (desired) {
+    stampSessionTimeOwnedText(el, desired, "session-time:command-center-timestamp");
+    if (writeLeafElementText(el, desired)) {
+      updated = true;
+    }
+  }
+  const fullTooltip = formatFullLocalFinishedTooltip(activityAt);
+  if (el.getAttribute("title") !== fullTooltip) {
+    el.setAttribute("title", fullTooltip);
+  }
+  return updated;
+}
+
+function decorateSingleAgentRow(row: HTMLElement, nowMs: number): boolean {
+  const fiberInfo = extractTimestampFromReactFiber(row);
+  const activityAt =
+    fiberInfo.activityAt ??
+    coerceToValidDate(row.getAttribute("data-paseo-activity-at"));
+  if (!activityAt) return false;
+
+  const iso = activityAt.toISOString();
+  if (row.getAttribute("data-paseo-activity-at") !== iso) {
+    row.setAttribute("data-paseo-activity-at", iso);
+  }
+
+  const lastCol = row.lastElementChild as HTMLElement | null;
+  const textEl =
+    lastCol?.querySelector<HTMLElement>('[dir="auto"]') ?? lastCol;
+  if (!textEl) return false;
+
+  const formatted = formatRelativeWithLocalTime(activityAt, {
+    nowMs,
+    compact: false,
+    clockFormat: activePrefs.clockFormat,
+    includeLocalTime: activePrefs.enabled,
+  });
+  let updated = false;
+  if (formatted.label) {
+    stampSessionTimeOwnedText(textEl, formatted.label, "session-time:agent-row-timestamp");
+    if (writeLeafElementText(textEl, formatted.label)) {
+      updated = true;
+    }
+  }
+  const fullTooltip = formatFullLocalFinishedTooltip(activityAt);
+  if (textEl.getAttribute("title") !== fullTooltip) {
+    textEl.setAttribute("title", fullTooltip);
+  }
+  return updated;
 }
 
 /**
@@ -1188,233 +1805,35 @@ export function decorateSessionTimestampsDom(
   let commandCenterUpdated = 0;
   let agentRowsUpdated = 0;
 
-  // 1. AssistantTurnFooter (`[role="button"][aria-label*=", ended "]` or `[data-paseo-turn-base-duration]`)
-  const turnButtons = doc.querySelectorAll<HTMLElement>(
-    '[data-testid="agent-timeline"] [role="button"][aria-label*=", ended "], [role="button"][aria-label^="Worked for "][aria-label*=", ended "], [role="button"][data-paseo-turn-base-duration]',
-  );
-
+  const turnButtons = doc.querySelectorAll<HTMLElement>(TURN_BUTTON_SELECTOR);
   for (let i = 0; i < turnButtons.length; i += 1) {
     const btn = turnButtons[i];
-    if (!btn) continue;
-
-    const fiberInfo = extractTimestampFromReactFiber(btn);
-    if (typeof fiberInfo.durationMs === "number" && fiberInfo.completedAt) {
-      registerTurnTimingCompletedAt(fiberInfo.durationMs, fiberInfo.completedAt);
-    }
-
-    const aria = btn.getAttribute("aria-label") ?? "";
-    const parsed = parseEndedTimestampFromAriaLabel(aria, nowMs);
-    const completedAt =
-      fiberInfo.completedAt ??
-      coerceToValidDate(btn.getAttribute("data-paseo-completed-at")) ??
-      parsed?.completedAt ??
-      null;
-    if (!completedAt) continue;
-
-    const completedIso = completedAt.toISOString();
-    if (btn.getAttribute("data-paseo-completed-at") !== completedIso) {
-      btn.setAttribute("data-paseo-completed-at", completedIso);
-    }
-
-    const storedBase = btn.getAttribute("data-paseo-turn-base-duration");
-    const fiberDurationLabel =
-      typeof fiberInfo.durationMs === "number" &&
-      Number.isFinite(fiberInfo.durationMs) &&
-      fiberInfo.durationMs >= 0
-        ? `Worked for ${formatTurnDurationMs(fiberInfo.durationMs)}`
-        : "";
-    const currentTextTrimmed = (btn.textContent ?? "").trim();
-    const currentTextBase = currentTextTrimmed.startsWith("Worked for ")
-      ? stripExistingTurnTimeSuffix(currentTextTrimmed)
-      : "";
-    // Always prioritize live React Fiber `durationMs` and `aria-label` over `storedBase`
-    // so mid-turn snapshots (e.g. `44m 20s` before turn completion at `53m 42s`) never stick.
-    const baseDuration =
-      fiberDurationLabel ||
-      parsed?.durationLabel ||
-      currentTextBase ||
-      storedBase ||
-      "";
-    if (!baseDuration) continue;
-
-    if (storedBase !== baseDuration) {
-      btn.setAttribute("data-paseo-turn-base-duration", baseDuration);
-    }
-
-    const desiredText = activePrefs.enabled
-      ? formatTurnWorkedForWithFinishedTime(baseDuration, completedAt, { nowMs })
-      : baseDuration;
-    const hoverText = activePrefs.enabled
-      ? desiredText
-      : formatClockPart(completedAt, "12h");
-    const fullTooltip = formatFullLocalFinishedTooltip(completedAt);
-
-    if (btn.getAttribute("title") !== fullTooltip) {
-      btn.setAttribute("title", fullTooltip);
-    }
-    if (btn.getAttribute("data-paseo-turn-desired-text") !== desiredText) {
-      btn.setAttribute("data-paseo-turn-desired-text", desiredText);
-    }
-
-    // Keep React Compiler's `useMemoCache(29)` slots (`l[4]` and `l[6]`) in sync so
-    // `onHoverIn` and `onHoverOut` never shrink or revert the label.
-    syncTurnFooterFiberMemoCache(btn, desiredText, hoverText);
-
-    const applyTurnButtonDomText = (targetBtn: HTMLElement) => {
-      const targetText =
-        targetBtn.getAttribute("data-paseo-turn-desired-text") ?? desiredText;
-      if (!targetText) return false;
-      const textSpans = targetBtn.querySelectorAll<HTMLElement>('[dir="auto"]');
-      let changed = false;
-      if (textSpans.length >= 2) {
-        const sizer = textSpans[0];
-        const overlay = textSpans[1];
-        if (sizer && sizer.textContent !== targetText) {
-          sizer.textContent = targetText;
-          changed = true;
-        }
-        if (overlay && overlay.textContent !== targetText) {
-          overlay.textContent = targetText;
-          changed = true;
-        }
-      } else if (targetBtn.textContent !== targetText) {
-        targetBtn.textContent = targetText;
-        changed = true;
-      }
-      return changed;
-    };
-
-    if (applyTurnButtonDomText(btn)) {
+    if (btn && decorateSingleTurnButton(btn, nowMs)) {
       turnFootersUpdated += 1;
     }
-
-    if (btn.getAttribute("data-paseo-turn-hover-bound") !== "1") {
-      btn.setAttribute("data-paseo-turn-hover-bound", "1");
-      const syncOnPointer = () => {
-        applyTurnButtonDomText(btn);
-        if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-          window.requestAnimationFrame(() => {
-            applyTurnButtonDomText(btn);
-          });
-        }
-      };
-      btn.addEventListener("pointerenter", syncOnPointer);
-      btn.addEventListener("pointerleave", syncOnPointer);
-      btn.addEventListener("mouseenter", syncOnPointer);
-      btn.addEventListener("mouseleave", syncOnPointer);
-    }
   }
 
-  // 2. Left Sidebar workspace timestamps (`[data-testid="sidebar-workspace-timestamp"]`)
-  const sidebarTimestamps = doc.querySelectorAll<HTMLElement>(
-    '[data-testid="sidebar-workspace-timestamp"]',
-  );
+  const sidebarTimestamps = doc.querySelectorAll<HTMLElement>(SIDEBAR_TIMESTAMP_SELECTOR);
   for (let i = 0; i < sidebarTimestamps.length; i += 1) {
     const el = sidebarTimestamps[i];
-    if (!el) continue;
-    const fiberInfo = extractTimestampFromReactFiber(el);
-    const enteredAt =
-      fiberInfo.enteredAt ??
-      coerceToValidDate(el.getAttribute("data-paseo-entered-at"));
-    if (!enteredAt) continue;
-
-    const iso = enteredAt.toISOString();
-    if (el.getAttribute("data-paseo-entered-at") !== iso) {
-      el.setAttribute("data-paseo-entered-at", iso);
-    }
-
-    const formatted = formatRelativeWithLocalTime(enteredAt, {
-      nowMs,
-      compact: true,
-      clockFormat: activePrefs.clockFormat,
-      includeLocalTime:
-        activePrefs.enabled && activePrefs.showFinishedTimeInSidebar,
-    });
-    if (formatted.label && el.textContent !== formatted.label) {
-      el.textContent = formatted.label;
+    if (el && decorateSingleSidebarTimestamp(el, nowMs)) {
       sidebarUpdated += 1;
     }
-    const fullTooltip = formatFullLocalFinishedTooltip(enteredAt);
-    if (el.getAttribute("title") !== fullTooltip) {
-      el.setAttribute("title", fullTooltip);
-    }
   }
 
-  // 3. Command Center (`⌘K`) timestamps (`[data-testid="command-center-result-timestamp"]`)
-  const cmdTimestamps = doc.querySelectorAll<HTMLElement>(
-    '[data-testid="command-center-result-timestamp"]',
-  );
+  const cmdTimestamps = doc.querySelectorAll<HTMLElement>(CMD_TIMESTAMP_SELECTOR);
   for (let i = 0; i < cmdTimestamps.length; i += 1) {
     const el = cmdTimestamps[i];
-    if (!el) continue;
-    const fiberInfo = extractTimestampFromReactFiber(el);
-    const activityAt =
-      fiberInfo.activityAt ??
-      coerceToValidDate(el.getAttribute("data-paseo-activity-at"));
-    if (!activityAt) continue;
-
-    const iso = activityAt.toISOString();
-    if (el.getAttribute("data-paseo-activity-at") !== iso) {
-      el.setAttribute("data-paseo-activity-at", iso);
-    }
-
-    const formatted = formatRelativeWithLocalTime(activityAt, {
-      nowMs,
-      compact: false,
-      clockFormat: activePrefs.clockFormat,
-      includeLocalTime: activePrefs.enabled,
-    });
-    const rawCurrent = el.textContent ?? "";
-    const hasLeadingDot = rawCurrent.startsWith("\u00a0\u00b7 ") || rawCurrent.startsWith(" · ");
-    const desired = hasLeadingDot
-      ? `\u00a0\u00b7 ${formatted.label}`
-      : formatted.label;
-    if (desired && el.textContent !== desired) {
-      el.textContent = desired;
+    if (el && decorateSingleCommandCenterTimestamp(el, nowMs)) {
       commandCenterUpdated += 1;
-    }
-    const fullTooltip = formatFullLocalFinishedTooltip(activityAt);
-    if (el.getAttribute("title") !== fullTooltip) {
-      el.setAttribute("title", fullTooltip);
     }
   }
 
-  // 4. Sessions / Archive `AgentList` rows (`[data-testid^="agent-row-"]`)
-  const agentRows = doc.querySelectorAll<HTMLElement>(
-    '[data-testid^="agent-row-"]:not([data-testid^="agent-row-title-"]):not([data-testid^="agent-row-workspace-"])',
-  );
+  const agentRows = doc.querySelectorAll<HTMLElement>(AGENT_ROW_SELECTOR);
   for (let i = 0; i < agentRows.length; i += 1) {
     const row = agentRows[i];
-    if (!row) continue;
-    const fiberInfo = extractTimestampFromReactFiber(row);
-    const activityAt =
-      fiberInfo.activityAt ??
-      coerceToValidDate(row.getAttribute("data-paseo-activity-at"));
-    if (!activityAt) continue;
-
-    const iso = activityAt.toISOString();
-    if (row.getAttribute("data-paseo-activity-at") !== iso) {
-      row.setAttribute("data-paseo-activity-at", iso);
-    }
-
-    const lastCol = row.lastElementChild as HTMLElement | null;
-    const textEl =
-      lastCol?.querySelector<HTMLElement>('[dir="auto"]') ?? lastCol;
-    if (!textEl) continue;
-
-    const formatted = formatRelativeWithLocalTime(activityAt, {
-      nowMs,
-      compact: false,
-      clockFormat: activePrefs.clockFormat,
-      includeLocalTime: activePrefs.enabled,
-    });
-    if (formatted.label && textEl.textContent !== formatted.label) {
-      textEl.textContent = formatted.label;
+    if (row && decorateSingleAgentRow(row, nowMs)) {
       agentRowsUpdated += 1;
-    }
-    const fullTooltip = formatFullLocalFinishedTooltip(activityAt);
-    if (textEl.getAttribute("title") !== fullTooltip) {
-      textEl.setAttribute("title", fullTooltip);
     }
   }
 
@@ -1432,6 +1851,162 @@ export function decorateSessionTimestampsDom(
   };
 }
 
+/**
+ * D13.5 / D25 / D27 / W4: Targeted, zero-layout-read synchronous decoration for incoming
+ * `MutationObserver` microtask batches. Walks only touched targets (up to 6 ancestors) and newly
+ * added subtrees, returning `false` immediately on unrelated streaming message mutations with 0
+ * full-document queries and 0 DOM writes when text is already up to date.
+ *
+ * Note (W4): If the host changes only an attribute (such as `aria-label`) without mutating text
+ * or DOM structure, the shared observer does not watch `aria-label`, so that attribute-only
+ * update is picked up on the next footer mutation or the 30-second periodic scan.
+ */
+function decorateSessionTimestampsFromMutations(
+  doc: Document,
+  ctx: DomMutationBatchContext,
+  nowMs: number = getFlapClockNowMs(),
+  backoffCtrl?: TurnSyncBackoffController | null,
+): boolean {
+  if (ctx.truncated || ctx.fromVisibilityCatchup || ctx.records.length === 0) {
+    const res = decorateSessionTimestampsDom(doc, nowMs);
+    return (
+      res.turnFootersUpdated +
+        res.sidebarUpdated +
+        res.commandCenterUpdated +
+        res.agentRowsUpdated >
+      0
+    );
+  }
+
+  const touchedTurnButtons = new Set<HTMLElement>();
+  const touchedSidebar = new Set<HTMLElement>();
+  const touchedCmd = new Set<HTMLElement>();
+  const touchedAgentRows = new Set<HTMLElement>();
+
+  const collectSelfAndAncestors = (rawNode: unknown) => {
+    if (!rawNode || typeof rawNode !== "object") return;
+    let cur = rawNode as { nodeType?: number; parentElement?: unknown };
+    if (cur.nodeType !== undefined && cur.nodeType !== 1) {
+      cur = (cur.parentElement ?? null) as typeof cur;
+    }
+    for (let depth = 0; cur && typeof cur === "object" && depth < 6; depth += 1) {
+      const el = cur as unknown as HTMLElement;
+      if (typeof el.getAttribute === "function") {
+        if (isTurnFooterButtonEl(el)) {
+          touchedTurnButtons.add(el);
+          break;
+        }
+        const testId = el.getAttribute("data-testid");
+        if (testId === "sidebar-workspace-timestamp") {
+          touchedSidebar.add(el);
+          break;
+        }
+        if (testId === "command-center-result-timestamp") {
+          touchedCmd.add(el);
+          break;
+        }
+        if (isAgentRowTimestampEl(el)) {
+          touchedAgentRows.add(el);
+          break;
+        }
+      }
+      cur = (cur.parentElement ?? null) as typeof cur;
+    }
+  };
+
+  const collectAddedSubtree = (rawNode: unknown) => {
+    if (!rawNode || typeof rawNode !== "object") return;
+    const el = rawNode as unknown as HTMLElement;
+    if (el.nodeType !== 1 || typeof el.getAttribute !== "function") return;
+    if (isTurnFooterButtonEl(el)) touchedTurnButtons.add(el);
+    const testId = el.getAttribute("data-testid");
+    if (testId === "sidebar-workspace-timestamp") touchedSidebar.add(el);
+    else if (testId === "command-center-result-timestamp") touchedCmd.add(el);
+    else if (isAgentRowTimestampEl(el)) touchedAgentRows.add(el);
+
+    if (typeof el.querySelectorAll === "function") {
+      const buttons = el.querySelectorAll<HTMLElement>(TURN_BUTTON_SELECTOR);
+      for (let i = 0; i < buttons.length; i += 1) {
+        const b = buttons[i];
+        if (b) touchedTurnButtons.add(b);
+      }
+      const sidebars = el.querySelectorAll<HTMLElement>(SIDEBAR_TIMESTAMP_SELECTOR);
+      for (let i = 0; i < sidebars.length; i += 1) {
+        const s = sidebars[i];
+        if (s) touchedSidebar.add(s);
+      }
+      const cmds = el.querySelectorAll<HTMLElement>(CMD_TIMESTAMP_SELECTOR);
+      for (let i = 0; i < cmds.length; i += 1) {
+        const c = cmds[i];
+        if (c) touchedCmd.add(c);
+      }
+      const rows = el.querySelectorAll<HTMLElement>(AGENT_ROW_SELECTOR);
+      for (let i = 0; i < rows.length; i += 1) {
+        const r = rows[i];
+        if (r) touchedAgentRows.add(r);
+      }
+    }
+  };
+
+  for (let i = 0; i < ctx.records.length; i += 1) {
+    const rec = ctx.records[i];
+    if (!rec) continue;
+    collectSelfAndAncestors(rec.target);
+    if (rec.addedNodes && rec.addedNodes.length > 0) {
+      for (let a = 0; a < rec.addedNodes.length; a += 1) {
+        collectAddedSubtree(rec.addedNodes[a]);
+      }
+    }
+  }
+
+  if (
+    touchedTurnButtons.size === 0 &&
+    touchedSidebar.size === 0 &&
+    touchedCmd.size === 0 &&
+    touchedAgentRows.size === 0
+  ) {
+    return false;
+  }
+
+  let wroteStyle = false;
+  if (!doc.getElementById(STYLE_ELEMENT_ID)) {
+    ensureSessionTimeStyles(doc);
+    wroteStyle = true;
+  }
+
+  let turnFootersUpdated = 0;
+  let sidebarUpdated = 0;
+  let commandCenterUpdated = 0;
+  let agentRowsUpdated = 0;
+
+  for (const btn of touchedTurnButtons) {
+    const updated = backoffCtrl
+      ? backoffCtrl.evaluateAndWrite(btn, nowMs, () => decorateSingleTurnButton(btn, nowMs))
+      : decorateSingleTurnButton(btn, nowMs);
+    if (updated) turnFootersUpdated += 1;
+  }
+  for (const el of touchedSidebar) {
+    if (decorateSingleSidebarTimestamp(el, nowMs)) sidebarUpdated += 1;
+  }
+  for (const el of touchedCmd) {
+    if (decorateSingleCommandCenterTimestamp(el, nowMs)) commandCenterUpdated += 1;
+  }
+  for (const row of touchedAgentRows) {
+    if (decorateSingleAgentRow(row, nowMs)) agentRowsUpdated += 1;
+  }
+
+  const totalUpdated =
+    turnFootersUpdated + sidebarUpdated + commandCenterUpdated + agentRowsUpdated;
+  if (totalUpdated > 0) {
+    healthState.turnFootersDecorated += turnFootersUpdated;
+    healthState.sidebarTimestampsDecorated += sidebarUpdated;
+    healthState.commandCenterTimestampsDecorated += commandCenterUpdated;
+    healthState.agentRowsDecorated += agentRowsUpdated;
+    healthState.lastPassIso = new Date(nowMs).toISOString();
+  }
+  return wroteStyle || totalUpdated > 0;
+}
+
 export function getSessionTimeHealthSnapshot(): SessionTimeHealthSnapshot {
   const tz = getUserTimezoneInfo();
   return {
@@ -1439,6 +2014,7 @@ export function getSessionTimeHealthSnapshot(): SessionTimeHealthSnapshot {
     clockFormat: activePrefs.clockFormat,
     showFinishedTimeInSidebar: activePrefs.showFinishedTimeInSidebar,
     showRelativeAgeInTurnFooter: activePrefs.showRelativeAgeInTurnFooter,
+    repairCollapsedTurnTimings: activePrefs.repairCollapsedTurnTimings,
     sourceBadge: activePrefs.sourceBadge,
     timeZone: tz.timeZone,
     offsetLabel: tz.offsetLabel,
@@ -1558,20 +2134,56 @@ export function installDesktopSessionTimeEnhancer(): () => void {
 
   readSessionTimePreferences();
   const metroWin = window as unknown as MetroWindow;
-  patchMetroSessionTimeModules(metroWin);
-  decorateSessionTimestampsDom(document);
 
-  let rafId: number | null = null;
+  let disposed = false;
   let isMutatingDom = false;
+  // D26 (W5): Attempt Metro hook patching at most once per animation frame until installed.
+  let metroPatchAttemptedThisFrame = false;
+  let metroPatchResetRafId: number | null = null;
+
+  const maybePatchMetroOncePerFrame = () => {
+    if (disposed || healthState.metroHookInstalled || metroPatchAttemptedThisFrame) return;
+    metroPatchAttemptedThisFrame = true;
+    patchMetroSessionTimeModules(metroWin);
+    if (!healthState.metroHookInstalled) {
+      if (typeof window.requestAnimationFrame === "function") {
+        metroPatchResetRafId = window.requestAnimationFrame(() => {
+          metroPatchResetRafId = null;
+          metroPatchAttemptedThisFrame = false;
+        });
+      } else {
+        metroPatchAttemptedThisFrame = false;
+      }
+    }
+  };
+
+  const backoffCtrl = createTurnSyncBackoffController(window, () => disposed);
+
+  maybePatchMetroOncePerFrame();
+  decorateSessionTimestampsDom(document, getFlapClockNowMs());
 
   const runPass = () => {
-    if (isMutatingDom) return;
+    if (disposed || isMutatingDom) return;
     isMutatingDom = true;
     try {
-      if (!healthState.metroHookInstalled) {
-        patchMetroSessionTimeModules(metroWin);
-      }
-      decorateSessionTimestampsDom(document);
+      maybePatchMetroOncePerFrame();
+      decorateSessionTimestampsDom(document, getFlapClockNowMs());
+    } finally {
+      isMutatingDom = false;
+    }
+  };
+
+  const runSyncPass = (ctx: DomMutationBatchContext): boolean => {
+    if (disposed || isMutatingDom) return false;
+    isMutatingDom = true;
+    try {
+      maybePatchMetroOncePerFrame();
+      return decorateSessionTimestampsFromMutations(
+        document,
+        ctx,
+        getFlapClockNowMs(),
+        backoffCtrl,
+      );
     } finally {
       isMutatingDom = false;
     }
@@ -1579,32 +2191,39 @@ export function installDesktopSessionTimeEnhancer(): () => void {
 
   globalRefreshDomFn = runPass;
 
-  const observer = new MutationObserver(() => {
-    if (isMutatingDom || rafId !== null) return;
-    rafId = window.requestAnimationFrame(() => {
-      rafId = null;
-      runPass();
-    });
-  });
-
-  if (document.body) {
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
+  // D13 / D25 / W4: Synchronous microtask dispatch re-applies overwritten turn-footer / timestamp
+  // text before browser paint (no local rAF delay). Attribute-only host changes without text or
+  // childList mutations are refreshed on the next footer mutation or the 30-second periodic scan.
+  const domSub = subscribeDomMutations(
+    "session-time",
+    (ctx) => runSyncPass(ctx),
+    {
+      doc: document,
+      win: window,
       characterData: true,
-    });
-  }
+      syncDispatch: true,
+    },
+  );
 
   // Periodic 30-second refresh so relative age ("7h ago · 01:38") stays fresh alongside clock time
-  const intervalId = window.setInterval(runPass, 30_000);
+  const refreshInterval = createVisibilityAwareInterval(
+    "session-time:refresh",
+    runPass,
+    30_000,
+    { doc: document, win: window },
+  );
 
   return () => {
-    observer.disconnect();
-    if (rafId !== null) {
-      window.cancelAnimationFrame(rafId);
-      rafId = null;
+    if (disposed) return;
+    disposed = true;
+    domSub.unsubscribe();
+    backoffCtrl.cancelAll();
+    if (metroPatchResetRafId !== null && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(metroPatchResetRafId);
+      metroPatchResetRafId = null;
     }
-    window.clearInterval(intervalId);
+    refreshInterval.stop();
+    syncSessionTimeRootFlag(document, false);
     if (globalRefreshDomFn === runPass) {
       globalRefreshDomFn = null;
     }

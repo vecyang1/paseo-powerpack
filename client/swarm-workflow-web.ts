@@ -4,7 +4,17 @@ import {
   extractSwarmSidecarQuery,
   isBareSwarmBoardCommand,
   isSwarmSidecarUrl,
+  normalizeSwarmWorkspaceKey,
+  shouldAutoOpenSwarmPanel,
 } from "../shared/swarm-workflow-contracts";
+import {
+  DEFAULT_SWARM_SIDEBAR_PREFS,
+  SWARM_SIDEBAR_SCHEMA_VERSION,
+  type SwarmSidebarDensity,
+  type SwarmSidebarPrefs,
+} from "../shared/swarm-sidebar-state";
+import { resolveExplicitWebWindow } from "./metro-registry";
+import { openResolvedFileInPaseoWorkspace } from "./markdown-link-web";
 import {
   extractCurrentWorkspaceAndAgent,
   navigateToLineageNode,
@@ -18,6 +28,9 @@ import { getWebWindow } from "./web";
 export const SWARM_WORKFLOW_PREFS_KEY = "paseo:finder-plugin:swarm-workflow-prefs-v1";
 export const SWARM_WORKFLOW_STATE_EVENT = "paseo:finder-swarm-workflow-state";
 const SWARM_AUTO_OPENED_SESSION_KEY = "paseo:finder-plugin:swarm-auto-opened-v1";
+const SWARM_AUTO_OPENED_LOCAL_KEY = "paseo:finder-plugin:swarm-auto-opened-v2";
+const SWARM_AUTO_OPEN_POLICY_VERSION = 2;
+const PENDING_SWARM_REQUEST_TTL_MS = 15_000;
 
 export interface SwarmWorkflowPrefs {
   enableNativeSwarmBridge: boolean;
@@ -26,6 +39,11 @@ export interface SwarmWorkflowPrefs {
   enableLiveSwarmCard: boolean;
   autoOpenSwarmTabOnStart: boolean;
   expandOverviewTasksByDefault: boolean;
+  sidebarDensity: SwarmSidebarDensity;
+  sidebarHideInactiveFinished: boolean;
+  sidebarHideSystemRoleWorkers: boolean;
+  autoOpenPolicyVersion?: number;
+  schemaVersion?: number;
 }
 
 export const DEFAULT_SWARM_WORKFLOW_PREFS: SwarmWorkflowPrefs = {
@@ -33,8 +51,13 @@ export const DEFAULT_SWARM_WORKFLOW_PREFS: SwarmWorkflowPrefs = {
   interceptSwarmBoardCommand: true,
   interceptSidecarLinks: true,
   enableLiveSwarmCard: true,
-  autoOpenSwarmTabOnStart: true,
+  autoOpenSwarmTabOnStart: false,
   expandOverviewTasksByDefault: true,
+  sidebarDensity: DEFAULT_SWARM_SIDEBAR_PREFS.density,
+  sidebarHideInactiveFinished: DEFAULT_SWARM_SIDEBAR_PREFS.hideInactiveFinished,
+  sidebarHideSystemRoleWorkers: DEFAULT_SWARM_SIDEBAR_PREFS.hideSystemRoleWorkers,
+  autoOpenPolicyVersion: SWARM_AUTO_OPEN_POLICY_VERSION,
+  schemaVersion: SWARM_SIDEBAR_SCHEMA_VERSION,
 };
 
 export interface SwarmWorkflowReceipt {
@@ -49,6 +72,7 @@ export interface SwarmOpenRequest {
   conversationId?: string;
   swarmTab?: string;
   workspaceId?: string;
+  createdAtMs?: number;
 }
 
 export interface WorkspaceSwarmPresence {
@@ -70,6 +94,9 @@ const runtimeState = {
   openedMemberConversations: 0,
   openedMemberNativeTabs: 0,
   autoOpenedSwarmPanels: 0,
+  blockedAutoOpens: 0,
+  blockedCrossThreadFallbacks: 0,
+  autoHealedScopes: 0,
   pendingRequest: null as SwarmOpenRequest | null,
   receipts: [] as SwarmWorkflowReceipt[],
 };
@@ -91,33 +118,111 @@ function pushReceipt(event: string, detail: string, ok = true): void {
   }
 }
 
-export function readSwarmWorkflowPrefs(): SwarmWorkflowPrefs {
-  if (Platform.OS !== "web" || typeof window === "undefined") {
+function parseSidebarDensity(raw: unknown): SwarmSidebarDensity {
+  if (raw === "focused" || raw === "compact" || raw === "expanded") return raw;
+  return DEFAULT_SWARM_SIDEBAR_PREFS.density;
+}
+
+/**
+ * Normalize & migrate a stored Swarm workflow prefs payload to `SWARM_SIDEBAR_SCHEMA_VERSION` (v2).
+ * v1 payloads defaulted `sidebarHideInactiveFinished` to `true`; migrate them once to `false`
+ * (keep finished trees mounted as a single quiet line) while preserving any explicit v2 choice.
+ */
+export function migrateSwarmWorkflowPrefs(
+  parsed: Partial<SwarmWorkflowPrefs> | null | undefined,
+): { prefs: SwarmWorkflowPrefs; migrated: boolean } {
+  if (!parsed || typeof parsed !== "object") {
+    return { prefs: { ...DEFAULT_SWARM_WORKFLOW_PREFS }, migrated: false };
+  }
+  const isPolicyV2 = parsed.autoOpenPolicyVersion === SWARM_AUTO_OPEN_POLICY_VERSION;
+  const storedSchema =
+    typeof parsed.schemaVersion === "number" && Number.isFinite(parsed.schemaVersion)
+      ? parsed.schemaVersion
+      : 1;
+  const needsSchemaV2Migration = storedSchema < SWARM_SIDEBAR_SCHEMA_VERSION;
+  const sidebarHideInactiveFinished = needsSchemaV2Migration
+    ? parsed.sidebarHideInactiveFinished === true
+      ? false
+      : parsed.sidebarHideInactiveFinished ?? DEFAULT_SWARM_SIDEBAR_PREFS.hideInactiveFinished
+    : parsed.sidebarHideInactiveFinished ?? DEFAULT_SWARM_SIDEBAR_PREFS.hideInactiveFinished;
+  const prefs: SwarmWorkflowPrefs = {
+    enableNativeSwarmBridge: parsed.enableNativeSwarmBridge ?? true,
+    interceptSwarmBoardCommand: parsed.interceptSwarmBoardCommand ?? true,
+    interceptSidecarLinks: parsed.interceptSidecarLinks ?? true,
+    enableLiveSwarmCard: parsed.enableLiveSwarmCard ?? true,
+    autoOpenSwarmTabOnStart: isPolicyV2 ? (parsed.autoOpenSwarmTabOnStart ?? false) : false,
+    expandOverviewTasksByDefault: parsed.expandOverviewTasksByDefault ?? true,
+    sidebarDensity: parseSidebarDensity(parsed.sidebarDensity),
+    sidebarHideInactiveFinished,
+    sidebarHideSystemRoleWorkers:
+      parsed.sidebarHideSystemRoleWorkers ?? DEFAULT_SWARM_SIDEBAR_PREFS.hideSystemRoleWorkers,
+    autoOpenPolicyVersion: SWARM_AUTO_OPEN_POLICY_VERSION,
+    schemaVersion: SWARM_SIDEBAR_SCHEMA_VERSION,
+  };
+  return { prefs, migrated: needsSchemaV2Migration };
+}
+
+export function readSwarmWorkflowPrefs(winOverride?: Window | null): SwarmWorkflowPrefs {
+  const w = resolveExplicitWebWindow<Window>(winOverride);
+  if (winOverride === undefined && Platform.OS !== "web" && !w?.localStorage) {
+    return { ...DEFAULT_SWARM_WORKFLOW_PREFS };
+  }
+  if (!w?.localStorage) {
     return { ...DEFAULT_SWARM_WORKFLOW_PREFS };
   }
   try {
-    const raw = window.localStorage?.getItem(SWARM_WORKFLOW_PREFS_KEY);
+    const raw = w.localStorage.getItem(SWARM_WORKFLOW_PREFS_KEY);
     if (!raw) return { ...DEFAULT_SWARM_WORKFLOW_PREFS };
     const parsed = JSON.parse(raw) as Partial<SwarmWorkflowPrefs>;
-    return {
-      enableNativeSwarmBridge: parsed.enableNativeSwarmBridge ?? true,
-      interceptSwarmBoardCommand: parsed.interceptSwarmBoardCommand ?? true,
-      interceptSidecarLinks: parsed.interceptSidecarLinks ?? true,
-      enableLiveSwarmCard: parsed.enableLiveSwarmCard ?? true,
-      autoOpenSwarmTabOnStart: parsed.autoOpenSwarmTabOnStart ?? true,
-      expandOverviewTasksByDefault: parsed.expandOverviewTasksByDefault ?? true,
-    };
+    const { prefs, migrated } = migrateSwarmWorkflowPrefs(parsed);
+    if (migrated) {
+      try {
+        w.localStorage.setItem(SWARM_WORKFLOW_PREFS_KEY, JSON.stringify(prefs));
+      } catch {
+        // Ignore storage write error during one-time migration
+      }
+    }
+    return prefs;
   } catch {
     return { ...DEFAULT_SWARM_WORKFLOW_PREFS };
   }
 }
 
-export function syncSwarmWorkflowPrefs(next: Partial<SwarmWorkflowPrefs>): SwarmWorkflowPrefs {
-  const merged: SwarmWorkflowPrefs = { ...readSwarmWorkflowPrefs(), ...next };
-  if (Platform.OS === "web" && typeof window !== "undefined") {
+export function readSwarmSidebarPrefs(winOverride?: Window | null): SwarmSidebarPrefs {
+  const prefs = readSwarmWorkflowPrefs(winOverride);
+  return {
+    density: prefs.sidebarDensity,
+    hideInactiveFinished: prefs.sidebarHideInactiveFinished,
+    hideSystemRoleWorkers: prefs.sidebarHideSystemRoleWorkers,
+  };
+}
+
+export function resetSwarmSidebarPrefs(winOverride?: Window | null): SwarmWorkflowPrefs {
+  return syncSwarmWorkflowPrefs(
+    {
+      sidebarDensity: DEFAULT_SWARM_SIDEBAR_PREFS.density,
+      sidebarHideInactiveFinished: DEFAULT_SWARM_SIDEBAR_PREFS.hideInactiveFinished,
+      sidebarHideSystemRoleWorkers: DEFAULT_SWARM_SIDEBAR_PREFS.hideSystemRoleWorkers,
+    },
+    winOverride,
+  );
+}
+
+export function syncSwarmWorkflowPrefs(
+  next: Partial<SwarmWorkflowPrefs>,
+  winOverride?: Window | null,
+): SwarmWorkflowPrefs {
+  const merged: SwarmWorkflowPrefs = {
+    ...readSwarmWorkflowPrefs(winOverride),
+    ...next,
+    autoOpenPolicyVersion: SWARM_AUTO_OPEN_POLICY_VERSION,
+    schemaVersion: SWARM_SIDEBAR_SCHEMA_VERSION,
+  };
+  const w = resolveExplicitWebWindow<Window>(winOverride);
+  if (w?.localStorage && (winOverride !== undefined || Platform.OS === "web")) {
     try {
-      window.localStorage?.setItem(SWARM_WORKFLOW_PREFS_KEY, JSON.stringify(merged));
-      window.dispatchEvent(new CustomEvent(SWARM_WORKFLOW_STATE_EVENT, { detail: merged }));
+      w.localStorage.setItem(SWARM_WORKFLOW_PREFS_KEY, JSON.stringify(merged));
+      w.dispatchEvent(new CustomEvent(SWARM_WORKFLOW_STATE_EVENT, { detail: merged }));
     } catch {
       // ignore
     }
@@ -125,8 +230,32 @@ export function syncSwarmWorkflowPrefs(next: Partial<SwarmWorkflowPrefs>): Swarm
   return merged;
 }
 
-export function consumePendingSwarmOpenRequest(): SwarmOpenRequest | null {
+export function recordSwarmScopeGuardEvent(
+  kind: "blockedCrossThreadFallback" | "autoHealedScope",
+  detail: string,
+): void {
+  if (kind === "blockedCrossThreadFallback") {
+    runtimeState.blockedCrossThreadFallbacks += 1;
+    pushReceipt("scope-guard-blocked-fallback", detail, true);
+  } else {
+    runtimeState.autoHealedScopes += 1;
+    pushReceipt("scope-guard-auto-healed", detail, true);
+  }
+}
+
+export function consumePendingSwarmOpenRequest(targetWorkspaceId?: string | null): SwarmOpenRequest | null {
   const req = runtimeState.pendingRequest;
+  if (!req) return null;
+  if (req.createdAtMs && Date.now() - req.createdAtMs > PENDING_SWARM_REQUEST_TTL_MS) {
+    runtimeState.pendingRequest = null;
+    return null;
+  }
+  const reqWsKey = normalizeSwarmWorkspaceKey(req.workspaceId);
+  const targetWsKey = normalizeSwarmWorkspaceKey(targetWorkspaceId);
+  // Never let a background workspace deck steal and destroy another workspace's open request.
+  if (reqWsKey && targetWsKey && reqWsKey !== targetWsKey) {
+    return null;
+  }
   runtimeState.pendingRequest = null;
   return req;
 }
@@ -161,18 +290,23 @@ export function notifyWorkspaceSwarmPresence(presence: WorkspaceSwarmPresence): 
 function readAutoOpenedSwarmIds(): Set<string> {
   const set = new Set<string>(autoOpenedSwarmIdsMemory);
   if (Platform.OS === "web" && typeof window !== "undefined") {
-    try {
-      const raw = window.sessionStorage?.getItem(SWARM_AUTO_OPENED_SESSION_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as unknown;
-        if (Array.isArray(parsed)) {
-          for (const id of parsed) {
-            if (typeof id === "string" && id) set.add(id);
+    for (const [storage, key] of [
+      [window.localStorage, SWARM_AUTO_OPENED_LOCAL_KEY],
+      [window.sessionStorage, SWARM_AUTO_OPENED_SESSION_KEY],
+    ] as const) {
+      try {
+        const raw = storage?.getItem(key);
+        if (raw) {
+          const parsed = JSON.parse(raw) as unknown;
+          if (Array.isArray(parsed)) {
+            for (const id of parsed) {
+              if (typeof id === "string" && id) set.add(id);
+            }
           }
         }
+      } catch {
+        // ignore storage errors
       }
-    } catch {
-      // ignore storage errors
     }
   }
   return set;
@@ -181,9 +315,15 @@ function readAutoOpenedSwarmIds(): Set<string> {
 function markSwarmAutoOpened(swarmId: string): void {
   autoOpenedSwarmIdsMemory.add(swarmId);
   if (Platform.OS === "web" && typeof window !== "undefined") {
+    const merged = Array.from(readAutoOpenedSwarmIds()).slice(-100);
+    const serialized = JSON.stringify(merged);
     try {
-      const merged = Array.from(readAutoOpenedSwarmIds()).slice(-40);
-      window.sessionStorage?.setItem(SWARM_AUTO_OPENED_SESSION_KEY, JSON.stringify(merged));
+      window.localStorage?.setItem(SWARM_AUTO_OPENED_LOCAL_KEY, serialized);
+    } catch {
+      // ignore storage errors
+    }
+    try {
+      window.sessionStorage?.setItem(SWARM_AUTO_OPENED_SESSION_KEY, serialized);
     } catch {
       // ignore storage errors
     }
@@ -194,33 +334,53 @@ export function maybeAutoOpenSwarmPanelForActiveRun(input: {
   swarmId: string;
   workspaceId?: string | null;
   conversationId?: string;
+  action?: string | null;
   activeCount: number;
+  memberCount?: number;
   isLiveStreaming?: boolean;
 }): boolean {
   const sid = String(input.swarmId ?? "").trim();
-  if (!sid) return false;
   const prefs = readSwarmWorkflowPrefs();
-  if (!prefs.enableNativeSwarmBridge || !prefs.autoOpenSwarmTabOnStart) return false;
-  if (!input.isLiveStreaming && input.activeCount <= 0) return false;
   const opened = readAutoOpenedSwarmIds();
-  if (opened.has(sid)) return false;
-  // Never steal view if a visible Swarm panel is already open in the active workspace deck.
-  if (Platform.OS === "web" && typeof document !== "undefined") {
+  let hasVisiblePanel = false;
+  let activeWorkspaceId: string | null = null;
+  if (Platform.OS === "web" && typeof document !== "undefined" && typeof window !== "undefined") {
     const panels = Array.from(
       document.querySelectorAll<HTMLElement>('[data-testid="paseo-swarm-workspace-panel"]'),
     );
-    const hasVisiblePanel = panels.some((el) => {
+    hasVisiblePanel = panels.some((el) => {
       const rect = el.getBoundingClientRect();
       return rect.width > 80 && rect.height > 80;
     });
-    if (hasVisiblePanel) {
-      markSwarmAutoOpened(sid);
-      return false;
-    }
+    activeWorkspaceId = extractCurrentWorkspaceAndAgent(document, window).workspaceId;
   }
+
+  const decision = shouldAutoOpenSwarmPanel({
+    enableNativeSwarmBridge: prefs.enableNativeSwarmBridge,
+    autoOpenSwarmTabOnStart: prefs.autoOpenSwarmTabOnStart,
+    swarmId: sid,
+    workspaceId: input.workspaceId,
+    activeWorkspaceId,
+    action: input.action,
+    isLiveStreaming: input.isLiveStreaming,
+    memberCount: input.memberCount,
+    alreadyAutoOpened: Boolean(sid && opened.has(sid)),
+    hasVisibleSwarmPanel: hasVisiblePanel,
+  });
+
+  if (!decision.allow) {
+    if (decision.reason === "panel-already-visible" && sid) {
+      markSwarmAutoOpened(sid);
+    }
+    if (decision.reason !== "already-opened" && decision.reason !== "panel-already-visible") {
+      runtimeState.blockedAutoOpens += 1;
+    }
+    return false;
+  }
+
   markSwarmAutoOpened(sid);
   runtimeState.autoOpenedSwarmPanels += 1;
-  pushReceipt("auto-open-swarm-tab", sid, true);
+  pushReceipt("auto-open-swarm-tab", `${sid.slice(0, 8)} (${input.action ?? "live"})`, true);
   requestOpenSwarmWorkspacePanel({
     tab: "swarm",
     conversationId: input.conversationId ?? sid,
@@ -235,6 +395,7 @@ export function requestOpenSwarmWorkspacePanel(req?: SwarmOpenRequest): void {
     conversationId: req?.conversationId,
     swarmTab: req?.swarmTab,
     workspaceId: req?.workspaceId,
+    createdAtMs: Date.now(),
   };
   runtimeState.pendingRequest = normalized;
   for (const fn of requestListeners) {
@@ -289,7 +450,7 @@ export function openSwarmMemberConversationInPaseo(
   pushReceipt("open-member-conversation", cid, true);
   if (Platform.OS !== "web" || typeof document === "undefined" || typeof window === "undefined") return false;
   const refNode = resolveSessionReference(cid);
-  if (refNode && !(refNode as { externalSource?: unknown }).externalSource && refNode.workspaceId) {
+  if (refNode && !refNode.externalSource && refNode.workspaceId) {
     navigateToLineageNode(refNode, document, window);
     return true;
   }
@@ -359,7 +520,7 @@ export function mountSwarmBoardIframe(options: MountSwarmBoardIframeOptions): ()
       if (uri) {
         const cleanPath = uri.startsWith("file://") ? decodeURIComponent(uri.slice(7)) : uri;
         pushReceipt("open-aux-file", cleanPath, true);
-        openFileCallback?.(cleanPath);
+        void openResolvedFileInPaseoWorkspace(cleanPath);
       }
     }
   };
@@ -508,65 +669,104 @@ export function getSwarmWorkflowClientStatus() {
     openedMemberConversations: runtimeState.openedMemberConversations,
     openedMemberNativeTabs: runtimeState.openedMemberNativeTabs,
     autoOpenedSwarmPanels: runtimeState.autoOpenedSwarmPanels,
+    blockedAutoOpens: runtimeState.blockedAutoOpens,
+    blockedCrossThreadFallbacks: runtimeState.blockedCrossThreadFallbacks,
+    autoHealedScopes: runtimeState.autoHealedScopes,
     receipts: [...runtimeState.receipts],
   };
 }
 
-let openFileCallback: ((filePath: string) => void) | null = null;
-
 export function installSwarmWorkflowDesktopBridge(options: {
   onOpenSwarmPanel: (req?: SwarmOpenRequest) => void;
-  onOpenFile?: (filePath: string) => void;
 }): () => void {
   openPanelCallback = options.onOpenSwarmPanel;
-  openFileCallback = options.onOpenFile ?? null;
   if (Platform.OS !== "web" || typeof document === "undefined" || typeof window === "undefined") {
     return () => {
       if (openPanelCallback === options.onOpenSwarmPanel) openPanelCallback = null;
-      if (openFileCallback === (options.onOpenFile ?? null)) openFileCallback = null;
     };
   }
 
   runtimeState.installed = true;
 
-  const onDocumentClickCapture = (ev: MouseEvent) => {
-    const target = ev.target as HTMLElement | null;
-    if (!target || typeof target.closest !== "function") return;
-    const anchor = target.closest<HTMLAnchorElement>('a[href^="sidecar://"]');
-    if (!anchor) return;
-    const href = anchor.getAttribute("href") ?? "";
-    if (!isSwarmSidecarUrl(href)) return;
-    if (!readSwarmWorkflowPrefs().interceptSidecarLinks) return;
-    ev.preventDefault();
-    ev.stopPropagation();
-    handleSwarmSidecarExternalUrl(href);
-  };
-
-  const onDocumentKeyDownCapture = (ev: KeyboardEvent) => {
-    if (ev.key !== "Enter" || ev.shiftKey || ev.altKey || ev.isComposing) return;
-    if (!readSwarmWorkflowPrefs().interceptSwarmBoardCommand) return;
-    const target = ev.target as HTMLTextAreaElement | null;
-    if (!target || target.tagName !== "TEXTAREA") return;
-    if (!target.hasAttribute("data-composer-input")) return;
-    const val = String(target.value ?? "");
-    if (!isBareSwarmBoardCommand(val)) return;
-    ev.preventDefault();
-    ev.stopPropagation();
+  const tryInterceptBareSwarmBoard = (
+    textarea: HTMLTextAreaElement,
+    trigger: "enter" | "send-click",
+  ): boolean => {
+    if (!readSwarmWorkflowPrefs().interceptSwarmBoardCommand) return false;
+    const val = String(textarea.value ?? "");
+    if (!isBareSwarmBoardCommand(val)) return false;
     // Clear composer value cleanly via native setter so React controlled input updates.
     try {
       const setter = Object.getOwnPropertyDescriptor(
         window.HTMLTextAreaElement.prototype,
         "value",
       )?.set;
-      if (setter) setter.call(target, "");
-      else target.value = "";
-      target.dispatchEvent(new Event("input", { bubbles: true }));
+      if (setter) setter.call(textarea, "");
+      else textarea.value = "";
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
     } catch {
       // ignore
     }
+    const wsId = extractCurrentWorkspaceAndAgent(document, window).workspaceId ?? undefined;
     runtimeState.interceptedBoardCommands += 1;
-    pushReceipt("bare-swarm-board-command", val.trim(), true);
-    requestOpenSwarmWorkspacePanel({ tab: "swarm" });
+    pushReceipt(`bare-swarm-board-${trigger}`, val.trim(), true);
+    requestOpenSwarmWorkspacePanel({ tab: "swarm", workspaceId: wsId });
+    return true;
+  };
+
+  const isComposerSendButton = (el: HTMLElement): boolean => {
+    const btn = el.closest<HTMLElement>('button,[role="button"]');
+    if (!btn) return false;
+    const testId = (btn.getAttribute("data-testid") ?? "").toLowerCase();
+    const aria = (btn.getAttribute("aria-label") ?? "").toLowerCase();
+    const title = (btn.getAttribute("title") ?? "").toLowerCase();
+    const typeAttr = (btn.getAttribute("type") ?? "").toLowerCase();
+    return (
+      typeAttr === "submit" ||
+      testId.includes("composer-send") ||
+      testId.includes("send-button") ||
+      testId === "send" ||
+      aria === "send" ||
+      aria.includes("send message") ||
+      aria.includes("发送") ||
+      title === "send" ||
+      title.includes("发送")
+    );
+  };
+
+  const onDocumentClickCapture = (ev: MouseEvent) => {
+    const target = ev.target as HTMLElement | null;
+    if (!target || typeof target.closest !== "function") return;
+    const anchor = target.closest<HTMLAnchorElement>('a[href^="sidecar://"]');
+    if (anchor) {
+      const href = anchor.getAttribute("href") ?? "";
+      if (!isSwarmSidecarUrl(href)) return;
+      if (!readSwarmWorkflowPrefs().interceptSidecarLinks) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      handleSwarmSidecarExternalUrl(href);
+      return;
+    }
+    if (isComposerSendButton(target)) {
+      const composer =
+        target.closest("form")?.querySelector<HTMLTextAreaElement>("textarea[data-composer-input]") ??
+        document.querySelector<HTMLTextAreaElement>("textarea[data-composer-input]");
+      if (composer && tryInterceptBareSwarmBoard(composer, "send-click")) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+    }
+  };
+
+  const onDocumentKeyDownCapture = (ev: KeyboardEvent) => {
+    if (ev.key !== "Enter" || ev.shiftKey || ev.altKey || ev.isComposing) return;
+    const target = ev.target as HTMLTextAreaElement | null;
+    if (!target || target.tagName !== "TEXTAREA") return;
+    if (!target.hasAttribute("data-composer-input")) return;
+    if (tryInterceptBareSwarmBoard(target, "enter")) {
+      ev.preventDefault();
+      ev.stopPropagation();
+    }
   };
 
   document.addEventListener("click", onDocumentClickCapture, true);
@@ -582,7 +782,6 @@ export function installSwarmWorkflowDesktopBridge(options: {
     document.removeEventListener("click", onDocumentClickCapture, true);
     document.removeEventListener("keydown", onDocumentKeyDownCapture, true);
     if (openPanelCallback === options.onOpenSwarmPanel) openPanelCallback = null;
-    if (openFileCallback === (options.onOpenFile ?? null)) openFileCallback = null;
     runtimeState.installed = false;
   };
 }

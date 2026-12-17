@@ -1,0 +1,52 @@
+id: ts-no-schedule-runs-unbounded-transcript-read
+language: typescript
+severity: error
+files:
+  - "server/schedule-runs-handlers.ts"
+message: "Never read full Antigravity transcript files with unbounded `fs.readFile(transcriptPath, ...)` in `schedule-runs-handlers.ts`. Use bounded `readTranscriptTailChunk` from `server/agent-history-handlers.ts` to avoid OOM/latency spikes on multi-MB transcripts."
+rule:
+  pattern: fs.readFile(transcriptPath, $$$)
+---
+id: ts-no-schedule-runs-bare-workspace-route
+language: typescript
+severity: error
+files:
+  - "client/schedule-runs-web.ts"
+message: "Never construct bare `/workspace/${...}` paths in `client/schedule-runs-web.ts` (triggers Expo Router Unmatched Route). Use `buildHostWorkspacePathname(serverId, workspaceId)` from `shared/schedule-filter.ts` or `navigateToPaseoWorkspace`."
+rule:
+  kind: template_string
+  regex: "^`/workspace/\\$\\{"
+  not:
+    inside:
+      any:
+        - pattern: $OBJ.endsWith($$$)
+        - pattern: $OBJ.includes($$$)
+      stopBy: end
+---
+id: ts-no-schedule-runs-duplicate-stub-bubble
+language: typescript
+severity: error
+files:
+  - "client/schedule-runs-web.ts"
+message: "Never fabricate a fallback `role: \"assistant\"` timeline bubble repeating `res.output || run.output` when `timelineEntries` is empty (duplicates `outBox` on hollow cadence stubs). Render structured `artifactReport` / `artifactFiles` via `cadence-run-enrichment.ts` and gate `outBox` with `isOutputAlreadyInTranscript` from `shared/schedule-filter.ts`."
+rule:
+  kind: object
+  all:
+    - has:
+        kind: pair
+        all:
+          - has:
+              field: key
+              regex: "^role$"
+          - has:
+              field: value
+              regex: "^[\"']assistant[\"']$"
+    - has:
+        kind: pair
+        all:
+          - has:
+              field: key
+              regex: "^text$"
+          - has:
+              field: value
+              regex: "(res\\.output.*run\\.output|run\\.output.*\\(No output\\))"

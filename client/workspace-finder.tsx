@@ -32,6 +32,8 @@ import {
   syncQuickJumpPreferences,
   syncSidebarDropPreferences,
 } from "./web";
+import { classifyMediaExtension } from "../shared/media-player-contracts";
+import { openResolvedFileInPaseoWorkspace } from "./markdown-link-web";
 
 interface SharedFinderBrowserProps {
   workspaceId: string;
@@ -67,6 +69,12 @@ function FinderBrowserView({
           settingsState.values.enableInlineDoubleClickRename,
         enableQuickRenameAndLabelShortcuts:
           settingsState.values.enableQuickRenameAndLabelShortcuts,
+        inlineRenameShortcutPreset:
+          settingsState.values.inlineRenameShortcutPreset ?? "alt_r",
+        inlineRenameCustomShortcut:
+          settingsState.values.inlineRenameCustomShortcut ?? "Alt+R",
+        inlineRenameKeepF2:
+          settingsState.values.inlineRenameKeepF2 ?? true,
         enableLabelNumberShortcuts:
           settingsState.values.enableLabelNumberShortcuts ?? true,
         labelNumberShortcutMode:
@@ -101,7 +109,7 @@ function FinderBrowserView({
   const maxLimit =
     settingsState.status === "ready" ? settingsState.values.maxRecentFiles : 24;
 
-  const [onlyImages, setOnlyImages] = useState(true);
+  const [mediaFilter, setMediaFilter] = useState<"images" | "audio" | "video" | "all">("images");
   const [searchQuery, setSearchQuery] = useState("");
   const [manualPath, setManualPath] = useState("");
   const [folderImportPath, setFolderImportPath] = useState("");
@@ -189,7 +197,7 @@ function FinderBrowserView({
       "finder.listWorkspaceMedia",
       workspaceId,
       workspace?.directory,
-      onlyImages,
+      mediaFilter,
       searchQuery,
       maxLimit,
     ],
@@ -197,7 +205,8 @@ function FinderBrowserView({
       listMedia({
         workspaceId,
         workspaceRoot: workspace?.directory ?? undefined,
-        onlyImages,
+        onlyImages: mediaFilter === "images",
+        mediaFilter,
         query: searchQuery,
         limit: maxLimit,
       }),
@@ -415,6 +424,7 @@ function FinderBrowserView({
             onPress={() => {
               onClosePopover?.();
               void openQuickWorkspaceSwitcherModal({
+                enableClientCache: true,
                 defaultJumpMode:
                   settingsState.status === "ready"
                     ? settingsState.values.quickJumpDefaultAction
@@ -687,17 +697,39 @@ function FinderBrowserView({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("browser.imagesOnly")}
-            onPress={() => setOnlyImages(true)}
-            style={onlyImages ? styles.activeChip : styles.inactiveChip}
+            testID="paseo-finder-filter-images"
+            onPress={() => setMediaFilter("images")}
+            style={mediaFilter === "images" ? styles.activeChip : styles.inactiveChip}
           >
             <Icon name="Image" size={12} color={theme.colors.foreground} />
             <Text style={styles.btnText}>{t("browser.imagesOnly")}</Text>
           </Pressable>
           <Pressable
             accessibilityRole="button"
+            accessibilityLabel={t("browser.audioOnly")}
+            testID="paseo-finder-filter-audio"
+            onPress={() => setMediaFilter("audio")}
+            style={mediaFilter === "audio" ? styles.activeChip : styles.inactiveChip}
+          >
+            <Icon name="Music" size={12} color={theme.colors.foreground} />
+            <Text style={styles.btnText}>{t("browser.audioOnly")}</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("browser.videoOnly")}
+            testID="paseo-finder-filter-video"
+            onPress={() => setMediaFilter("video")}
+            style={mediaFilter === "video" ? styles.activeChip : styles.inactiveChip}
+          >
+            <Icon name="Film" size={12} color={theme.colors.foreground} />
+            <Text style={styles.btnText}>{t("browser.videoOnly")}</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
             accessibilityLabel={t("browser.allRecentFiles")}
-            onPress={() => setOnlyImages(false)}
-            style={!onlyImages ? styles.activeChip : styles.inactiveChip}
+            testID="paseo-finder-filter-all"
+            onPress={() => setMediaFilter("all")}
+            style={mediaFilter === "all" ? styles.activeChip : styles.inactiveChip}
           >
             <Icon name="FileText" size={12} color={theme.colors.foreground} />
             <Text style={styles.btnText}>{t("browser.allRecentFiles")}</Text>
@@ -734,16 +766,42 @@ function FinderBrowserView({
                   {item.relativePath}
                 </Text>
                 <View style={styles.row}>
+                  {classifyMediaExtension(item.extension) ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`${t("actions.playInTab")} ${item.fileName}`}
+                      testID="paseo-finder-play-item-btn"
+                      onPress={() => {
+                        onClosePopover?.();
+                        openResolvedFileInPaseoWorkspace(item.absolutePath, {
+                          workspaceId,
+                          workspaceRelativePath: item.relativePath,
+                        });
+                      }}
+                      style={styles.accentBtn}
+                    >
+                      <Icon name="Play" size={12} color={theme.colors.accentForeground} />
+                      <Text style={styles.accentBtnText}>{t("actions.playInTab")}</Text>
+                    </Pressable>
+                  ) : null}
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={`${t("actions.revealInFinder")} ${item.fileName}`}
                     onPress={() =>
                       openMutation.mutate({ path: item.absolutePath, target: "finder-reveal" })
                     }
-                    style={styles.accentBtn}
+                    style={classifyMediaExtension(item.extension) ? styles.secondaryBtn : styles.accentBtn}
                   >
-                    <Icon name="FolderOpen" size={12} color={theme.colors.accentForeground} />
-                    <Text style={styles.accentBtnText}>{t("actions.revealInFinder")}</Text>
+                    <Icon
+                      name="FolderOpen"
+                      size={12}
+                      color={classifyMediaExtension(item.extension) ? theme.colors.foreground : theme.colors.accentForeground}
+                    />
+                    <Text
+                      style={classifyMediaExtension(item.extension) ? styles.btnText : styles.accentBtnText}
+                    >
+                      {t("actions.revealInFinder")}
+                    </Text>
                   </Pressable>
 
                   <Pressable

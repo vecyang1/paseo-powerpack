@@ -67,9 +67,9 @@ export class FakeElement {
     }
   }
   querySelector<T = FakeElement>(selector: string): T | null {
+    const roleMatch = /^\[data-role="([^"]+)"\]$/.exec(selector);
     const walk = (el: FakeElement): FakeElement | null => {
-      if (selector === '[data-role="status"]' && el.attributes.get("data-role") === "status") return el;
-      if (selector === '[data-role="check"]' && el.attributes.get("data-role") === "check") return el;
+      if (roleMatch && el.attributes.get("data-role") === roleMatch[1]) return el;
       for (const c of el.children) {
         const hit = walk(c);
         if (hit) return hit;

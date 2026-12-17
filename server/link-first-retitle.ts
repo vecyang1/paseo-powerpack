@@ -21,9 +21,11 @@
 // Tune:  ~/.paseo/file-inspector-finder/link-retitle.json or env
 //        FINDER_LINK_RETITLE=0 | FINDER_RETITLE_BASE_URL | FINDER_RETITLE_MODEL
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { splitPinPrefix } from "../shared/pin-prefix";
+import { getAgentIndex, readJsonFileCached } from "./agent-index-cache";
 
 export interface LinkRetitleConfig {
   enabled: boolean;
@@ -238,6 +240,22 @@ export async function generateTitleViaGateway(
   }
 }
 
+async function loadLinkRetitleConfigAsync(env: NodeJS.ProcessEnv = process.env): Promise<LinkRetitleConfig> {
+  let config: LinkRetitleConfig = { ...DEFAULTS, source: "default" };
+  const parsed = await readJsonFileCached<Partial<LinkRetitleConfig>>(LINK_RETITLE_CONFIG_PATH, {
+    statTtlMs: 2_000,
+  });
+  if (parsed) {
+    config = { ...config, ...pickKnown(parsed), source: "json" };
+  }
+  if (env.FINDER_LINK_RETITLE !== undefined) {
+    config = { ...config, enabled: !["0", "false", "off"].includes(env.FINDER_LINK_RETITLE.toLowerCase()), source: "env" };
+  }
+  if (env.FINDER_RETITLE_BASE_URL) config = { ...config, baseUrl: env.FINDER_RETITLE_BASE_URL, source: "env" };
+  if (env.FINDER_RETITLE_MODEL) config = { ...config, model: env.FINDER_RETITLE_MODEL, source: "env" };
+  return config;
+}
+
 export function readLinkRetitleLedger(limit = 50): LinkRetitleLedgerEntry[] {
   try {
     const lines = fs.readFileSync(LINK_RETITLE_LEDGER_PATH, "utf8").trim().split("\n").filter(Boolean);
@@ -247,10 +265,20 @@ export function readLinkRetitleLedger(limit = 50): LinkRetitleLedgerEntry[] {
   }
 }
 
-function appendLedger(entry: LinkRetitleLedgerEntry) {
+async function readLinkRetitleLedgerAsync(limit = 50): Promise<LinkRetitleLedgerEntry[]> {
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.appendFileSync(LINK_RETITLE_LEDGER_PATH, `${JSON.stringify(entry)}\n`);
+    const raw = await fsp.readFile(LINK_RETITLE_LEDGER_PATH, "utf8");
+    const lines = raw.trim().split("\n").filter(Boolean);
+    return lines.slice(-limit).map((l) => JSON.parse(l) as LinkRetitleLedgerEntry).reverse();
+  } catch {
+    return [];
+  }
+}
+
+async function appendLedgerAsync(entry: LinkRetitleLedgerEntry): Promise<void> {
+  try {
+    await fsp.mkdir(DATA_DIR, { recursive: true });
+    await fsp.appendFile(LINK_RETITLE_LEDGER_PATH, `${JSON.stringify(entry)}\n`);
   } catch {
     // Ledger is best-effort; never break the turn hook.
   }
@@ -260,8 +288,9 @@ function appendLedger(entry: LinkRetitleLedgerEntry) {
 // (answer_too_short after a clarifying question, gateway_error) try again on
 // the next completed turn while the session is still early.
 const TERMINAL_REASONS = new Set(["renamed", "title_already_specific", "session_too_far_along"]);
-function alreadyHandled(agentId: string): boolean {
-  return readLinkRetitleLedger(500).some((e) => e.agentId === agentId && !e.dryRun && TERMINAL_REASONS.has(e.reason));
+async function alreadyHandledAsync(agentId: string): Promise<boolean> {
+  const entries = await readLinkRetitleLedgerAsync(500);
+  return entries.some((e) => e.agentId === agentId && !e.dryRun && TERMINAL_REASONS.has(e.reason));
 }
 
 // --- Daemon access -------------------------------------------------------
@@ -291,13 +320,13 @@ export interface RetitleDeps {
 }
 
 export async function runLinkFirstRetitle(input: RetitleInput, deps: RetitleDeps): Promise<LinkRetitleLedgerEntry> {
-  const config = deps.config ?? loadLinkRetitleConfig();
+  const config = deps.config ?? (await loadLinkRetitleConfigAsync());
   const base = { at: new Date().toISOString(), agentId: input.agentId, workspaceId: input.workspaceId, model: config.model, dryRun: input.dryRun || undefined };
   const skip = (reason: string, from: string | null = null): LinkRetitleLedgerEntry => ({ ...base, from, to: null, ok: false, reason });
 
   if (!config.enabled && !input.force) return skip("disabled");
   if (input.parentAgentId && !input.force) return skip("subagent");
-  if (!input.dryRun && !input.force && alreadyHandled(input.agentId)) return skip("already_handled");
+  if (!input.dryRun && !input.force && (await alreadyHandledAsync(input.agentId))) return skip("already_handled");
 
   const page = await deps.paseo.agents.ref(input.agentId).timeline.refetch({ direction: "tail", limit: 400 });
   const items = page.entries.map((e) => e.item);
@@ -308,8 +337,8 @@ export async function runLinkFirstRetitle(input: RetitleInput, deps: RetitleDeps
   if (!isLinkOnlyPrompt(firstPrompt)) return skip("not_link_only");
   // From here on the session is a link-first one, so every outcome is
   // recorded: the ledger answers "why was this one not renamed?".
-  const logged = (entry: LinkRetitleLedgerEntry) => {
-    if (!input.dryRun) appendLedger(entry);
+  const logged = async (entry: LinkRetitleLedgerEntry) => {
+    if (!input.dryRun) await appendLedgerAsync(entry);
     return entry;
   };
   if (!input.force && !input.backfill && userMessages.length > config.maxUserMessages) return logged(skip("session_too_far_along"));
@@ -344,7 +373,7 @@ export async function runLinkFirstRetitle(input: RetitleInput, deps: RetitleDeps
 
   const res = await deps.rename({ workspaceId, agentId: input.agentId, title, source: "link-first-retitle" });
   const entry: LinkRetitleLedgerEntry = { ...base, workspaceId, from: currentTitle, to: title, ok: res.ok, reason: res.ok ? "renamed" : `rename_failed: ${res.message ?? ""}` };
-  appendLedger(entry);
+  await appendLedgerAsync(entry);
   return entry;
 }
 
@@ -367,36 +396,24 @@ interface AgentRecordLite {
   labels?: Record<string, string>;
 }
 
-function readAgentRecords(root = path.join(os.homedir(), ".paseo", "agents")): AgentRecordLite[] {
-  const out: AgentRecordLite[] = [];
-  let dirs: string[] = [];
-  try {
-    dirs = fs.readdirSync(root);
-  } catch {
-    return out;
-  }
-  for (const dir of dirs) {
-    let files: string[] = [];
-    try {
-      files = fs.readdirSync(path.join(root, dir)).filter((f) => f.endsWith(".json"));
-    } catch {
-      continue;
-    }
-    for (const file of files) {
-      try {
-        out.push(JSON.parse(fs.readFileSync(path.join(root, dir, file), "utf8")) as AgentRecordLite);
-      } catch {
-        // Skip unreadable records.
-      }
-    }
-  }
-  return out;
+async function readAgentRecordsAsync(root = path.join(os.homedir(), ".paseo", "agents")): Promise<AgentRecordLite[]> {
+  const index = await getAgentIndex({ agentsRoot: root });
+  return index.records.map((rec) => ({
+    id: rec.id,
+    workspaceId: rec.workspaceId ?? undefined,
+    title: rec.title,
+    createdAt: rec.createdAt ?? undefined,
+    internal: rec.internal,
+    archivedAt: rec.archivedAt,
+    labels: rec.labels,
+  }));
 }
 
 /** Workspaces whose sidebar title still names a link, paired with their first agent. */
-export async function findBackfillCandidates(paseo: PaseoLike, records: AgentRecordLite[] = readAgentRecords()): Promise<BackfillCandidate[]> {
+export async function findBackfillCandidates(paseo: PaseoLike, records?: AgentRecordLite[]): Promise<BackfillCandidate[]> {
+  const resolvedRecords = records ?? (await readAgentRecordsAsync());
   const firstAgentByWorkspace = new Map<string, AgentRecordLite>();
-  for (const rec of records) {
+  for (const rec of resolvedRecords) {
     if (!rec.workspaceId || rec.internal || rec.labels?.["paseo.parent-agent-id"]) continue;
     const prev = firstAgentByWorkspace.get(rec.workspaceId);
     if (!prev || (rec.createdAt ?? "") < (prev.createdAt ?? "")) firstAgentByWorkspace.set(rec.workspaceId, rec);

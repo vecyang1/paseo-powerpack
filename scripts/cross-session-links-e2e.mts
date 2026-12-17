@@ -21,6 +21,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ensureHarness, resolveHarnessSetup, sleep } from "./paseo-harness.mts";
+import {
+  COMMIT_PILL_V2_ATTR,
+  COMMIT_PILL_V2_TESTID_PREFIX,
+} from "../shared/legacy-coexistence-dom";
 
 const args = process.argv.slice(2);
 const argValue = (flag: string) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
@@ -55,26 +59,26 @@ async function run(page: Page, shots: string): Promise<void> {
   await page.waitForSelector('[data-testid="assistant-message"]', { timeout: 60_000 });
 
   // 1. The other session's hash becomes a pill (first lookup scans repositories: allow 60 s).
-  const pillSel = `[data-testid="paseo-finder-inline-commit-pill-${SHA.slice(0, 7)}"]`;
+  const pillSel = `[data-testid="${COMMIT_PILL_V2_TESTID_PREFIX}${SHA.slice(0, 7)}"]`;
   const appeared = await page.waitForSelector(pillSel, { timeout: 60_000 }).then(() => true, () => false);
   check(`hash ${SHA.slice(0, 7)} became a commit pill`, appeared);
   if (!appeared) {
     await page.screenshot({ path: path.join(shots, "0-no-pill.png") });
     return;
   }
-  const pill = await page.evaluate((sel: string) => {
+  const pill = await page.evaluate(({ sel, pillAttr }: { sel: string; pillAttr: string }) => {
     const el = document.querySelector(sel) as HTMLElement;
     el.scrollIntoView({ block: "center" });
     const after = getComputedStyle(el, "::after").content;
     return {
-      origin: el.getAttribute("data-vec-commit-pill") ?? "",
+      origin: el.getAttribute(pillAttr) ?? "",
       text: el.textContent ?? "",
       after,
       title: el.title,
       cursor: getComputedStyle(el).cursor,
       display: getComputedStyle(el).display,
     };
-  }, pillSel);
+  }, { sel: pillSel, pillAttr: COMMIT_PILL_V2_ATTR });
   console.log(`pill: origin=${pill.origin.slice(0, 8)} after=${pill.after} display=${pill.display}`);
   check("pill names an origin session", /^[0-9a-f-]{36}$/.test(pill.origin));
   if (EXPECT) check(`origin is ${EXPECT}`, pill.origin.startsWith(EXPECT), pill.origin.slice(0, 8));
@@ -87,10 +91,10 @@ async function run(page: Page, shots: string): Promise<void> {
 
   // 2. A hash this session made itself gets hover text, no pill.
   if (OWN) {
-    const own = await page.evaluate((sha: string) => {
+    const own = await page.evaluate(({ sha, pillAttr }: { sha: string; pillAttr: string }) => {
       const el = Array.from(document.querySelectorAll("code")).find((c) => (c.textContent ?? "").trim() === sha);
-      return el ? { pill: el.hasAttribute("data-vec-commit-pill"), title: (el as HTMLElement).title } : null;
-    }, OWN.slice(0, 7));
+      return el ? { pill: el.hasAttribute(pillAttr), title: (el as HTMLElement).title } : null;
+    }, { sha: OWN.slice(0, 7), pillAttr: COMMIT_PILL_V2_ATTR });
     check(`own hash ${OWN.slice(0, 7)} present`, own);
     check("own hash is not a pill", own && !own.pill);
     check("own hash hover says this session made it", own && /this session|本会话/.test(own.title), own?.title.split("\n").pop());
@@ -116,11 +120,11 @@ async function run(page: Page, shots: string): Promise<void> {
   // DOM can render before the route switches, so this checks the pill is undone, not just absent.
   const settled = await page
     .waitForFunction(
-      (sha: string) => {
+      ({ sha, pillAttr }: { sha: string; pillAttr: string }) => {
         const codes = Array.from(document.querySelectorAll("code")).filter((c) => (c.textContent ?? "").trim() === sha);
-        return codes.length > 0 && codes.every((c) => !c.hasAttribute("data-vec-commit-pill") && /this session|本会话/.test((c as HTMLElement).title));
+        return codes.length > 0 && codes.every((c) => !c.hasAttribute(pillAttr) && /this session|本会话/.test((c as HTMLElement).title));
       },
-      SHA.slice(0, 7),
+      { sha: SHA.slice(0, 7), pillAttr: COMMIT_PILL_V2_ATTR },
       { timeout: 15_000 },
     )
     .then(() => true, () => false);

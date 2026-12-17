@@ -1,0 +1,18 @@
+id: ts-no-legacy-sidebar-child-identifiers
+language: typescript
+severity: error
+files:
+  - "client/sidebar-child-sessions-web.ts"
+  - "client/sidebar-main-session-click-web.ts"
+  - "client/model-brand-icon-web.ts"
+message: "Do not write legacy 900c50c sidebar DOM identifiers (`paseo-finder-sidebar-child-sessions-style`, `paseo-finder-sidebar-child-rows`, `paseo-finder-sidebar-child-row`, `paseo-finder-moved-child-brand`, `data-row-key`). Use the v2 constants so an older remote copy calling clear() cannot delete v2 sidebar nodes."
+rule:
+  any:
+    - pattern: $EL.id = $LEGACY_ID
+    - pattern: $EL.setAttribute("data-testid", $LEGACY_TID)
+    - pattern: $EL.setAttribute("data-row-key", $$$)
+constraints:
+  LEGACY_ID:
+    regex: "^[\"']paseo-finder-sidebar-child-sessions-style[\"']$"
+  LEGACY_TID:
+    regex: "^[\"'](paseo-finder-sidebar-child-rows|paseo-finder-sidebar-child-row|paseo-finder-moved-child-brand)[\"']$"

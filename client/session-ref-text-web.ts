@@ -8,14 +8,20 @@
 // Custom Highlight API and clicks are hit-tested against the highlighted ranges' rectangles.
 // Resolution and navigation stay with session-lineage-web.ts (one owner for "which session is
 // this id").
+import { createVisibilityAwareInterval, subscribeDomMutations } from "./dom-observer-bus";
+import { markPluginInjected } from "./dom-overlay-guard";
 import { isChineseLocale } from "./i18n";
 import {
   cleanSessionDisplayTitle,
   extractCurrentWorkspaceAndAgent,
-  navigateToLineageNode,
+  openLineageTarget,
   resolveSessionReference,
 } from "./session-lineage-web";
 import { syncPaseoThemeCssVariables } from "./theme-web";
+import {
+  LEGACY_SESSION_LINEAGE_BAR_TESTID,
+  SESSION_LINEAGE_BAR_TESTID,
+} from "../shared/legacy-coexistence-dom";
 
 type LineageNode = NonNullable<ReturnType<typeof resolveSessionReference>>;
 
@@ -27,7 +33,7 @@ const HOVER_ATTR = "data-paseo-finder-session-ref-hover";
 const LAST_CLICK_ATTR = "data-paseo-finder-session-ref-last-click";
 const MESSAGE_SELECTOR = '[data-testid="assistant-message"], [data-testid="user-message"]';
 const SKIP_ANCESTORS =
-  'code, pre, a, button, [role="button"], textarea, input, [contenteditable="true"], [data-testid="paseo-finder-session-lineage-bar"], [data-testid="message-input-root"]';
+  `code, pre, a, button, [role="button"], textarea, input, [contenteditable="true"], [data-testid="${SESSION_LINEAGE_BAR_TESTID}"], [data-testid="${LEGACY_SESSION_LINEAGE_BAR_TESTID}"], [data-testid="message-input-root"]`;
 /** The session directory fills in without touching the DOM: re-walk everything this often. */
 const FULL_REFRESH_MS = 15_000;
 
@@ -231,6 +237,7 @@ export function installSessionRefText(options: { getLocale?: () => string | null
       el.id = TOOLTIP_ID;
       el.setAttribute("role", "tooltip");
       el.setAttribute("data-testid", "paseo-finder-session-ref-tooltip");
+      markPluginInjected(el);
       doc.body.appendChild(el);
     }
     return el;
@@ -279,30 +286,39 @@ export function installSessionRefText(options: { getLocale?: () => string | null
     ev.preventDefault();
     ev.stopPropagation();
     clearHover();
-    navigateToLineageNode(hit.target, doc, win);
+    openLineageTarget(hit.target, doc, win);
   };
 
-  const observer = new MutationObserver(schedule);
-  observer.observe(doc.body, {
-    childList: true,
-    subtree: true,
-    characterData: true,
-    attributes: true,
-    attributeFilter: ["aria-selected"],
-  });
-  const interval = setInterval(() => {
-    if (doc.visibilityState === "hidden") return;
-    epoch += 1;
-    scan();
-  }, FULL_REFRESH_MS);
+  const domSub = subscribeDomMutations(
+    "session-ref-text",
+    () => {
+      schedule();
+    },
+    {
+      doc,
+      win,
+      characterData: true,
+      attributeFilter: ["aria-selected"],
+      minIntervalMs: 180,
+    },
+  );
+  const refreshInterval = createVisibilityAwareInterval(
+    "session-ref-text:refresh",
+    () => {
+      epoch += 1;
+      scan();
+    },
+    FULL_REFRESH_MS,
+    { doc, win },
+  );
   doc.addEventListener("pointermove", onPointerMove, { passive: true });
   doc.addEventListener("click", onClick, true);
   win.addEventListener("scroll", clearHover, true);
   schedule();
 
   return () => {
-    observer.disconnect();
-    clearInterval(interval);
+    domSub.unsubscribe();
+    refreshInterval.stop();
     if (scanTimer) clearTimeout(scanTimer);
     if (moveFrame) win.cancelAnimationFrame(moveFrame);
     doc.removeEventListener("pointermove", onPointerMove);

@@ -23,6 +23,7 @@ import {
   type CommitOriginEnv,
 } from "../server/commit-origin";
 import {
+  COMMIT_BOUND_ATTR,
   COMMIT_PILL_ATTR,
   commitTokenOf,
   createCommitOriginState,
@@ -30,6 +31,10 @@ import {
   describeCommitPill,
   enhanceCommitOriginPills,
 } from "../client/commit-origin-web";
+import {
+  COMMIT_PILL_V2_DOT_VAR,
+  COMMIT_PILL_V2_TESTID_PREFIX,
+} from "../shared/legacy-coexistence-dom";
 import type { CommitOriginResult } from "../shared/commit-origin-contracts";
 
 const T = Date.parse("2026-11-10T02:33:43Z");
@@ -451,9 +456,9 @@ test("commit origin 12: enhancer decorates other sessions' commits in messages w
   const missing = enhanceCommitOriginPills(state, doc, win, "zh-CN");
   assert.deepEqual(missing, ["8ad30a3"], "only the unresolved hash in a message is looked up");
   assert.equal(other.getAttribute(COMMIT_PILL_ATTR), "aaaa1111-0000-4000-8000-000000000001");
-  assert.equal(other.getAttribute("data-testid"), "paseo-finder-inline-commit-pill-714efcf");
+  assert.equal(other.getAttribute("data-testid"), `${COMMIT_PILL_V2_TESTID_PREFIX}714efcf`);
   assert.equal(other.textContent, "714efcf", "the hash text itself is untouched");
-  assert.ok(other.styleProps.has("--vec-commit-dot"));
+  assert.ok(other.styleProps.has(COMMIT_PILL_V2_DOT_VAR));
   assert.deepEqual(other.listeners, ["click", "keydown"]);
   assert.equal(own.hasAttribute(COMMIT_PILL_ATTR), false, "own commit: no pill");
   assert.match(own.title, /由本会话提交/);
@@ -502,7 +507,7 @@ test("commit origin 13: a reused element follows its current text, binds once, a
   const next = createCommitOriginState();
   next.cache = state.cache;
   enhanceCommitOriginPills(next, doc, win, "en");
-  assert.equal(el.getAttribute("data-vec-commit-bound"), next.instanceId);
+  assert.equal(el.getAttribute(COMMIT_BOUND_ATTR), next.instanceId);
   assert.notEqual(next.instanceId, state.instanceId);
 
   // "No Paseo session made it" may only be true for now: re-ask after the TTL.
@@ -510,4 +515,75 @@ test("commit origin 13: a reused element follows its current text, binds once, a
   el.textContent = "0abcdef";
   assert.deepEqual(enhanceCommitOriginPills(state, doc, win, "en"), ["0abcdef"]);
   assert.equal(el.hasAttribute(COMMIT_PILL_ATTR), false, "while re-asking, the old answer still renders");
+});
+
+test("commit origin 14: remote GitHub URL / CI API blob_href & headSha are classified as reader and never steal authorship", () => {
+  const full = "77ce948294c305104d1e20c607bfd9c645d39fb4";
+  const blobHrefLine = JSON.stringify({
+    created_at: iso(T + 151_000),
+    content: `Command output:\n[{"blob_href":"https://github.com/vecyang1/deal-desk/blob/${full}/.github","annotation_level":"failure","message":"spending limit"}]`,
+  });
+  const headShaLine = JSON.stringify({
+    created_at: iso(T + 120_000),
+    content: `[{"conclusion":"failure","databaseId":45513253100,"headSha":"${full}"}]`,
+  });
+  assert.equal(mentionStrength(blobHrefLine, "77ce948", full, "feat(wave15): polish (#26)"), "reader");
+  assert.equal(mentionStrength(headShaLine, "77ce948", full, "feat(wave15): polish (#26)"), "reader");
+
+  // Even as the sole in-window mention with 0 unreadable sessions, a pure remote reader never wins.
+  assert.equal(
+    pickCommitOrigin(T, [{ agentId: "ci-intake", firstMentionMs: T + 151_000, strength: "reader" }], 0),
+    null,
+  );
+});
+
+test("commit origin 15: PR squash-merge proof attributes GitHub-minted merge commits to the merging session over unrelated CI readers", async () => {
+  const root = sandbox();
+  const work = path.join(root, "work");
+  const repo = path.join(work, "deal-desk");
+  const sha = makeRepo(repo, iso(T), "feat(wave15): humanized creator copy (#26)");
+  git(repo, ["remote", "add", "origin", "https://github.com/vecyang1/deal-desk.git"]);
+  const short = sha.slice(0, 7);
+  const base = { cwd: work, createdAt: iso(T - 3_600_000), lastActivityAt: iso(T + 3_600_000) };
+  const env = writeSandbox(root, [
+    {
+      ...base,
+      id: "9d130a84-0000-4000-8000-000000000001",
+      provider: "antigravity",
+      title: "KOL communication",
+      workspaceId: "wks_kol",
+      lines: [
+        {
+          ms: T + 33_000,
+          text: JSON.stringify({
+            completed_actions: ["pull_request_merged"],
+            pr_state: "MERGED",
+            pr_url: "https://github.com/vecyang1/deal-desk/pull/26",
+            state: "merged_clean",
+          }),
+        },
+      ],
+    },
+    {
+      ...base,
+      id: "45e14ae1-0000-4000-8000-000000000002",
+      provider: "antigravity",
+      title: "Intake CI failure id-photo-studio",
+      workspaceId: "wks_intake",
+      lines: [
+        {
+          ms: T + 151_000,
+          text: `[{"blob_href":"https://github.com/vecyang1/deal-desk/blob/${sha}/.github","annotation_level":"failure"}]`,
+        },
+      ],
+    },
+  ]);
+  fs.mkdirSync(path.join(work, ".git"));
+
+  const resolver = createCommitOriginResolver(env);
+  const { results } = await resolver.resolve([short]);
+  const hit = results[0];
+  assert.equal(hit?.status, "attributed");
+  assert.equal(hit?.origin?.agentId, "9d130a84-0000-4000-8000-000000000001");
+  assert.equal(hit?.evidenceStrength, "proof");
 });

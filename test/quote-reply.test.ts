@@ -5,11 +5,14 @@ import {
   composeQuotedMessage,
   findChatPaneFor,
   formatQuoteBlock,
+  isEditable,
+  isQuotableSelectionAnchor,
   isQuoteReplySendLabel,
   judgeFoldedComposer,
   judgeQuoteSend,
   messageContainsQuote,
   normalizeQuoteText,
+  resolveFileLabel,
   resolveQuoteSessionKey,
   stripQuotedPrefix,
   userBubbleMessageText,
@@ -215,4 +218,165 @@ test("Quote Reply 18: a composer with no chat list of its own resolves to no pan
   const draft = screen(true, false); // new-session screen: composer only
   new FakeEl("app").add(hidden.root, draft.root);
   assert.equal(findChatPaneFor(draft.composer as unknown as Element), null);
+});
+
+test("Quote Reply 19: sidebar markdown Source (.cm-content) and Preview (markdown-preview-frame) are quotable while chat inputs remain blocked", () => {
+  function makeNode(opts: {
+    tag?: string;
+    classes?: string[];
+    attrs?: Record<string, string>;
+    parent?: unknown;
+  }) {
+    const attrs = opts.attrs ?? {};
+    const classes = opts.classes ?? [];
+    const el: any = {
+      nodeType: 1,
+      tagName: (opts.tag ?? "DIV").toUpperCase(),
+      parentElement: opts.parent ?? null,
+      classList: { contains: (c: string) => classes.includes(c) },
+      getAttribute: (k: string) => (k in attrs ? attrs[k] : null),
+      closest(sel: string) {
+        const parts = sel.split(",").map((s) => s.trim()).filter(Boolean);
+        let cur: any = el;
+        while (cur) {
+          for (const p of parts) {
+            if (p.startsWith(".") && cur.classList?.contains(p.slice(1))) return cur;
+            if (p.startsWith("#") && cur.getAttribute("id") === p.slice(1)) return cur;
+            const attrEq = p.match(/^\[([^=\]]+)=['"]([^'"]*)['"]\]$/);
+            if (attrEq && cur.getAttribute(attrEq[1]!) === attrEq[2]!) return cur;
+            const attrStarts = p.match(/^\[([^=\]]+)\^=['"]([^'"]*)['"]\]$/);
+            if (attrStarts && (cur.getAttribute(attrStarts[1]!) ?? "").startsWith(attrStarts[2]!)) return cur;
+            if (/^[a-z]+$/i.test(p) && cur.tagName.toLowerCase() === p.toLowerCase()) return cur;
+          }
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+    };
+    return el;
+  }
+
+  // 1. Sidebar CodeMirror Source mode (.cm-editor > .cm-content[contenteditable="true"] > .cm-line)
+  const filePane = makeNode({ attrs: { "data-testid": "workspace-file-pane" } });
+  const cmEditor = makeNode({ classes: ["cm-editor"], parent: filePane });
+  const cmContent = makeNode({
+    classes: ["cm-content"],
+    attrs: { contenteditable: "true" },
+    parent: cmEditor,
+  });
+  const cmLine = makeNode({ classes: ["cm-line"], parent: cmContent });
+  assert.equal(isEditable(cmLine), false, "CodeMirror Source view must be quotable");
+  assert.equal(isQuotableSelectionAnchor(cmLine), true);
+
+  // 2. Sidebar Markdown Preview mode ([data-testid="markdown-preview-frame"])
+  const mdFrame = makeNode({ attrs: { "data-testid": "markdown-preview-frame" } });
+  const mdPara = makeNode({ tag: "p", parent: mdFrame });
+  assert.equal(isEditable(mdPara), false);
+  assert.equal(isQuotableSelectionAnchor(mdPara), true);
+
+  // 3. Chat composer & arbitrary contenteditable remain non-quotable
+  const composerRoot = makeNode({ attrs: { "data-testid": "message-input-root" } });
+  const composerTa = makeNode({ tag: "textarea", parent: composerRoot });
+  assert.equal(isEditable(composerTa), true);
+  assert.equal(isQuotableSelectionAnchor(composerTa), false);
+
+  const randomEditable = makeNode({ attrs: { contenteditable: "true" } });
+  assert.equal(isEditable(randomEditable), true);
+  assert.equal(isQuotableSelectionAnchor(randomEditable), false);
+});
+
+test("Quote Reply 20: resolveFileLabel reads Paseo split-pane active file tab without crossing into sibling agent pane", () => {
+  class MiniNode {
+    parentElement: MiniNode | null = null;
+    children: MiniNode[] = [];
+    attrs: Record<string, string>;
+    textContent: string;
+    constructor(attrs: Record<string, string> = {}, textContent = "") {
+      this.attrs = attrs;
+      this.textContent = textContent;
+    }
+    add(...kids: MiniNode[]): this {
+      for (const k of kids) {
+        k.parentElement = this;
+        this.children.push(k);
+      }
+      return this;
+    }
+    getAttribute(k: string): string | null {
+      return k in this.attrs ? this.attrs[k]! : null;
+    }
+    matchesSingle(sel: string): boolean {
+      const s = sel.trim();
+      if (s.includes(":not([data-testid^=\"workspace-tab-agent_\"])")) {
+        const base = s.replace(":not([data-testid^=\"workspace-tab-agent_\"])", "");
+        if ((this.attrs["data-testid"] ?? "").startsWith("workspace-tab-agent_")) return false;
+        return this.matchesSingle(base);
+      }
+      const chunks = s.match(/\[[^\]]+\]/g);
+      if (!chunks) return false;
+      return chunks.every((c) => {
+        const starts = /^\[([^=\]]+)\^="([^"]*)"\]$/.exec(c);
+        if (starts) return (this.attrs[starts[1]!] ?? "").startsWith(starts[2]!);
+        const eq = /^\[([^=\]]+)="([^"]*)"\]$/.exec(c);
+        if (eq) return this.attrs[eq[1]!] === eq[2]!;
+        return false;
+      });
+    }
+    closest(sel: string): MiniNode | null {
+      let cur: MiniNode | null = this;
+      while (cur) {
+        if (sel.split(",").some((part) => cur!.matchesSingle(part))) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelectorAll(sel: string): MiniNode[] {
+      const parts = sel.split(",").map((p) => p.trim()).filter(Boolean);
+      const out: MiniNode[] = [];
+      const walk = (n: MiniNode) => {
+        for (const k of n.children) {
+          if (parts.some((p) => k.matchesSingle(p))) out.push(k);
+          walk(k);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel: string): MiniNode | null {
+      return this.querySelectorAll(sel)[0] ?? null;
+    }
+  }
+
+  const root = new MiniNode({ "data-testid": "split-group" });
+  const mainPane = new MiniNode({ "data-testid": "workspace-pane-main" }).add(
+    new MiniNode(
+      { "data-testid": "workspace-tab-agent_abc12345", "aria-selected": "true" },
+      "wrong agent title",
+    ),
+  );
+  const fileTab = new MiniNode(
+    { "data-testid": "workspace-tab-file_docs/architecture.md", "aria-selected": "true" },
+    "architecture.md",
+  );
+  const rightPane = new MiniNode({ "data-testid": "workspace-pane-pane_xyz" });
+  const filePane = new MiniNode({ "data-testid": "workspace-file-pane" });
+  const bar = new MiniNode({ "data-testid": "file-panel-bar" });
+  const previewFrame = new MiniNode({ "data-testid": "markdown-preview-frame" });
+  rightPane.add(fileTab, filePane.add(bar, previewFrame));
+  root.add(mainPane, rightPane);
+
+  assert.equal(resolveFileLabel(previewFrame as unknown as Element), "architecture.md");
+  assert.equal(resolveFileLabel(filePane as unknown as Element), "architecture.md");
+
+  // Also test fallback when wrapper lacks `workspace-pane-*` yet holds both `file-panel-bar` and `workspace-file-pane`
+  const anonWrapper = new MiniNode({ "data-testid": "anon-pane-box" });
+  const fallbackTab = new MiniNode(
+    { "data-testid": "workspace-tab-file_notes/plan.md", "aria-selected": "true" },
+    "",
+  );
+  const innerPane = new MiniNode({ "data-testid": "workspace-file-pane" }).add(
+    new MiniNode({ "data-testid": "file-panel-bar" }),
+  );
+  anonWrapper.add(fallbackTab, innerPane);
+  assert.equal(resolveFileLabel(innerPane as unknown as Element), "plan.md");
 });

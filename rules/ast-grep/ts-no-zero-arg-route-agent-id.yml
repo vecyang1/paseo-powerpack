@@ -1,0 +1,18 @@
+id: ts-no-zero-arg-route-agent-id
+language: typescript
+severity: error
+files:
+  - "client/**/*.ts"
+message: "Do not call extractCurrentRouteAgentId() with zero arguments (it silently returns null). Pass window.location.pathname explicitly or use extractCurrentWorkspaceAndAgent(document, window) from client/session-lineage-web.ts."
+rule:
+  pattern: extractCurrentRouteAgentId()
+---
+id: tsx-no-zero-arg-route-agent-id
+language: tsx
+severity: error
+files:
+  - "client/**/*.tsx"
+  - "index.client.tsx"
+message: "Do not call extractCurrentRouteAgentId() with zero arguments (it silently returns null). Pass window.location.pathname explicitly or use extractCurrentWorkspaceAndAgent(document, window) from client/session-lineage-web.ts."
+rule:
+  pattern: extractCurrentRouteAgentId()

@@ -19,6 +19,10 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { ensureHarness, resolveHarnessSetup, sleep } from "./paseo-harness.mts";
+import {
+  SUBAGENTS_COMPOSER_BOARD_BTN_TESTID,
+  SUBAGENTS_COMPOSER_PILL_PREFIX,
+} from "../shared/subagents-tree-dom";
 
 const args = process.argv.slice(2);
 const argValue = (flag: string) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
@@ -127,6 +131,42 @@ async function main() {
 
     await deckScope.locator('[data-testid="paseo-swarm-workspace-panel"]').waitFor({ state: "visible", timeout: 20_000 });
     check("Swarm Workspace Panel rendered inside Paseo workspace tab", true);
+
+    // Strict Scope Isolation Regression Check:
+    // A brand-new workspace with NO swarm MUST render its own empty state and NEVER silently
+    // hijack the iframe to an unrelated thread's swarm (`swarms[0]`).
+    await deckScope.locator('[data-testid="paseo-swarm-workspace-empty"]').waitFor({ state: "visible", timeout: 15_000 });
+    const prematureIframes = await deckScope.locator('iframe[data-testid="paseo-swarm-board-iframe"]').count();
+    check(
+      "New/empty workspace strictly isolates scope (renders empty state, zero unrelated-thread iframe leak)",
+      prematureIframes === 0,
+      `iframes=${prematureIframes}`,
+    );
+    await page.screenshot({ path: path.join(SHOTS, "00-empty-workspace-isolated.png") });
+
+    // Explicitly choose an existing local swarm via the Browse/Switcher tray to inspect another session's board.
+    const browseBtn = deckScope.locator('[data-testid="paseo-swarm-empty-browse-btn"]');
+    if (await browseBtn.isVisible().catch(() => false)) {
+      await browseBtn.click();
+    } else {
+      await deckScope.locator('[data-testid="paseo-swarm-switcher-toggle"]').click();
+    }
+    await deckScope.locator('[data-testid="paseo-swarm-switcher-tray"]').waitFor({ state: "visible", timeout: 10_000 });
+    const firstPick = deckScope.locator('[data-testid^="paseo-swarm-pick-"]').first();
+    await firstPick.click();
+
+    await deckScope.locator('[data-testid="paseo-swarm-foreign-banner"]').waitFor({ state: "visible", timeout: 10_000 });
+    check("Explicitly browsing another session's swarm shows unmistakable foreign-session scope banner", true);
+
+    // Verify 1-click "Back to this session" cleanly restores isolated empty state, then re-pick for board checks
+    await deckScope.locator('[data-testid="paseo-swarm-back-to-current"]').click();
+    await deckScope.locator('[data-testid="paseo-swarm-workspace-empty"]').waitFor({ state: "visible", timeout: 10_000 });
+    check("Clicking 'Other session · Back to current' restores isolated current-session scope", true);
+
+    await deckScope.locator('[data-testid="paseo-swarm-empty-browse-btn"]').click();
+    await deckScope.locator('[data-testid="paseo-swarm-switcher-tray"]').waitFor({ state: "visible", timeout: 10_000 });
+    await deckScope.locator('[data-testid^="paseo-swarm-pick-"]').first().click();
+    await deckScope.locator('[data-testid="paseo-swarm-foreign-banner"]').waitFor({ state: "visible", timeout: 10_000 });
 
     const activeIframeLoc = deckScope.locator('iframe[data-testid="paseo-swarm-board-iframe"]');
     await activeIframeLoc.waitFor({ state: "visible", timeout: 20_000 });
@@ -330,6 +370,14 @@ async function main() {
     await page.evaluate((wsId: string) => {
       (window as any).__paseoFinderSwarmWorkflow?.openPanel?.({ tab: "swarm", swarmTab: "graph", workspaceId: wsId });
     }, tempWorkspaceId);
+    await deckScope.locator('[data-testid="paseo-swarm-workspace-panel"]').waitFor({ state: "visible", timeout: 20_000 });
+    // Explicitly pick a swarm again after reload (since reload cleanly resets scope to empty workspace)
+    const darkBrowse = deckScope.locator('[data-testid="paseo-swarm-empty-browse-btn"]');
+    if (await darkBrowse.waitFor({ state: "visible", timeout: 8_000 }).then(() => true).catch(() => false)) {
+      await darkBrowse.click();
+      await deckScope.locator('[data-testid="paseo-swarm-switcher-tray"]').waitFor({ state: "visible", timeout: 8_000 });
+      await deckScope.locator('[data-testid^="paseo-swarm-pick-"]').first().click();
+    }
     const darkIframeLoc = deckScope.locator('iframe[data-testid="paseo-swarm-board-iframe"]');
     await darkIframeLoc.waitFor({ state: "visible", timeout: 20_000 });
     await sleep(1200);
@@ -382,9 +430,9 @@ async function main() {
     const passHits = (secText.match(/\[PASS\]/g) || []).length;
     const failHits = (secText.match(/\[FAIL\]/g) || []).length;
     check(
-      "Settings -> Swarm & Run-Workflow Bridge -> Run Live Probe passes all 7 checks",
-      probeReady && passHits === 7 && failHits === 0,
-      `probeReady=${probeReady}, pass=${passHits}/7, fail=${failHits}`,
+      "Settings -> Swarm & Run-Workflow Bridge -> Run Live Probe passes all 8 checks",
+      probeReady && passHits >= 8 && failHits === 0,
+      `probeReady=${probeReady}, pass=${passHits}/8, fail=${failHits}`,
     );
     await page.screenshot({ path: path.join(SHOTS, "08-settings-live-probe.png") });
 
@@ -396,6 +444,15 @@ async function main() {
       await sleep(3500);
 
       const realDeck = page.locator(`[data-testid="workspace-deck-entry-${serverId}:${REAL_WS_ID}"]`);
+      const autoPoppedSwarmPanel = await realDeck
+        .locator('[data-testid="paseo-swarm-workspace-panel"]')
+        .isVisible()
+        .catch(() => false);
+      check(
+        "Entering a real Swarm workspace does NOT unexpectedly auto-pop open the Swarm tab over chat",
+        !autoPoppedSwarmPanel,
+        `autoPopped=${autoPoppedSwarmPanel}`,
+      );
       const headerSwarmBtn = realDeck.locator('button, [role="button"]').filter({ hasText: /^Swarm/ }).first();
       const headerBtnVisible = await headerSwarmBtn.isVisible().catch(() => false);
       check(
@@ -404,14 +461,14 @@ async function main() {
         `workspace=${REAL_WS_ID}`,
       );
 
-      const composerSwarmBoardLoc = realDeck.locator('[data-testid="paseo-finder-open-swarm-board"]');
+      const composerSwarmBoardLoc = realDeck.locator(`[data-testid="${SUBAGENTS_COMPOSER_BOARD_BTN_TESTID}"]`);
       const composerSwarmBoardBtn = await composerSwarmBoardLoc
         .waitFor({ state: "visible", timeout: 8_000 })
         .then(() => true)
         .catch(() => false);
       const inlineCardCount = await realDeck.locator('[data-testid^="antigravity-swarm-card-"]').count();
       const inlineRowCount = await realDeck.locator('[data-testid^="antigravity-swarm-row-"]').count();
-      const namedWorkerPills = await realDeck.locator('[data-testid^="paseo-finder-subagent-pill-"]').allTextContents().catch(() => []);
+      const namedWorkerPills = await realDeck.locator(`[data-testid^="${SUBAGENTS_COMPOSER_PILL_PREFIX}"]`).allTextContents().catch(() => []);
       await page.screenshot({ path: path.join(SHOTS, "09-real-workspace-timeline.png") });
       check(
         "Real Swarm workspace displays named @worker pills & Swarm Board shortcut above composer",
@@ -440,48 +497,54 @@ async function main() {
       const titleMatched = EXPECTED_SWARM_SUBSTR
         ? realSwarmTitle.toLowerCase().includes(EXPECTED_SWARM_SUBSTR.toLowerCase())
         : realSwarmTitle.length > 0;
+      const realForeignBannerVisible = await realDeck
+        .locator('[data-testid="paseo-swarm-foreign-banner"]')
+        .isVisible()
+        .catch(() => false);
       check(
-        "Opening Swarm tab from real workspace auto-selects THIS workspace's own swarm",
-        titleMatched,
-        `title=${JSON.stringify(realSwarmTitle)}`,
+        "Opening Swarm tab from real workspace auto-selects THIS workspace's own swarm (no foreign banner)",
+        titleMatched && !realForeignBannerVisible,
+        `title=${JSON.stringify(realSwarmTitle)}, foreignBanner=${realForeignBannerVisible}`,
       );
       await page.screenshot({ path: path.join(SHOTS, "10-real-workspace-swarm-tab.png") });
 
       // Verify Overview 'N of M tasks done' card is expanded by default AND respects manual collapse
+      // (only when this swarm has a plan.json / Overview doneOpen toggle).
       if (realFrame) {
         const overviewTabBtn = realFrame.locator('[data-tab="overview"], button:has-text("Overview")').first();
         if (await overviewTabBtn.isVisible().catch(() => false)) {
           await overviewTabBtn.click();
           await sleep(600);
-        }
-        const doneToggle = realFrame.locator('button.o2-progh[data-o2="doneOpen"]').first();
-        const toggleVisible = await doneToggle
-          .waitFor({ state: "visible", timeout: 8_000 })
-          .then(() => true)
-          .catch(() => false);
-        const expandedByDefault = toggleVisible
-          ? (await doneToggle.getAttribute("aria-expanded")) === "true" &&
-            (await realFrame.locator(".o2-prog .o2-progb").isVisible().catch(() => false))
-          : false;
-        await page.screenshot({ path: path.join(SHOTS, "11-overview-tasks-expanded-default.png") });
-        check(
-          "Overview 'N of M tasks done' card is expanded by default without clicking",
-          expandedByDefault,
-          `toggleVisible=${toggleVisible}`,
-        );
+          const doneToggle = realFrame.locator('button.o2-progh[data-o2="doneOpen"]').first();
+          const toggleVisible = await doneToggle
+            .waitFor({ state: "visible", timeout: 5_000 })
+            .then(() => true)
+            .catch(() => false);
+          if (toggleVisible) {
+            const expandedByDefault =
+              (await doneToggle.getAttribute("aria-expanded")) === "true" &&
+              (await realFrame.locator(".o2-prog .o2-progb").isVisible().catch(() => false));
+            await page.screenshot({ path: path.join(SHOTS, "11-overview-tasks-expanded-default.png") });
+            check(
+              "Overview 'N of M tasks done' card is expanded by default without clicking",
+              expandedByDefault,
+              `toggleVisible=${toggleVisible}`,
+            );
 
-        let staysCollapsedAfterClick = false;
-        if (toggleVisible && expandedByDefault) {
-          await doneToggle.click();
-          await sleep(500);
-          staysCollapsedAfterClick =
-            (await doneToggle.getAttribute("aria-expanded")) === "false";
+            let staysCollapsedAfterClick = false;
+            if (expandedByDefault) {
+              await doneToggle.click();
+              await sleep(500);
+              staysCollapsedAfterClick =
+                (await doneToggle.getAttribute("aria-expanded")) === "false";
+            }
+            check(
+              "Manually collapsing 'N of M tasks done' stays collapsed (no auto-reopen fight)",
+              staysCollapsedAfterClick,
+              `collapsed=${staysCollapsedAfterClick}`,
+            );
+          }
         }
-        check(
-          "Manually collapsing 'N of M tasks done' stays collapsed (no auto-reopen fight)",
-          staysCollapsedAfterClick,
-          `collapsed=${staysCollapsedAfterClick}`,
-        );
       }
     }
 

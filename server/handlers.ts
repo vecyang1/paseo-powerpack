@@ -26,14 +26,43 @@ import {
   type manageWorkspaceLabelsRpc,
   type openFileTargetRpc,
   type quickJumpWorkspaceRpc,
+  type readMarkdownSourceRpc,
+  type recordActionLogRpc,
   type renameWorkspaceOrAgentRpc,
+  type reorderMarkdownTableRpc,
   scoreProjectJumpQuery,
 } from "../shared/contracts";
 import {
+  ARCHIVE_UNSUPPORTED_ERROR,
+  classifyArchiveWorkspaceResponse,
+  isWorkspaceNotFoundError,
+} from "../shared/shortcut-ownership";
+import {
+  locateTargetMarkdownTable,
+  parseMarkdownTables,
+  reorderMarkdownTableInDocument,
+} from "../shared/table-ast-utils";
+import {
+  applyPinPrefix,
+  assertPinTitleBasePreserved,
   computePinSyncedTitle,
+  detectPinTitleMismatches,
   hasPinPrefix,
   normalizePinPrefix,
+  type PinTitleMismatchWorkspaceInput,
 } from "../shared/pin-prefix";
+import {
+  AUDIO_EXTENSION_SET,
+  MEDIA_EXTENSION_SET,
+  VIDEO_EXTENSION_SET,
+} from "../shared/media-player-contracts";
+import {
+  getAgentIndex,
+  getAgentIndexTelemetry,
+  invalidateAgentIndexCache,
+  normalizeAgentWorkspaceKey,
+  readJsonFileCached,
+} from "./agent-index-cache";
 
 const IMAGE_EXT_SET = new Set<string>(SUPPORTED_IMAGE_EXTENSIONS);
 const IGNORED_DIRS = new Set([
@@ -43,12 +72,131 @@ const IGNORED_DIRS = new Set([
   "dist",
   "build",
   ".turbo",
+  ".expo",
   ".venv",
   "venv",
   "__pycache__",
   ".cache",
   ".DS_Store",
+  "Pods",
+  ".run",
+  ".smart-env",
+  ".vector-index",
+  ".gitnexus",
+  ".obsidian",
+  ".claude",
+  ".agents",
+  ".claudian",
+  "graphify-out",
+  "Library",
 ]);
+
+const WORKSPACE_LIST_CACHE_TTL_MS = 15_000;
+const PROJECT_LIST_CACHE_TTL_MS = 15_000;
+
+type WorkspaceListCacheEntry = {
+  atMs: number;
+  value: { entries: Array<{ id: string; workspaceDirectory?: string | null; [k: string]: unknown }> };
+};
+
+const workspaceListCacheByApi = new WeakMap<object, WorkspaceListCacheEntry>();
+const workspaceListInFlightByApi = new WeakMap<
+  object,
+  Promise<{ entries: Array<{ id: string; workspaceDirectory?: string | null; [k: string]: unknown }> }>
+>();
+
+type ProjectListCacheEntry = {
+  atMs: number;
+  value: { projects?: Array<Record<string, unknown>> };
+};
+
+const projectListCacheByApi = new WeakMap<object, ProjectListCacheEntry>();
+const projectListInFlightByApi = new WeakMap<object, Promise<{ projects?: Array<Record<string, unknown>> }>>();
+
+export function invalidateWorkspaceListCache(context?: PluginHandlerContext): void {
+  const wsApi = context?.paseo?.workspaces as unknown as object | undefined;
+  if (wsApi) {
+    workspaceListCacheByApi.delete(wsApi);
+  }
+  const projApi = context?.paseo?.projects as unknown as object | undefined;
+  if (projApi) {
+    projectListCacheByApi.delete(projApi);
+  }
+  cachedQuickJumpAgentsByWorkspace = null;
+  invalidateAgentIndexCache();
+}
+
+export async function cachedListWorkspaces(
+  context: PluginHandlerContext,
+  options?: { forceRefresh?: boolean },
+): Promise<{ entries: Array<{ id: string; workspaceDirectory?: string | null; [k: string]: unknown }> }> {
+  const wsApi = context?.paseo?.workspaces as unknown as
+    | { list?: () => Promise<{ entries?: Array<Record<string, unknown>> }> }
+    | undefined;
+  if (!wsApi || typeof wsApi.list !== "function") {
+    return { entries: [] };
+  }
+  const forceRefresh = options?.forceRefresh === true;
+  if (!forceRefresh) {
+    const cached = workspaceListCacheByApi.get(wsApi);
+    if (cached && Date.now() - cached.atMs < WORKSPACE_LIST_CACHE_TTL_MS) {
+      return cached.value;
+    }
+    const inflight = workspaceListInFlightByApi.get(wsApi);
+    if (inflight) {
+      return inflight;
+    }
+  }
+  const promise = wsApi
+    .list()
+    .then((res) => {
+      const normalized = {
+        entries: Array.isArray(res?.entries) ? (res.entries as Array<{ id: string; workspaceDirectory?: string | null; [k: string]: unknown }>) : [],
+      };
+      workspaceListCacheByApi.set(wsApi, { atMs: Date.now(), value: normalized });
+      return normalized;
+    })
+    .finally(() => {
+      if (workspaceListInFlightByApi.get(wsApi) === promise) {
+        workspaceListInFlightByApi.delete(wsApi);
+      }
+    });
+  workspaceListInFlightByApi.set(wsApi, promise);
+  return promise;
+}
+
+async function cachedListProjects(
+  context: PluginHandlerContext,
+): Promise<{ projects?: Array<Record<string, unknown>> }> {
+  const projApi = context?.paseo?.projects as unknown as
+    | { list?: () => Promise<{ projects?: Array<Record<string, unknown>> }> }
+    | undefined;
+  if (!projApi || typeof projApi.list !== "function") {
+    return { projects: [] };
+  }
+  const cached = projectListCacheByApi.get(projApi);
+  if (cached && Date.now() - cached.atMs < PROJECT_LIST_CACHE_TTL_MS) {
+    return cached.value;
+  }
+  const inflight = projectListInFlightByApi.get(projApi);
+  if (inflight) {
+    return inflight;
+  }
+  const promise = projApi
+    .list()
+    .then((res) => {
+      const normalized = { projects: Array.isArray(res?.projects) ? res.projects : [] };
+      projectListCacheByApi.set(projApi, { atMs: Date.now(), value: normalized });
+      return normalized;
+    })
+    .finally(() => {
+      if (projectListInFlightByApi.get(projApi) === promise) {
+        projectListInFlightByApi.delete(projApi);
+      }
+    });
+  projectListInFlightByApi.set(projApi, promise);
+  return promise;
+}
 
 const recentActionLogs: ActionLogEntry[] = [];
 
@@ -67,6 +215,23 @@ function recordActionLog(entry: Omit<ActionLogEntry, "id" | "timestampIso">) {
 
 export function getRecentActionLogs(): ActionLogEntry[] {
   return [...recentActionLogs];
+}
+
+export async function handleRecordActionLog(
+  input: RpcInput<typeof recordActionLogRpc>,
+): Promise<RpcOutput<typeof recordActionLogRpc>> {
+  const entry = recordActionLog({
+    target: input.target,
+    resolvedPath: input.resolvedPath,
+    ok: input.ok,
+    durationMs: input.durationMs ?? 0,
+    message: input.message,
+  });
+  return {
+    ok: true,
+    entry,
+    recentActions: getRecentActionLogs().slice(0, 8),
+  };
 }
 
 function formatBytes(bytes: number): string {
@@ -91,23 +256,46 @@ function formatRelativeTime(mtimeMs: number): string {
   return `${diffDays}d ago`;
 }
 
+function decodeUriIfEncoded(raw: string): string {
+  if (!raw || !raw.includes("%")) return raw;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw.replace(/%20/g, " ");
+  }
+}
+
+function unwrapWikiLinkTarget(raw: string): string {
+  const trimmed = raw.trim();
+  const wiki = trimmed.match(/^\[\[([^[\]\r\n]+)\]\]$/);
+  if (!wiki) return trimmed;
+  const inner = wiki[1]!;
+  const pipeIdx = inner.search(/\\?\|/);
+  return (pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner).trim();
+}
+
 function expandHome(rawPath: string): string {
-  const trimmed = rawPath.trim().replace(/^['"`]+|['"`]+$/g, "");
-  if (trimmed.startsWith("file://")) {
+  const unwrapped = unwrapWikiLinkTarget(rawPath)
+    .replace(/^<([\s\S]*)>$/, "$1")
+    .replace(/^['"`]+|['"`]+$/g, "")
+    .trim();
+  if (unwrapped.startsWith("file://")) {
     try {
-      return decodeURIComponent(new URL(trimmed).pathname);
+      const encoded = unwrapped.replace(/\s/g, "%20");
+      return decodeUriIfEncoded(new URL(encoded).pathname);
     } catch {
-      return trimmed.slice("file://".length);
+      return decodeUriIfEncoded(unwrapped.slice("file://".length));
     }
   }
-  if (trimmed === "~") return os.homedir();
-  if (trimmed.startsWith("~/")) return path.join(os.homedir(), trimmed.slice(2));
-  return trimmed;
+  const decoded = decodeUriIfEncoded(unwrapped);
+  if (decoded === "~") return os.homedir();
+  if (decoded.startsWith("~/")) return path.join(os.homedir(), decoded.slice(2));
+  return decoded;
 }
 
 function stripLineSuffix(rawPath: string): string {
   const hashIdx = rawPath.indexOf("#");
-  const withoutHash = hashIdx >= 0 ? rawPath.slice(0, hashIdx) : rawPath;
+  const withoutHash = decodeUriIfEncoded(hashIdx >= 0 ? rawPath.slice(0, hashIdx) : rawPath);
   const match = withoutHash.match(/^(.+?):(\d+)(?::\d+)?(?:-\d+)?$/);
   return match ? match[1] : withoutHash;
 }
@@ -121,38 +309,52 @@ export async function resolveWorkspaceDirectory(
   if (workspaceRoot && workspaceRoot.trim().length > 0) {
     return expandHome(workspaceRoot);
   }
-  if (workspaceId && workspaceId.trim().length > 0) {
+  const cleanWorkspaceId = workspaceId?.trim() || "";
+  if (cleanWorkspaceId) {
     try {
-      const handle = context.paseo.workspaces.ref(workspaceId.trim());
-      if (handle.directory) {
+      const handle = context.paseo.workspaces.ref(cleanWorkspaceId);
+      if (handle?.directory) {
         return expandHome(handle.directory);
       }
-      const current = handle.current() ?? (await handle.refresh());
+      const current = handle?.current?.();
       if (current?.workspaceDirectory) {
         return expandHome(current.workspaceDirectory);
       }
     } catch {
-      // Fallback to listing active workspaces
+      // Fallback to cached listing of workspaces
     }
   }
   try {
-    const list = await context.paseo.workspaces.list();
-    if (workspaceId) {
-      const matched = list.entries.find((w) => w.id === workspaceId);
+    const list = await cachedListWorkspaces(context);
+    if (cleanWorkspaceId) {
+      const matched = list.entries.find((w) => w.id === cleanWorkspaceId);
       if (matched?.workspaceDirectory) return expandHome(matched.workspaceDirectory);
     }
     if (projectName && projectName.trim()) {
       const cleanName = projectName.trim().toLowerCase();
       const matchedProj = list.entries.find((w) => {
         const rawProj = (w as { projectName?: string; name?: string }).projectName ?? w.name;
-        return rawProj && rawProj.toLowerCase() === cleanName && Boolean(w.workspaceDirectory);
+        return typeof rawProj === "string" && rawProj.toLowerCase() === cleanName && Boolean(w.workspaceDirectory);
       });
       if (matchedProj?.workspaceDirectory) return expandHome(matchedProj.workspaceDirectory);
     }
-    const firstWithDir = list.entries.find((w) => Boolean(w.workspaceDirectory));
-    if (firstWithDir?.workspaceDirectory) return expandHome(firstWithDir.workspaceDirectory);
+    if (!cleanWorkspaceId) {
+      const firstWithDir = list.entries.find((w) => Boolean(w.workspaceDirectory));
+      if (firstWithDir?.workspaceDirectory) return expandHome(firstWithDir.workspaceDirectory);
+    }
   } catch {
     // Ignore
+  }
+  if (cleanWorkspaceId) {
+    try {
+      const handle = context.paseo.workspaces.ref(cleanWorkspaceId);
+      const refreshed = await handle?.refresh?.();
+      if (refreshed?.workspaceDirectory) {
+        return expandHome(refreshed.workspaceDirectory);
+      }
+    } catch {
+      // Ignore
+    }
   }
   return os.homedir();
 }
@@ -169,7 +371,7 @@ export async function listAllWorkspaceDirectories(
   };
   if (primaryRoot) pushRoot(primaryRoot);
   try {
-    const list = await context.paseo.workspaces.list();
+    const list = await cachedListWorkspaces(context);
     for (const entry of list.entries) {
       pushRoot(entry.workspaceDirectory);
     }
@@ -196,15 +398,39 @@ export function buildCandidatePaths(
     return candidates;
   }
 
+  const hasExplicitExt = path.extname(cleaned).length > 0;
+
   if (path.isAbsolute(cleaned)) {
     pushUnique(cleaned);
+    if (!hasExplicitExt) {
+      pushUnique(`${cleaned}.md`);
+      pushUnique(`${cleaned}.mdx`);
+    }
   } else {
     pushUnique(path.resolve(workspaceRoot, cleaned));
+    if (!hasExplicitExt) {
+      pushUnique(`${path.resolve(workspaceRoot, cleaned)}.md`);
+      pushUnique(`${path.resolve(workspaceRoot, cleaned)}.mdx`);
+    }
     for (const root of extraRoots) {
       pushUnique(path.resolve(root, cleaned));
+      if (!hasExplicitExt) {
+        pushUnique(`${path.resolve(root, cleaned)}.md`);
+        pushUnique(`${path.resolve(root, cleaned)}.mdx`);
+      }
     }
   }
   return candidates;
+}
+
+const BASENAME_CACHE_TTL_MS = 30_000;
+const MAX_BASENAME_WALK_ENTRIES = 6_000;
+const basenameMatchCache = new Map<string, { atMs: number; value: string | null }>();
+const basenameMatchInFlight = new Map<string, Promise<string | null>>();
+
+export function clearBasenameMatchCache(): void {
+  basenameMatchCache.clear();
+  basenameMatchInFlight.clear();
 }
 
 async function findMatchingFileByBasename(
@@ -212,38 +438,80 @@ async function findMatchingFileByBasename(
   query: string,
   maxDepth = 5,
 ): Promise<string | null> {
-  const targetLower = query.toLowerCase();
-  let exactMatch: string | null = null;
-  let partialMatch: string | null = null;
-
-  async function walk(dir: string, depth: number): Promise<void> {
-    if (depth > maxDepth || exactMatch) return;
-    let entries;
-    try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (exactMatch) return;
-      if (IGNORED_DIRS.has(entry.name)) continue;
-      const fullPath = path.join(dir, entry.name);
-      const nameLower = entry.name.toLowerCase();
-      if (nameLower === targetLower) {
-        exactMatch = fullPath;
-        return;
-      }
-      if (!partialMatch && nameLower.includes(targetLower)) {
-        partialMatch = fullPath;
-      }
-      if (entry.isDirectory()) {
-        await walk(fullPath, depth + 1);
-      }
-    }
+  const normRoot = path.normalize(workspaceRoot).replace(/[\\/]+$/, "") || "/";
+  const homeNorm = path.normalize(os.homedir()).replace(/[\\/]+$/, "");
+  // Never recursively walk "/" or "$HOME" (causes 19s stalls + macOS TCC prompts on protected user folders).
+  if (!workspaceRoot || normRoot === "/" || normRoot === homeNorm) {
+    return null;
   }
 
-  await walk(workspaceRoot, 0);
-  return exactMatch ?? partialMatch;
+  const targetLower = query.toLowerCase();
+  const cacheKey = `${normRoot}::${maxDepth}::${targetLower}`;
+  const now = Date.now();
+  const cached = basenameMatchCache.get(cacheKey);
+  if (cached && now - cached.atMs < BASENAME_CACHE_TTL_MS) {
+    return cached.value;
+  }
+  const inflight = basenameMatchInFlight.get(cacheKey);
+  if (inflight) {
+    return inflight;
+  }
+
+  const walkPromise = (async (): Promise<string | null> => {
+    const hasExt = path.extname(targetLower).length > 0;
+    const targetMdLower = hasExt ? null : `${targetLower}.md`;
+    const targetMdxLower = hasExt ? null : `${targetLower}.mdx`;
+    let exactMatch: string | null = null;
+    let exactMdMatch: string | null = null;
+    let partialMatch: string | null = null;
+    let visitedEntries = 0;
+
+    async function walk(dir: string, depth: number): Promise<void> {
+      if (depth > maxDepth || exactMatch || visitedEntries >= MAX_BASENAME_WALK_ENTRIES) return;
+      let entries;
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (exactMatch || visitedEntries >= MAX_BASENAME_WALK_ENTRIES) return;
+        visitedEntries += 1;
+        if (IGNORED_DIRS.has(entry.name)) continue;
+        const fullPath = path.join(dir, entry.name);
+        const nameLower = entry.name.toLowerCase();
+        if (nameLower === targetLower) {
+          exactMatch = fullPath;
+          return;
+        }
+        if (!exactMdMatch && (nameLower === targetMdLower || nameLower === targetMdxLower)) {
+          exactMdMatch = fullPath;
+        }
+        if (!partialMatch && nameLower.includes(targetLower)) {
+          partialMatch = fullPath;
+        }
+        if (entry.isDirectory()) {
+          await walk(fullPath, depth + 1);
+        }
+      }
+    }
+
+    await walk(normRoot, 0);
+    const result = exactMatch ?? exactMdMatch ?? partialMatch;
+    basenameMatchCache.set(cacheKey, { atMs: Date.now(), value: result });
+    if (basenameMatchCache.size > 512) {
+      const oldest = basenameMatchCache.keys().next().value;
+      if (oldest) basenameMatchCache.delete(oldest);
+    }
+    return result;
+  })().finally(() => {
+    if (basenameMatchInFlight.get(cacheKey) === walkPromise) {
+      basenameMatchInFlight.delete(cacheKey);
+    }
+  });
+
+  basenameMatchInFlight.set(cacheKey, walkPromise);
+  return walkPromise;
 }
 
 async function readImageDimensions(
@@ -568,6 +836,8 @@ export async function handleListWorkspaceMedia(
     input.workspaceRoot,
   );
   const onlyImages = input.onlyImages ?? true;
+  const mediaFilter =
+    input.mediaFilter ?? (onlyImages ? "images" : "all");
   const limit = input.limit ?? 24;
   const queryLower = (input.query ?? "").trim().toLowerCase();
 
@@ -589,7 +859,10 @@ export async function handleListWorkspaceMedia(
         await scanDir(fullPath, depth + 1);
       } else if (d.isFile()) {
         const ext = path.extname(d.name).toLowerCase().replace(/^\./, "");
-        if (onlyImages && !IMAGE_EXT_SET.has(ext)) continue;
+        if (mediaFilter === "images" && !IMAGE_EXT_SET.has(ext)) continue;
+        if (mediaFilter === "audio" && !AUDIO_EXTENSION_SET.has(ext)) continue;
+        if (mediaFilter === "video" && !VIDEO_EXTENSION_SET.has(ext)) continue;
+        if (mediaFilter === "media" && !MEDIA_EXTENSION_SET.has(ext)) continue;
         const relPath = path.relative(workspaceRoot, fullPath);
         if (queryLower && !relPath.toLowerCase().includes(queryLower)) continue;
         try {
@@ -930,12 +1203,28 @@ export async function handleRenameThread(
   } catch (err) {
     const durationMs = Date.now() - startMs;
     const msg = err instanceof Error ? err.message : String(err);
+    const sourceTag = input.source ? ` [${input.source}]` : "";
+    const subject =
+      input.agentId && !workspaceId
+        ? `agent (${input.agentId})`
+        : `workspace (${workspaceId})`;
+    const failMsg = normalizedTitle
+      ? `Failed to rename ${subject} to "${normalizedTitle}"${sourceTag}: ${msg}`
+      : `Failed to clear custom title for ${subject}${sourceTag}: ${msg}`;
+    recordActionLog({
+      target: "workspace-meta",
+      resolvedPath: workspaceId || input.agentId || "",
+      ok: false,
+      durationMs,
+      message: failMsg,
+    });
     return {
       ok: false,
       workspaceId,
       title: normalizedTitle,
       message: msg,
       durationMs,
+      recentActions: getRecentActionLogs().slice(0, 8),
     };
   }
 }
@@ -955,22 +1244,20 @@ export async function handleArchiveWorkspace(
     };
   }
 
-  // Validate that the workspace exists before simulating or performing the archive
-  let workspaceExists = false;
-  try {
-    const list = await context.paseo.workspaces?.list?.();
-    if (list?.entries && Array.isArray(list.entries)) {
-      workspaceExists = list.entries.some((entry: { id?: string }) => entry.id === workspaceId);
-    } else {
-      const ref = context.paseo.workspaces?.ref?.(workspaceId);
-      const desc = ref?.current?.();
-      workspaceExists = Boolean(desc?.id);
-    }
-  } catch {
-    workspaceExists = true;
-  }
-
   if (input.dryRun) {
+    let workspaceExists = false;
+    try {
+      const list = await context.paseo.workspaces?.list?.();
+      if (list?.entries && Array.isArray(list.entries)) {
+        workspaceExists = list.entries.some((entry: { id?: string }) => entry.id === workspaceId);
+      } else {
+        const ref = context.paseo.workspaces?.ref?.(workspaceId);
+        const desc = ref?.current?.();
+        workspaceExists = Boolean(desc?.id);
+      }
+    } catch {
+      workspaceExists = true;
+    }
     if (!workspaceExists) {
       return {
         ok: false,
@@ -990,47 +1277,134 @@ export async function handleArchiveWorkspace(
   try {
     const paseo = context.paseo as {
       daemonClient?: {
-        archiveWorkspace?: (id: string) => Promise<{ archivedAt?: string }>;
+        archiveWorkspace?: (id: string) => Promise<{
+          archivedAt?: string | null;
+          error?: string | null;
+          canceled?: boolean;
+        }>;
       };
       workspaces?: {
+        list?: () => Promise<{ entries?: Array<{ id?: string }> }>;
         ref?: (id: string) => {
-          archive?: () => Promise<{ archivingAt?: string; archivedAt?: string }>;
+          current?: () => { id?: string } | null | undefined;
+          archive?: () => Promise<{
+            archivingAt?: string | null;
+            archivedAt?: string | null;
+            error?: string | null;
+            canceled?: boolean;
+          }>;
         };
-        archive?: (id: string) => Promise<{ archivedAt?: string }>;
+        archive?: (id: string) => Promise<{
+          archivedAt?: string | null;
+          error?: string | null;
+          canceled?: boolean;
+        }>;
       };
     };
 
-    let archivedAt: string | null = null;
+    let hasArchiveApi = false;
+    let rawRes: unknown = null;
     if (paseo.daemonClient?.archiveWorkspace) {
-      const res = await paseo.daemonClient.archiveWorkspace(workspaceId);
-      archivedAt = res?.archivedAt ?? null;
+      hasArchiveApi = true;
+      rawRes = await paseo.daemonClient.archiveWorkspace(workspaceId);
     } else if (paseo.workspaces?.ref) {
       const handle = paseo.workspaces.ref(workspaceId);
       if (handle?.archive) {
-        const res = await handle.archive();
-        archivedAt = res?.archivingAt ?? res?.archivedAt ?? null;
+        hasArchiveApi = true;
+        rawRes = await handle.archive();
       }
     } else if (paseo.workspaces?.archive) {
-      const res = await paseo.workspaces.archive(workspaceId);
-      archivedAt = res?.archivedAt ?? null;
+      hasArchiveApi = true;
+      rawRes = await paseo.workspaces.archive(workspaceId);
     }
 
+    if (!hasArchiveApi) {
+      recordActionLog({
+        target: "workspace-meta",
+        resolvedPath: workspaceId,
+        ok: false,
+        durationMs: 0,
+        message: `Failed to archive workspace ${workspaceId}: ${ARCHIVE_UNSUPPORTED_ERROR}`,
+      });
+      return {
+        ok: false,
+        workspaceId,
+        archivedAt: null,
+        error: ARCHIVE_UNSUPPORTED_ERROR,
+      };
+    }
+
+    // R2 + S1 + S4: Shared classifier handles `{ error, canceled }`, empty responses, and
+    // `"Workspace not found"` prefix without ever consulting partial `workspaces.list()`.
+    const outcome = classifyArchiveWorkspaceResponse(rawRes);
+    if (outcome.status === "canceled") {
+      recordActionLog({
+        target: "workspace-meta",
+        resolvedPath: workspaceId,
+        ok: true,
+        durationMs: 0,
+        message: `Archive canceled for workspace ${workspaceId}`,
+      });
+      return {
+        ok: true,
+        workspaceId,
+        archivedAt: null,
+        canceled: true,
+        message: outcome.message ?? `Archive canceled for workspace ${workspaceId}`,
+      };
+    }
+
+    if (outcome.status === "failed") {
+      recordActionLog({
+        target: "workspace-meta",
+        resolvedPath: workspaceId,
+        ok: false,
+        durationMs: 0,
+        message: `Failed to archive workspace ${workspaceId}: ${outcome.error}`,
+      });
+      return {
+        ok: false,
+        workspaceId,
+        archivedAt: null,
+        error: outcome.error,
+      };
+    }
+
+    const okMsg = outcome.alreadyGone
+      ? `Workspace ${workspaceId} already archived`
+      : `Archived workspace ${workspaceId}`;
     recordActionLog({
       target: "workspace-meta",
       resolvedPath: workspaceId,
       ok: true,
       durationMs: 0,
-      message: `Archived workspace ${workspaceId}`,
+      message: okMsg,
     });
 
     return {
       ok: true,
       workspaceId,
-      archivedAt,
-      message: `Archived workspace ${workspaceId}`,
+      archivedAt: outcome.archivedAt,
+      message: okMsg,
     };
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
+    // S1 + S4: Only errors starting with "Workspace not found" count as already gone.
+    if (isWorkspaceNotFoundError(errorMsg)) {
+      recordActionLog({
+        target: "workspace-meta",
+        resolvedPath: workspaceId,
+        ok: true,
+        durationMs: 0,
+        message: `Workspace ${workspaceId} already archived`,
+      });
+      return {
+        ok: true,
+        workspaceId,
+        archivedAt: null,
+        message: `Workspace ${workspaceId} already archived`,
+      };
+    }
     recordActionLog({
       target: "workspace-meta",
       resolvedPath: workspaceId,
@@ -1041,6 +1415,7 @@ export async function handleArchiveWorkspace(
     return {
       ok: false,
       workspaceId,
+      archivedAt: null,
       error: errorMsg,
     };
   }
@@ -1695,85 +2070,99 @@ interface QuickJumpAgentSummary {
   providerSessionId: string | null;
 }
 
+const QUICK_JUMP_AGENT_HOT_MEMO_TTL_MS = 15_000;
+const MAX_SEARCH_TOKENS_PER_PROJECT = 180;
+
 let cachedQuickJumpAgentsByWorkspace: {
   atMs: number;
   byWorkspaceId: Map<string, QuickJumpAgentSummary[]>;
 } | null = null;
 
+let inflightQuickJumpAgentsLoad: Promise<Map<string, QuickJumpAgentSummary[]>> | null = null;
+
+let quickJumpServerCacheStats = {
+  totalCalls: 0,
+  hotMemoHits: 0,
+  lastRefreshDurationMs: 0,
+  lastFilesRead: 0,
+  lastFileCacheHits: 0,
+  lastBucketSkips: 0,
+  cachedFilesCount: 0,
+};
+
+export function getQuickJumpServerCacheTelemetry() {
+  return { ...quickJumpServerCacheStats };
+}
+
+export function resetQuickJumpServerCacheForTests(): void {
+  cachedQuickJumpAgentsByWorkspace = null;
+  inflightQuickJumpAgentsLoad = null;
+  invalidateAgentIndexCache();
+  quickJumpServerCacheStats = {
+    totalCalls: 0,
+    hotMemoHits: 0,
+    lastRefreshDurationMs: 0,
+    lastFilesRead: 0,
+    lastFileCacheHits: 0,
+    lastBucketSkips: 0,
+    cachedFilesCount: 0,
+  };
+}
+
 async function loadQuickJumpAgentsByWorkspace(): Promise<Map<string, QuickJumpAgentSummary[]>> {
+  quickJumpServerCacheStats.totalCalls += 1;
   const now = Date.now();
-  if (cachedQuickJumpAgentsByWorkspace && now - cachedQuickJumpAgentsByWorkspace.atMs < 5_000) {
+  if (
+    cachedQuickJumpAgentsByWorkspace &&
+    now - cachedQuickJumpAgentsByWorkspace.atMs < QUICK_JUMP_AGENT_HOT_MEMO_TTL_MS
+  ) {
+    quickJumpServerCacheStats.hotMemoHits += 1;
     return cachedQuickJumpAgentsByWorkspace.byWorkspaceId;
   }
-  const byWorkspaceId = new Map<string, QuickJumpAgentSummary[]>();
-  try {
-    const agentsRoot = path.join(os.homedir(), ".paseo", "agents");
-    const buckets = await fs.readdir(agentsRoot, { withFileTypes: true });
-    const filePaths: string[] = [];
-    for (const bucket of buckets) {
-      if (!bucket.isDirectory()) continue;
-      const bPath = path.join(agentsRoot, bucket.name);
-      try {
-        const files = await fs.readdir(bPath);
-        for (const f of files) {
-          if (f.endsWith(".json")) {
-            filePaths.push(path.join(bPath, f));
-          }
-        }
-      } catch {
-        // Skip unreadable bucket
-      }
-    }
-    const CHUNK_SIZE = 32;
-    for (let i = 0; i < filePaths.length; i += CHUNK_SIZE) {
-      const slice = filePaths.slice(i, i + CHUNK_SIZE);
-      const records = await Promise.all(
-        slice.map(async (filePath) => {
-          try {
-            const content = await fs.readFile(filePath, "utf8");
-            return JSON.parse(content) as {
-              id?: string;
-              workspaceId?: string;
-              title?: string | null;
-              archivedAt?: string | null;
-              labels?: Record<string, string>;
-              persistence?: {
-                sessionId?: string | null;
-                metadata?: {
-                  pluginProviderPersistence?: {
-                    data?: { conversationId?: string | null };
-                  };
-                };
-              };
-            };
-          } catch {
-            return null;
-          }
-        }),
-      );
-      for (const rec of records) {
-        if (!rec || !rec.id || !rec.workspaceId || rec.archivedAt) continue;
-        if (rec.labels?.["paseo.internal"] === "true") continue;
-        const aid = rec.id.trim();
-        const wsId = rec.workspaceId.trim();
-        const convId =
-          rec.persistence?.metadata?.pluginProviderPersistence?.data?.conversationId ?? null;
-        const list = byWorkspaceId.get(wsId) ?? [];
-        list.push({
-          agentId: aid,
-          shortId: aid.slice(0, 8),
-          workspaceId: wsId,
-          title: String(rec.title ?? "").trim() || aid.slice(0, 8),
-          providerSessionId: typeof convId === "string" && convId.trim() ? convId.trim() : null,
-        });
-        byWorkspaceId.set(wsId, list);
-      }
-    }
-  } catch {
-    // Ignore if ~/.paseo/agents does not exist
+  if (inflightQuickJumpAgentsLoad) {
+    return inflightQuickJumpAgentsLoad;
   }
-  cachedQuickJumpAgentsByWorkspace = { atMs: now, byWorkspaceId };
-  return byWorkspaceId;
+
+  const refreshPromise = (async (): Promise<Map<string, QuickJumpAgentSummary[]>> => {
+    const t0 = Date.now();
+    const byWorkspaceId = new Map<string, QuickJumpAgentSummary[]>();
+    const snap = await getAgentIndex({ hotMemoTtlMs: QUICK_JUMP_AGENT_HOT_MEMO_TTL_MS });
+
+    for (const rec of snap.activeRecords) {
+      if (!rec.workspaceId) continue;
+      const summary: QuickJumpAgentSummary = {
+        agentId: rec.id,
+        shortId: rec.shortId,
+        workspaceId: rec.workspaceId,
+        title: rec.title || rec.shortId,
+        providerSessionId: rec.conversationId,
+      };
+      const list = byWorkspaceId.get(rec.workspaceId);
+      if (list) {
+        list.push(summary);
+      } else {
+        byWorkspaceId.set(rec.workspaceId, [summary]);
+      }
+    }
+
+    const finishedAt = Date.now();
+    const idxStats = getAgentIndexTelemetry();
+    quickJumpServerCacheStats = {
+      ...quickJumpServerCacheStats,
+      lastRefreshDurationMs: finishedAt - t0,
+      lastFilesRead: idxStats.lastFilesRead,
+      lastFileCacheHits: idxStats.lastFileCacheHits,
+      lastBucketSkips: idxStats.lastBucketSkips,
+      cachedFilesCount: idxStats.cachedFilesCount,
+    };
+    cachedQuickJumpAgentsByWorkspace = { atMs: finishedAt, byWorkspaceId };
+    return byWorkspaceId;
+  })().finally(() => {
+    inflightQuickJumpAgentsLoad = null;
+  });
+
+  inflightQuickJumpAgentsLoad = refreshPromise;
+  return refreshPromise;
 }
 
 export async function handleQuickJumpWorkspace(
@@ -1835,24 +2224,16 @@ export async function handleQuickJumpWorkspace(
   let rawProjects: RawProjectItem[] = [];
   let rawWorkspaces: RawWorkspaceItem[] = [];
 
-  try {
-    if (context.paseo.projects?.list) {
-      const projRes = await context.paseo.projects.list();
-      if (Array.isArray(projRes?.projects)) {
-        rawProjects = projRes.projects as RawProjectItem[];
-      }
-    }
-  } catch {
-    // Fallback to workspace-derived projects
+  const [projSettled, wsSettled, agentsByWorkspaceId] = await Promise.all([
+    cachedListProjects(context).catch(() => null),
+    cachedListWorkspaces(context).catch(() => null),
+    loadQuickJumpAgentsByWorkspace(),
+  ]);
+  if (Array.isArray(projSettled?.projects)) {
+    rawProjects = projSettled.projects as RawProjectItem[];
   }
-
-  try {
-    const wsRes = await context.paseo.workspaces.list();
-    if (Array.isArray(wsRes?.entries)) {
-      rawWorkspaces = wsRes.entries as RawWorkspaceItem[];
-    }
-  } catch {
-    // Ignore
+  if (Array.isArray(wsSettled?.entries)) {
+    rawWorkspaces = wsSettled.entries as RawWorkspaceItem[];
   }
 
   const activeWorkspaces = rawWorkspaces.filter(
@@ -1923,7 +2304,6 @@ export async function handleQuickJumpWorkspace(
     group.workspaces.push(ws);
   }
 
-  const agentsByWorkspaceId = await loadQuickJumpAgentsByWorkspace();
   const allCandidates: ProjectJumpCandidate[] = [];
   let emptyProjects = 0;
   const cleanQueryNeedle = query.trim().replace(/^#/, "").toLowerCase();
@@ -1967,7 +2347,14 @@ export async function handleQuickJumpWorkspace(
     const primaryTitle =
       (primaryWs?.title ?? "").trim() || (primaryWs?.name ?? "").trim() || null;
 
-    const searchTokens: string[] = [];
+    const searchTokenSet = new Set<string>();
+    const addSearchToken = (tok: string | null | undefined) => {
+      const cleaned = (tok ?? "").trim();
+      if (!cleaned) return;
+      if (searchTokenSet.size < MAX_SEARCH_TOKENS_PER_PROJECT) {
+        searchTokenSet.add(cleaned);
+      }
+    };
     let matchedWorkspaceId: string | null = null;
     let matchedAgentId: string | null = null;
     let matchedAgentShortId: string | null = null;
@@ -1975,9 +2362,8 @@ export async function handleQuickJumpWorkspace(
 
     for (const w of sortedWs) {
       if (w.id) {
-        searchTokens.push(w.id);
         const wTitle = (w.title ?? w.name ?? "").trim();
-        if (wTitle) searchTokens.push(wTitle);
+        if (wTitle) addSearchToken(wTitle);
         if (
           cleanQueryNeedle.length >= 4 &&
           !matchedWorkspaceId &&
@@ -1988,9 +2374,10 @@ export async function handleQuickJumpWorkspace(
         }
         const wsAgents = agentsByWorkspaceId.get(w.id) ?? [];
         for (const ag of wsAgents) {
-          searchTokens.push(ag.agentId, ag.shortId, ag.agentId.slice(0, 7), ag.title);
+          addSearchToken(ag.agentId);
+          addSearchToken(ag.title);
           if (ag.providerSessionId) {
-            searchTokens.push(ag.providerSessionId);
+            addSearchToken(ag.providerSessionId);
           }
           if (
             cleanQueryNeedle.length >= 4 &&
@@ -2008,13 +2395,16 @@ export async function handleQuickJumpWorkspace(
       }
     }
 
+    const searchTokens = Array.from(searchTokenSet);
+    const workspaceIds = sortedWs.map((w) => w.id);
+
     const baseScore = scoreProjectJumpQuery(
       {
         projectName: group.projectName,
         projectRootPath: group.projectRootPath,
         shortPath,
         primaryWorkspaceTitle: primaryTitle,
-        workspaceIds: sortedWs.map((w) => w.id),
+        workspaceIds,
         searchTokens,
       },
       query,
@@ -2030,7 +2420,7 @@ export async function handleQuickJumpWorkspace(
       activeWorkspaceCount: sortedWs.length,
       primaryWorkspaceId: primaryWs?.id ?? null,
       primaryWorkspaceTitle: primaryTitle,
-      workspaceIds: sortedWs.map((w) => w.id),
+      workspaceIds,
       searchTokens,
       matchedWorkspaceId,
       matchedAgentId,
@@ -2244,6 +2634,96 @@ export async function handleQuickJumpWorkspace(
   };
 }
 
+interface RawWorkspaceDiskEntry {
+  workspaceId?: string;
+  id?: string;
+  title?: string | null;
+  displayName?: string | null;
+  name?: string | null;
+  pinnedAt?: string | number | null;
+  archivedAt?: string | number | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
+async function loadActiveWorkspacesForPinAudit(
+  context: PluginHandlerContext,
+  options?: {
+    paseoDir?: string;
+    auditWorkspaces?: PinTitleMismatchWorkspaceInput[];
+  },
+): Promise<PinTitleMismatchWorkspaceInput[]> {
+  if (options?.auditWorkspaces) {
+    return options.auditWorkspaces;
+  }
+
+  const paseoDir = options?.paseoDir ?? path.join(os.homedir(), ".paseo");
+  const wsPath = path.join(paseoDir, "projects", "workspaces.json");
+  const agentsRoot = path.join(paseoDir, "agents");
+
+  const [diskRaw, agentIdx] = await Promise.all([
+    readJsonFileCached<RawWorkspaceDiskEntry[]>(wsPath, { statTtlMs: 0 }).catch(() => null),
+    getAgentIndex({ agentsRoot }).catch(() => null),
+  ]);
+
+  const primaryTitleForWorkspace = (wsId: string): string | null => {
+    if (!agentIdx) return null;
+    const normKey = normalizeAgentWorkspaceKey(wsId);
+    const records = agentIdx.byNormalizedWorkspaceId.get(normKey) ?? [];
+    const usable = records
+      .filter((r) => !r.internal && !r.isTitleGenerator && typeof r.title === "string" && r.title.trim())
+      .sort((a, b) => (a.createdAtMs ?? Number.MAX_SAFE_INTEGER) - (b.createdAtMs ?? Number.MAX_SAFE_INTEGER));
+    return usable[0]?.title?.trim() ?? null;
+  };
+
+  if (Array.isArray(diskRaw) && diskRaw.length > 0) {
+    const active: PinTitleMismatchWorkspaceInput[] = [];
+    for (const row of diskRaw) {
+      if (!row || typeof row !== "object" || row.archivedAt) continue;
+      const wsId = stripWorkspaceServerPrefix(row.workspaceId ?? row.id);
+      if (!wsId) continue;
+      const rawTitle =
+        (typeof row.title === "string" && row.title.trim()) ||
+        (typeof row.displayName === "string" && row.displayName.trim() && row.displayName.trim() !== "main"
+          ? row.displayName.trim()
+          : typeof row.name === "string" && row.name.trim() && row.name.trim() !== "main"
+            ? row.name.trim()
+            : "");
+      active.push({
+        workspaceId: wsId,
+        title: rawTitle,
+        pinned: Boolean(row.pinnedAt),
+        createdAt: row.createdAt ?? null,
+        updatedAt: row.updatedAt ?? null,
+        primaryAgentTitle: primaryTitleForWorkspace(wsId),
+      });
+    }
+    return active;
+  }
+
+  const list = await context.paseo.workspaces?.list?.();
+  const entries = Array.isArray(list?.entries) ? list.entries : [];
+  return entries
+    .map((entry) => {
+      const wsId = stripWorkspaceServerPrefix(entry.id);
+      if (!wsId) return null;
+      const rawTitle =
+        (typeof entry.title === "string" && entry.title.trim()) ||
+        (typeof entry.name === "string" && entry.name.trim() && entry.name.trim() !== "main"
+          ? entry.name.trim()
+          : "");
+      return {
+        workspaceId: wsId,
+        title: rawTitle,
+        pinned: Boolean((entry as { pinnedAt?: unknown }).pinnedAt),
+        createdAt: (entry as { createdAt?: string | null }).createdAt ?? null,
+        updatedAt: (entry as { updatedAt?: string | null }).updatedAt ?? null,
+        primaryAgentTitle: primaryTitleForWorkspace(wsId),
+      } satisfies PinTitleMismatchWorkspaceInput;
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+}
+
 export async function handleManagePinPrefix(
   input: RpcInput<typeof managePinPrefixRpc>,
   context: PluginHandlerContext,
@@ -2252,6 +2732,8 @@ export async function handleManagePinPrefix(
       status: string;
       values?: { enablePinTitlePrefix?: boolean; pinTitlePrefix?: string };
     }>;
+    paseoDir?: string;
+    auditWorkspaces?: PinTitleMismatchWorkspaceInput[];
   },
 ): Promise<RpcOutput<typeof managePinPrefixRpc>> {
   const startMs = Date.now();
@@ -2271,12 +2753,163 @@ export async function handleManagePinPrefix(
   const targetWsId = stripWorkspaceServerPrefix(input.workspaceId);
 
   try {
+    if (action === "audit_mismatches" || action === "repair_mismatch") {
+      const activeWorkspaces = await loadActiveWorkspacesForPinAudit(context, options);
+      const allMismatches = detectPinTitleMismatches(activeWorkspaces, prefix);
+      const scopedMismatches = targetWsId
+        ? allMismatches.filter((m) => m.workspaceId === targetWsId)
+        : allMismatches;
+
+      const pinnedActive = activeWorkspaces.filter((w) => w.pinned);
+      const withPrefixCount = pinnedActive.filter((w) => hasPinPrefix(w.title, prefix)).length;
+      const missingPrefixCount = pinnedActive.length - withPrefixCount;
+
+      if (action === "audit_mismatches") {
+        const message =
+          scopedMismatches.length === 0
+            ? `Audit clean: 0 mismatched or duplicated "${prefix.trim()}" workspace titles across ${activeWorkspaces.length} active workspaces`
+            : `Audit found ${scopedMismatches.length} suspect workspace title mismatch(es) across ${activeWorkspaces.length} active workspaces`;
+        return {
+          ok: true,
+          action,
+          prefix,
+          pinnedCount: pinnedActive.length,
+          withPrefixCount,
+          missingPrefixCount,
+          updatedCount: 0,
+          blockedCount: 0,
+          mismatchCount: scopedMismatches.length,
+          repairedCount: 0,
+          items: [],
+          mismatches: scopedMismatches,
+          message,
+          durationMs: Date.now() - startMs,
+        };
+      }
+
+      if (!targetWsId) {
+        return {
+          ok: false,
+          action,
+          prefix,
+          pinnedCount: pinnedActive.length,
+          withPrefixCount,
+          missingPrefixCount,
+          updatedCount: 0,
+          blockedCount: 0,
+          mismatchCount: allMismatches.length,
+          repairedCount: 0,
+          items: [],
+          mismatches: allMismatches,
+          message: "repair_mismatch requires workspaceId",
+          durationMs: Date.now() - startMs,
+        };
+      }
+
+      const targetWs = activeWorkspaces.find((w) => w.workspaceId === targetWsId);
+      const matchedIssue = allMismatches.find((m) => m.workspaceId === targetWsId);
+      if (!targetWs) {
+        return {
+          ok: false,
+          action,
+          prefix,
+          pinnedCount: pinnedActive.length,
+          withPrefixCount,
+          missingPrefixCount,
+          updatedCount: 0,
+          blockedCount: 0,
+          mismatchCount: allMismatches.length,
+          repairedCount: 0,
+          items: [],
+          mismatches: allMismatches,
+          message: `Workspace ${targetWsId} not found in active workspaces`,
+          durationMs: Date.now() - startMs,
+        };
+      }
+
+      const resolvedNextTitle =
+        input.targetTitle !== undefined
+          ? input.targetTitle
+          : matchedIssue
+            ? matchedIssue.suggestedTitle
+            : targetWs.primaryAgentTitle
+              ? targetWs.pinned
+                ? applyPinPrefix(targetWs.primaryAgentTitle, prefix)
+                : targetWs.primaryAgentTitle
+              : null;
+
+      if (input.dryRun) {
+        return {
+          ok: true,
+          action,
+          prefix,
+          pinnedCount: pinnedActive.length,
+          withPrefixCount,
+          missingPrefixCount,
+          updatedCount: 0,
+          blockedCount: 0,
+          mismatchCount: scopedMismatches.length,
+          repairedCount: 0,
+          items: [
+            {
+              workspaceId: targetWsId,
+              title: (targetWs.title ?? "").trim(),
+              pinned: targetWs.pinned,
+              hasPrefix: hasPinPrefix(targetWs.title, prefix),
+              proposedTitle: resolvedNextTitle,
+              updated: false,
+            },
+          ],
+          mismatches: scopedMismatches,
+          message: `Dry-run: would restore ${targetWsId} from "${(targetWs.title ?? "").trim()}" to "${resolvedNextTitle ?? ""}"`,
+          durationMs: Date.now() - startMs,
+        };
+      }
+
+      const ref = context.paseo.workspaces.ref(targetWsId);
+      await ref.setTitle(resolvedNextTitle);
+      recordActionLog({
+        target: "workspace-meta",
+        resolvedPath: targetWsId,
+        ok: true,
+        durationMs: Date.now() - startMs,
+        message: `Repaired mismatched workspace title on ${targetWsId}: "${(targetWs.title ?? "").trim()}" -> "${resolvedNextTitle ?? ""}"`,
+      });
+
+      return {
+        ok: true,
+        action,
+        prefix,
+        pinnedCount: pinnedActive.length,
+        withPrefixCount,
+        missingPrefixCount,
+        updatedCount: 1,
+        blockedCount: 0,
+        mismatchCount: Math.max(0, allMismatches.length - (matchedIssue ? 1 : 0)),
+        repairedCount: 1,
+        items: [
+          {
+            workspaceId: targetWsId,
+            title: (targetWs.title ?? "").trim(),
+            pinned: targetWs.pinned,
+            hasPrefix: hasPinPrefix(resolvedNextTitle, prefix),
+            proposedTitle: resolvedNextTitle,
+            updated: true,
+          },
+        ],
+        mismatches: allMismatches.filter((m) => m.workspaceId !== targetWsId),
+        message: `Restored ${targetWsId} title to "${resolvedNextTitle ?? "(default)"}"`,
+        durationMs: Date.now() - startMs,
+      };
+    }
+
     const list = await context.paseo.workspaces?.list?.();
     const entries = Array.isArray(list?.entries) ? list.entries : [];
     const items: RpcOutput<typeof managePinPrefixRpc>["items"] = [];
     let withPrefixCount = 0;
     let missingPrefixCount = 0;
     let updatedCount = 0;
+    let blockedCount = 0;
 
     for (const entry of entries) {
       const wsId = stripWorkspaceServerPrefix(entry.id);
@@ -2299,17 +2932,29 @@ export async function handleManagePinPrefix(
       const sync = computePinSyncedTitle(rawTitle, pinned, prefix);
       let updated = false;
       if (action === "sync" && !input.dryRun && sync.changed) {
-        const ref = context.paseo.workspaces.ref(wsId);
-        await ref.setTitle(sync.nextTitle);
-        updated = true;
-        updatedCount += 1;
-        recordActionLog({
-          target: "workspace-meta",
-          resolvedPath: wsId,
-          ok: true,
-          durationMs: Date.now() - startMs,
-          message: `Synced pin prefix on ${wsId}: "${rawTitle}" -> "${sync.nextTitle ?? ""}"`,
-        });
+        const invariant = assertPinTitleBasePreserved(rawTitle, sync.nextTitle, pinned, prefix);
+        if (!invariant.ok) {
+          blockedCount += 1;
+          recordActionLog({
+            target: "workspace-meta",
+            resolvedPath: wsId,
+            ok: false,
+            durationMs: Date.now() - startMs,
+            message: `Blocked pin prefix sync on ${wsId} (${invariant.reason}): "${rawTitle}" -> "${sync.nextTitle ?? ""}"`,
+          });
+        } else {
+          const ref = context.paseo.workspaces.ref(wsId);
+          await ref.setTitle(sync.nextTitle);
+          updated = true;
+          updatedCount += 1;
+          recordActionLog({
+            target: "workspace-meta",
+            resolvedPath: wsId,
+            ok: true,
+            durationMs: Date.now() - startMs,
+            message: `Synced pin prefix on ${wsId}: "${rawTitle}" -> "${sync.nextTitle ?? ""}"`,
+          });
+        }
       }
 
       items.push({
@@ -2327,7 +2972,7 @@ export async function handleManagePinPrefix(
       action === "sync"
         ? input.dryRun
           ? `Dry-run: ${missingPrefixCount} pinned session(s) would receive "${prefix.trim()}"`
-          : `Synced "${prefix.trim()}" prefix on ${updatedCount} pinned session(s) (${pinnedCount} pinned total)`
+          : `Synced "${prefix.trim()}" prefix on ${updatedCount} pinned session(s) (${pinnedCount} pinned total${blockedCount > 0 ? `, ${blockedCount} blocked` : ""})`
         : `Pinned sessions: ${pinnedCount} (${withPrefixCount} with prefix, ${missingPrefixCount} missing)`;
 
     return {
@@ -2338,6 +2983,7 @@ export async function handleManagePinPrefix(
       withPrefixCount,
       missingPrefixCount,
       updatedCount,
+      blockedCount,
       items,
       message,
       durationMs: Date.now() - startMs,
@@ -2351,6 +2997,7 @@ export async function handleManagePinPrefix(
       withPrefixCount: 0,
       missingPrefixCount: 0,
       updatedCount: 0,
+      blockedCount: 0,
       items: [],
       message: err instanceof Error ? err.message : String(err),
       durationMs: Date.now() - startMs,
@@ -2366,3 +3013,216 @@ export * from "./agent-history-handlers";
 
 
 
+
+const tableReorderWriteLocks = new Map<string, Promise<unknown>>();
+
+async function withTableFileWriteLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
+  const prev = tableReorderWriteLocks.get(filePath) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  tableReorderWriteLocks.set(
+    filePath,
+    next.finally(() => {
+      if (tableReorderWriteLocks.get(filePath) === next) {
+        tableReorderWriteLocks.delete(filePath);
+      }
+    }),
+  );
+  return next;
+}
+
+export async function handleReorderMarkdownTable(
+  input: RpcInput<typeof reorderMarkdownTableRpc>,
+  context: PluginHandlerContext,
+): Promise<RpcOutput<typeof reorderMarkdownTableRpc>> {
+  const start = Date.now();
+  const workspaceRoot = await resolveWorkspaceDirectory(
+    context,
+    input.workspaceId,
+    input.workspaceRoot,
+  );
+
+  // Fast-path direct candidate before falling back to full filesystem scan
+  const cleaned = stripLineSuffix(expandHome(input.filePath));
+  const directCandidate = path.isAbsolute(cleaned)
+    ? path.normalize(cleaned)
+    : path.resolve(workspaceRoot, cleaned);
+  let resolvedPath = directCandidate;
+  try {
+    const st = await fs.stat(directCandidate);
+    if (!st.isFile()) {
+      resolvedPath = (await resolveBestPath(input.filePath, workspaceRoot, [])).resolvedPath;
+    }
+  } catch {
+    resolvedPath = (await resolveBestPath(input.filePath, workspaceRoot, [])).resolvedPath;
+  }
+
+  return withTableFileWriteLock(resolvedPath, async () => {
+    let content: string;
+    try {
+      content = await fs.readFile(resolvedPath, "utf-8");
+    } catch (err) {
+      return {
+        ok: false,
+        changed: false,
+        dryRun: !!input.dryRun,
+        resolvedPath,
+        tableIndex: -1,
+        startLine: -1,
+        endLine: -1,
+        previousHeaders: [],
+        nextHeaders: [],
+        message: `Failed to read Markdown file (${err instanceof Error ? err.message : String(err)})`,
+        durationMs: Date.now() - start,
+      };
+    }
+
+    const result = reorderMarkdownTableInDocument(content, {
+      tableIndex: input.tableIndex,
+      expectedHeaders: input.expectedHeaders,
+      firstRowCells: input.firstRowCells,
+      columnOrder: input.columnOrder,
+    });
+
+    if (result.ok && result.changed && !input.dryRun) {
+      const tmpPath = `${resolvedPath}.paseo-tbl-${process.pid}-${Date.now()}.tmp`;
+      await fs.writeFile(tmpPath, result.updatedMarkdown, "utf-8");
+      await fs.rename(tmpPath, resolvedPath);
+    }
+
+    return {
+      ok: result.ok,
+      changed: result.ok ? result.changed : false,
+      dryRun: !!input.dryRun,
+      resolvedPath,
+      tableIndex: result.ok ? result.tableIndex : -1,
+      startLine: result.ok ? result.startLine : -1,
+      endLine: result.ok ? result.endLine : -1,
+      previousHeaders: result.ok ? result.previousHeaders : [],
+      nextHeaders: result.ok ? result.nextHeaders : [],
+      previewTableMarkdown: result.ok ? result.previewTableMarkdown : undefined,
+      message: result.ok
+        ? result.changed
+          ? "Table reordered"
+          : "No change needed"
+        : result.error,
+      durationMs: Date.now() - start,
+    };
+  });
+}
+
+const MAX_READ_MARKDOWN_BYTES = 5 * 1024 * 1024;
+
+export async function handleReadMarkdownSource(
+  input: RpcInput<typeof readMarkdownSourceRpc>,
+  context: PluginHandlerContext,
+): Promise<RpcOutput<typeof readMarkdownSourceRpc>> {
+  const start = Date.now();
+  const cleaned = stripLineSuffix(expandHome(input.filePath));
+  let resolvedPath = path.isAbsolute(cleaned) ? path.normalize(cleaned) : "";
+  let foundAbsoluteDirectly = false;
+  if (resolvedPath) {
+    try {
+      const st = await fs.stat(resolvedPath);
+      if (st.isFile()) {
+        foundAbsoluteDirectly = true;
+      }
+    } catch {
+      // Fall through to workspace resolution
+    }
+  }
+  if (!foundAbsoluteDirectly) {
+    const workspaceRoot = await resolveWorkspaceDirectory(
+      context,
+      input.workspaceId,
+      input.workspaceRoot,
+    );
+    const directCandidate = path.isAbsolute(cleaned)
+      ? path.normalize(cleaned)
+      : path.resolve(workspaceRoot, cleaned);
+    resolvedPath = directCandidate;
+    try {
+      const st = await fs.stat(directCandidate);
+      if (!st.isFile()) {
+        resolvedPath = (await resolveBestPath(input.filePath, workspaceRoot, [])).resolvedPath;
+      }
+    } catch {
+      resolvedPath = (await resolveBestPath(input.filePath, workspaceRoot, [])).resolvedPath;
+    }
+  }
+
+  try {
+    const stat = await fs.stat(resolvedPath);
+    if (!stat.isFile()) {
+      return {
+        ok: false,
+        resolvedPath,
+        content: "",
+        lineCount: 0,
+        sizeBytes: 0,
+        message: "Target is not a file",
+        durationMs: Date.now() - start,
+      };
+    }
+    if (stat.size > MAX_READ_MARKDOWN_BYTES) {
+      return {
+        ok: false,
+        resolvedPath,
+        content: "",
+        lineCount: 0,
+        sizeBytes: stat.size,
+        message: `File exceeds ${MAX_READ_MARKDOWN_BYTES} bytes limit`,
+        durationMs: Date.now() - start,
+      };
+    }
+
+    const content = await fs.readFile(resolvedPath, "utf-8");
+    const lineCount = content.length === 0 ? 0 : content.split(/\r?\n/).length;
+
+    let matchedTableMarkdown: string | undefined;
+    if (
+      typeof input.columnCount === "number" ||
+      typeof input.tableIndex === "number" ||
+      (input.expectedHeaders && input.expectedHeaders.length > 0)
+    ) {
+      const tables = parseMarkdownTables(content);
+      const colCount =
+        typeof input.columnCount === "number"
+          ? input.columnCount
+          : input.expectedHeaders?.length ?? 0;
+      if (colCount > 0) {
+        const hit = locateTargetMarkdownTable(tables, {
+          tableIndex: input.tableIndex,
+          expectedHeaders: input.expectedHeaders,
+          firstRowCells: input.firstRowCells,
+          columnCount: colCount,
+        });
+        if (hit) {
+          matchedTableMarkdown = hit.rawMarkdown;
+        }
+      } else if (typeof input.tableIndex === "number" && tables[input.tableIndex]) {
+        matchedTableMarkdown = tables[input.tableIndex]!.rawMarkdown;
+      }
+    }
+
+    return {
+      ok: true,
+      resolvedPath,
+      content,
+      lineCount,
+      sizeBytes: stat.size,
+      matchedTableMarkdown,
+      message: "Read Markdown source",
+      durationMs: Date.now() - start,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      resolvedPath,
+      content: "",
+      lineCount: 0,
+      sizeBytes: 0,
+      message: `Failed to read Markdown file (${err instanceof Error ? err.message : String(err)})`,
+      durationMs: Date.now() - start,
+    };
+  }
+}

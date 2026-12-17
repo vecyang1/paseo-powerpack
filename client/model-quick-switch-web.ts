@@ -70,7 +70,10 @@ const STYLE_ID = "paseo-finder-model-quick-switch-style";
 /** Code editors and terminals keep their own `⌘/` (toggle comment). */
 const FOREIGN_SLASH_OWNERS = [".cm-editor", ".monaco-editor", ".xterm"];
 const READ_BACK_DELAY_MS = 450;
-const OPEN_CHECK_DELAY_MS = 250;
+const OPEN_CHECK_FAST_MS = 180;
+const OPEN_CHECK_SLOW_MS = 500;
+const RESTORE_FOCUS_DELAY_MS = 40;
+const COMPOSER_INPUT_SELECTOR = 'textarea[data-composer-input], [data-composer-input]';
 
 const DEFAULT_PREFS: ModelQuickSwitchPrefs = { enabled: true, digitMode: "empty-search" };
 
@@ -157,6 +160,7 @@ export function recordModelQuickSwitchReceipt(
 interface KeyLike {
   key?: string;
   code?: string;
+  keyCode?: number;
   metaKey?: boolean;
   ctrlKey?: boolean;
   altKey?: boolean;
@@ -170,12 +174,27 @@ export function isMacPlatform(nav?: { platform?: string; userAgent?: string } | 
   return /mac|iphone|ipad/i.test(`${source.platform ?? ""} ${source.userAgent ?? ""}`);
 }
 
-/** `⌘/` on macOS, `Ctrl+/` elsewhere. Matched on the physical key so layouts agree. */
+/**
+ * `⌘/` on macOS, `Ctrl+/` elsewhere. Matched on the physical key so layouts agree.
+ *
+ * Intentionally does NOT bail on `event.isComposing`: a modifier chord (`⌘/` / `Ctrl+/`) is
+ * never an IME text or candidate key, so pressing `⌘/` while composing CJK text in the composer
+ * must still pop the model selector (unlike plain `1`–`9` digits, which still yield to IME).
+ */
 export function isModelQuickSwitchChord(event: KeyLike, isMac: boolean): boolean {
-  if (event.isComposing || event.altKey || event.shiftKey) return false;
+  if (event.altKey || event.shiftKey) return false;
   const primary = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
   if (!primary) return false;
-  return event.code === "Slash" || event.code === "NumpadDivide" || (!event.code && event.key === "/");
+  if (event.code === "Slash" || event.code === "NumpadDivide") return true;
+  if (!event.code || event.code === "Unidentified") {
+    return (
+      event.key === "/" ||
+      event.key === "、" ||
+      event.keyCode === 191 ||
+      event.keyCode === 111
+    );
+  }
+  return false;
 }
 
 /** 1–9 from the digit row or the numpad; null for anything else. */
@@ -209,6 +228,7 @@ export function resolveDigitAction(input: {
 // ---------------------------------------------------------------------------
 
 interface ElementLike {
+  tagName?: string;
   getAttribute(name: string): string | null;
   setAttribute?(name: string, value: string): void;
   removeAttribute?(name: string): void;
@@ -218,6 +238,7 @@ interface ElementLike {
   getClientRects?(): { length: number };
   getBoundingClientRect?(): { left: number; top: number; width: number; height: number };
   click?(): void;
+  focus?(options?: { preventScroll?: boolean }): void;
   textContent?: string | null;
   value?: string;
   isConnected?: boolean;
@@ -237,7 +258,7 @@ interface ScopeLike {
 
 export interface OpenModelPicker {
   container: ElementLike;
-  searchInput: ElementLike;
+  searchInput: ElementLike | null;
 }
 
 const TRIGGER_SELECTOR = `[data-testid="${MODEL_SELECTOR_TRIGGER_TESTID}"]`;
@@ -246,7 +267,49 @@ const ROW_SELECTOR = MODEL_ROW_PREFIXES.map(([prefix]) => `[data-testid^="${pref
 
 function isVisible(el: ElementLike): boolean {
   if (el.isConnected === false) return false;
-  return typeof el.getClientRects === "function" ? el.getClientRects().length > 0 : true;
+  if (el.getAttribute("aria-hidden") === "true") return false;
+  if (typeof el.getClientRects === "function" && el.getClientRects().length === 0) return false;
+  if (typeof el.getBoundingClientRect === "function") {
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+  }
+  const view = typeof window !== "undefined" ? window : null;
+  if (
+    view &&
+    typeof view.getComputedStyle === "function" &&
+    typeof Element !== "undefined" &&
+    el instanceof Element
+  ) {
+    try {
+      const cs = view.getComputedStyle(el);
+      if (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse") {
+        return false;
+      }
+      if (Number.parseFloat(cs.opacity || "1") <= 0.02) return false;
+    } catch {
+      // Ignore style read failures
+    }
+  }
+  return true;
+}
+
+function isBlockingModal(el: ElementLike): boolean {
+  if (!isVisible(el)) return false;
+  const view = typeof window !== "undefined" ? window : null;
+  if (
+    view &&
+    typeof view.getComputedStyle === "function" &&
+    typeof Element !== "undefined" &&
+    el instanceof Element
+  ) {
+    try {
+      const cs = view.getComputedStyle(el);
+      if (cs.pointerEvents === "none") return false;
+    } catch {
+      // Ignore style read failures
+    }
+  }
+  return true;
 }
 
 function all(scope: ScopeLike | DocLike, selector: string): ElementLike[] {
@@ -266,14 +329,26 @@ export function findModelSelectorTriggers(doc: DocLike): ElementLike[] {
 
 export function findOpenModelPicker(doc: DocLike): OpenModelPicker | null {
   const searchInput = all(doc, SEARCH_SELECTOR).find(isVisible);
-  if (!searchInput) return null;
-  let container: ElementLike | null = searchInput.parentElement ?? null;
-  for (let depth = 0; container && depth < 16; depth += 1) {
-    const box = container;
-    if (box.getAttribute("role") === "dialog" || all(box as ScopeLike, ROW_SELECTOR).length > 0) {
-      return { container: box, searchInput };
+  if (searchInput) {
+    let container: ElementLike | null = searchInput.parentElement ?? null;
+    for (let depth = 0; container && depth < 16; depth += 1) {
+      const box = container;
+      if (box.getAttribute("role") === "dialog" || all(box as ScopeLike, ROW_SELECTOR).length > 0) {
+        return { container: box, searchInput };
+      }
+      container = box.parentElement ?? null;
     }
-    container = box.parentElement ?? null;
+  }
+  const dialogContainers = [
+    ...all(doc, '[data-testid="combobox-desktop-container"]'),
+    ...all(doc, '[role="dialog"]'),
+  ];
+  for (const box of dialogContainers) {
+    if (!isVisible(box)) continue;
+    if (all(box as ScopeLike, ROW_SELECTOR).some(isVisible)) {
+      const nestedSearch = all(box as ScopeLike, SEARCH_SELECTOR).find(isVisible) ?? null;
+      return { container: box, searchInput: nestedSearch };
+    }
   }
   return null;
 }
@@ -372,7 +447,15 @@ function isDisabled(el: ElementLike): boolean {
 
 /** A modal other than the model picker (Command Center, settings sheets, confirms) owns the keys. */
 function otherModalOpen(doc: DocLike): boolean {
-  return all(doc, '[aria-modal="true"]').some(isVisible);
+  if (all(doc, '[data-testid="command-center-panel"]').some(isBlockingModal)) return true;
+  return all(doc, '[aria-modal="true"]').some(isBlockingModal);
+}
+
+function isComposerEditable(el: ElementLike | null | undefined): boolean {
+  if (!el) return false;
+  if (el.getAttribute?.("data-composer-input") !== null) return true;
+  if (typeof el.closest === "function" && el.closest(COMPOSER_INPUT_SELECTOR)) return true;
+  return (el.tagName ?? "").toUpperCase() === "TEXTAREA";
 }
 
 function insideForeignSlashOwner(target: unknown): boolean {
@@ -419,7 +502,7 @@ export function applyRowHints(
 ): number {
   const rows = picker && prefs.enabled ? listModelPickerRows(picker).slice(0, MAX_NUMBERED_ROWS) : [];
   const wanted = new Map<ElementLike, string>();
-  const searchValue = picker?.searchInput.value ?? "";
+  const searchValue = picker?.searchInput?.value ?? "";
   rows.forEach((row, i) => wanted.set(row, hintLabelFor(i + 1, searchValue, prefs, isMac)));
   for (const el of Array.from(doc.querySelectorAll(`[${INDEX_ATTR}]`))) {
     if (!wanted.has(el)) el.removeAttribute?.(INDEX_ATTR);
@@ -487,6 +570,7 @@ export function installModelQuickSwitch(docOverride?: Document | null): ModelQui
   const isMac = isMacPlatform(win.navigator);
   let lastTrigger: ElementLike | null = null;
   let lastFocused: ElementLike | null = null;
+  let restoreComposer: ElementLike | null = null;
   const timers = new Set<number>();
   const later = (fn: () => void, ms: number) => {
     const id = win.setTimeout(() => {
@@ -499,12 +583,30 @@ export function installModelQuickSwitch(docOverride?: Document | null): ModelQui
   let observedContainer: ElementLike | null = null;
   let frame = 0;
 
+  const scheduleRestoreComposerFocus = (target: ElementLike | null) => {
+    if (!target || typeof target.focus !== "function") return;
+    later(() => {
+      if (findOpenModelPicker(dom)) return;
+      if (!isVisible(target)) return;
+      try {
+        target.focus?.({ preventScroll: true });
+      } catch {
+        target.focus?.();
+      }
+    }, RESTORE_FOCUS_DELAY_MS);
+  };
+
   const reconcile = () => {
     frame = 0;
     const prefs = readModelQuickSwitchPrefs();
     const picker = findOpenModelPicker(dom);
     if (picker) ensureHintStyle(doc);
-    else lastTrigger = null; // a later mouse-opened picker must not inherit it
+    else if (observedContainer) {
+      // Only clear once a previously open picker has actually closed, so a mouse-opened
+      // picker later does not inherit stale state and an async open is not wiped mid-mount.
+      lastTrigger = null;
+      restoreComposer = null;
+    }
     applyRowHints(dom, picker, prefs, isMac);
     if (picker?.container !== observedContainer) {
       pickerObserver?.disconnect();
@@ -531,8 +633,9 @@ export function installModelQuickSwitch(docOverride?: Document | null): ModelQui
       ? lastTrigger
       : pickModelSelectorTrigger(dom, picker?.container ?? null, lastFocused);
 
-  const open = (): boolean => {
-    const trigger = pickModelSelectorTrigger(dom, null, lastFocused);
+  const open = (focusHint?: ElementLike | null): boolean => {
+    const focusCandidate = focusHint ?? dom.activeElement ?? lastFocused;
+    const trigger = pickModelSelectorTrigger(dom, null, focusCandidate);
     if (!trigger || isDisabled(trigger)) {
       recordModelQuickSwitchReceipt(
         "no-trigger",
@@ -542,25 +645,40 @@ export function installModelQuickSwitch(docOverride?: Document | null): ModelQui
       return false;
     }
     lastTrigger = trigger;
+    const activeComposer = isComposerEditable(focusHint)
+      ? (focusHint ?? null)
+      : isComposerEditable(dom.activeElement)
+        ? (dom.activeElement ?? null)
+        : null;
+    restoreComposer = activeComposer;
     const label = triggerLabel(trigger) ?? "?";
     trigger.click?.();
     schedule();
     later(() => {
-      const opened = Boolean(findOpenModelPicker(dom));
-      recordModelQuickSwitchReceipt(
-        "open",
-        opened,
-        opened ? `Opened selector on "${label}".` : `Selector on "${label}" did not open (disabled?).`,
-      );
-    }, OPEN_CHECK_DELAY_MS);
+      if (findOpenModelPicker(dom)) {
+        recordModelQuickSwitchReceipt("open", true, `Opened selector on "${label}".`);
+        return;
+      }
+      later(() => {
+        const opened = Boolean(findOpenModelPicker(dom));
+        recordModelQuickSwitchReceipt(
+          "open",
+          opened,
+          opened ? `Opened selector on "${label}".` : `Selector on "${label}" did not open (disabled?).`,
+        );
+      }, Math.max(50, OPEN_CHECK_SLOW_MS - OPEN_CHECK_FAST_MS));
+    }, OPEN_CHECK_FAST_MS);
     return true;
   };
 
   const close = (picker: OpenModelPicker) => {
     const trigger = liveTrigger(picker);
+    const toRestore = restoreComposer;
     trigger?.click?.();
     lastTrigger = null;
+    restoreComposer = null;
     recordModelQuickSwitchReceipt("close", Boolean(trigger), trigger ? "Closed selector." : "No trigger to close.");
+    scheduleRestoreComposerFocus(toRestore);
   };
 
   const pick = (picker: OpenModelPicker, index: number): boolean => {
@@ -571,6 +689,7 @@ export function installModelQuickSwitch(docOverride?: Document | null): ModelQui
     const trigger = liveTrigger(picker);
     const before = triggerLabel(trigger);
     const expected = expectedTriggerLabel(row, info);
+    const toRestore = info.kind === "provider" ? null : restoreComposer;
     row.click?.();
     if (info.kind === "provider") {
       recordModelQuickSwitchReceipt("pick", true, `#${index} opened provider "${info.label}".`);
@@ -578,6 +697,8 @@ export function installModelQuickSwitch(docOverride?: Document | null): ModelQui
       return true;
     }
     lastTrigger = null;
+    restoreComposer = null;
+    scheduleRestoreComposerFocus(toRestore);
     later(() => {
       // Independent read-back: the trigger label Paseo renders after applying the pick.
       const after = triggerLabel(trigger?.isConnected === false ? pickModelSelectorTrigger(dom) : trigger);
@@ -608,7 +729,7 @@ export function installModelQuickSwitch(docOverride?: Document | null): ModelQui
       event.stopImmediatePropagation();
       if (event.repeat) return; // holding ⌘/ must not flap the picker
       if (picker) close(picker);
-      else open();
+      else open((event.target as ElementLike | null) ?? null);
       return;
     }
     if (!picker) return;
@@ -617,7 +738,7 @@ export function installModelQuickSwitch(docOverride?: Document | null): ModelQui
     const index = resolveDigitAction({
       event,
       digitMode: prefs.digitMode,
-      searchValue: picker.searchInput.value ?? "",
+      searchValue: picker.searchInput?.value ?? "",
       isMac,
     });
     if (index === null) return;

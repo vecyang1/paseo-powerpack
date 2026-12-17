@@ -1,5 +1,9 @@
 import { defineRpc, defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
+import {
+  MoveThreadModeSchema,
+  MoveThreadShortcutPresetSchema,
+} from "./move-thread-contracts";
 
 export const SUPPORTED_IMAGE_EXTENSIONS = [
   "png",
@@ -50,6 +54,7 @@ export const ActionLogTargetSchema = z.union([
   z.literal("workspace-jump"),
   z.literal("voice-stt"),
   z.literal("agent-history"),
+  z.literal("media-player"),
 ]);
 
 export type ActionLogTarget = z.infer<typeof ActionLogTargetSchema>;
@@ -120,7 +125,20 @@ export type LabelNumberShortcutMode = z.infer<
   typeof LabelNumberShortcutModeSchema
 >;
 
+export const InlineRenameShortcutPresetSchema = z.enum([
+  "alt_r",
+  "cmd_ctrl_r",
+  "cmd_alt_r",
+  "cmd_shift_e",
+  "f2_only",
+  "custom",
+]);
+export type InlineRenameShortcutPreset = z.infer<
+  typeof InlineRenameShortcutPresetSchema
+>;
+
 export const ProjectPickerShortcutPresetSchema = z.enum([
+  "cmd_shift_slash",
   "alt_p",
   "cmd_shift_j",
   "cmd_alt_o",
@@ -147,6 +165,12 @@ export type SmartCopyBulletMarker = z.infer<typeof SmartCopyBulletMarkerSchema>;
 export const SmartCopyLinkFormatSchema = z.enum(["label-only", "label-with-url", "markdown"]);
 export type SmartCopyLinkFormat = z.infer<typeof SmartCopyLinkFormatSchema>;
 
+export const TableCopyFormatSchema = z.enum(["markdown", "dual-mime", "tsv"]);
+export type TableCopyFormat = z.infer<typeof TableCopyFormatSchema>;
+
+export const FilePathDisplayModeSchema = z.enum(["tilde", "relative", "absolute"]);
+export type FilePathDisplayMode = z.infer<typeof FilePathDisplayModeSchema>;
+
 export const pluginSettings = defineSettings({
   id: "finder-settings",
   scope: "host",
@@ -156,6 +180,12 @@ export const pluginSettings = defineSettings({
     preferredCodeEditor: z.enum(["antigravity", "cursor", "vscode"]).default("antigravity"),
     maxRecentFiles: z.number().int().min(5).max(100).default(24),
     autoAssociateImagePanels: z.boolean().default(true),
+    autoAssociateMediaPanels: z.boolean().default(true),
+    enableInlineChatMediaPlayer: z.boolean().default(true),
+    enableMediaAutoTranscode: z.boolean().default(true),
+    mediaAutoplayOnOpen: z.boolean().default(false),
+    mediaDefaultLoop: z.boolean().default(false),
+    mediaDefaultPlaybackRate: z.enum(["0.5", "0.75", "1", "1.25", "1.5", "2"]).default("1"),
     enableDesktopContextMenuHelper: z.boolean().default(true),
     enableCmdClickOpenSystemDefault: z.boolean().default(true),
     cmdClickDefaultTarget: OpenerTargetSchema.default("system-default"),
@@ -164,8 +194,12 @@ export const pluginSettings = defineSettings({
     autoJumpToFirstPlaceInput: z.boolean().default(true),
     inlineRenameCaretPosition: InlineRenameCaretPositionSchema.default("start"),
     enableQuickRenameAndLabelShortcuts: z.boolean().default(true),
+    inlineRenameShortcutPreset: InlineRenameShortcutPresetSchema.default("alt_r"),
+    inlineRenameCustomShortcut: z.string().default("Alt+R"),
+    inlineRenameKeepF2: z.boolean().default(true),
     enableLabelNumberShortcuts: z.boolean().default(true),
     labelNumberShortcutMode: LabelNumberShortcutModeSchema.default("empty-input"),
+    showWorkspaceLabelsInHeader: z.boolean().default(true),
     enableThreadNavigationShortcuts: z.boolean().default(true),
     enablePinWorkspaceShortcut: z.boolean().default(true),
     enablePinTitlePrefix: z.boolean().default(true),
@@ -180,12 +214,21 @@ export const pluginSettings = defineSettings({
     defaultClipboardCopyMode: SmartCopyModeSchema.default("smart"),
     smartCopyBulletMarker: SmartCopyBulletMarkerSchema.default("bullet"),
     smartCopyLinkFormat: SmartCopyLinkFormatSchema.default("label-only"),
+    enableMarkdownCopyButtons: z.boolean().default(true),
+    tableCopyDefaultFormat: TableCopyFormatSchema.default("markdown"),
+    enableFilePathBar: z.boolean().default(true),
+    filePathDisplayMode: FilePathDisplayModeSchema.default("tilde"),
     enableMarkdownTableEnhancer: z.boolean().default(true),
     enableLatexMathRendering: z.boolean().default(true),
+    enableChartWidthResize: z.boolean().default(true),
+    enableTableColumnReorder: z.boolean().default(true),
+    antiCrushWideTables: z.boolean().default(true),
+    defaultChartWidthMode: z.enum(["auto", "wide"]).default("auto"),
     enableSessionFinishedTimeEnhancer: z.boolean().default(true),
     sessionTimeClockFormat: z.enum(["24h", "12h"]).default("24h"),
     showFinishedTimeInSidebar: z.boolean().default(true),
     showRelativeAgeInTurnFooter: z.boolean().default(true),
+    repairCollapsedTurnTimings: z.boolean().default(true),
     enableSidebarFolderDrop: z.boolean().default(true),
     sidebarDropDefaultBehavior: SidebarDropBehaviorSchema.default("open-or-create"),
     enableWorkspaceQuickJump: z.boolean().default(true),
@@ -197,19 +240,30 @@ export const pluginSettings = defineSettings({
     settingsSearchShortcut: z.boolean().default(true),
     quickJumpDefaultAction: QuickJumpActionSchema.default("new-workspace"),
     enableScheduleRunsInspector: z.boolean().default(true),
+    scheduleRunsCollapseDuplicateMarkers: z.boolean().default(true),
+    scheduleRunsEnrichCadenceArtifacts: z.boolean().default(true),
+    scheduleRunsAutoReconcileTimeline: z.boolean().default(true),
     enableVoiceCustomModelHelper: z.boolean().default(true),
     dictationSendBehavior: z.enum(["insert-only", "native"]).default("insert-only"),
     enableModelQuickSwitch: z.boolean().default(true),
     modelQuickSwitchDigits: z.enum(["empty-search", "modifier-only"]).default("empty-search"),
     enableProjectPickerShortcut: z.boolean().default(true),
-    projectPickerShortcutPreset: ProjectPickerShortcutPresetSchema.default("alt_p"),
-    projectPickerCustomShortcut: z.string().default("Alt+P"),
+    projectPickerShortcutPreset: ProjectPickerShortcutPresetSchema.default("cmd_shift_slash"),
+    projectPickerCustomShortcut: z.string().default("Mod+Shift+/"),
+    enableProjectPickerQuickDigits: z.boolean().default(true),
+    projectPickerDigitMode: z.enum(["empty-search", "modifier-only"]).default("empty-search"),
     enableSidebarGroupingShortcuts: z.boolean().default(true),
     sidebarGroupingPreset: SidebarGroupingPresetSchema.default("cmd_ctrl_p_s"),
     sidebarGroupingProjectShortcut: z.string().default("Cmd+Ctrl+P"),
     sidebarGroupingStatusShortcut: z.string().default("Cmd+Ctrl+S"),
     sidebarGroupingToggleOnRePress: z.boolean().default(false),
     enableAgentHistoryAutoHeal: z.boolean().default(true),
+    enableSubharnessSlashAutoSync: z.boolean().default(true),
+    enableMoveThreadShortcut: z.boolean().default(true),
+    moveThreadShortcutPreset: MoveThreadShortcutPresetSchema.default("alt_m"),
+    moveThreadCustomShortcut: z.string().default("Alt+M"),
+    moveThreadDefaultMode: MoveThreadModeSchema.default("project_only"),
+    moveThreadIncludeChildWorkspaces: z.boolean().default(true),
     showComposerPill: z.boolean().default(false),
     defaultCanvasBackground: z.enum(["dark", "checker", "light"]).default("checker"),
   }),
@@ -282,6 +336,7 @@ export const listWorkspaceMediaRpc = defineRpc({
     workspaceRoot: z.string().optional(),
     query: z.string().optional(),
     onlyImages: z.boolean().optional(),
+    mediaFilter: z.enum(["images", "audio", "video", "media", "all"]).optional(),
     limit: z.number().int().min(1).max(100).optional(),
   }),
   output: z.object({
@@ -335,6 +390,26 @@ export const renameWorkspaceOrAgentRpc = defineRpc({
   }),
 });
 
+/**
+ * Audit-only RPC so client-side direct saves (e.g. `setTitle` via `client.paseo` / `getPaseoClient`)
+ * appear in Settings "Recent actions" for both successes and failures without issuing a second title write.
+ */
+export const recordActionLogRpc = defineRpc({
+  name: "finder.record_action_log",
+  input: z.object({
+    target: ActionLogEntrySchema.shape.target,
+    resolvedPath: z.string(),
+    ok: z.boolean(),
+    durationMs: z.number().min(0).optional(),
+    message: z.string(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    entry: ActionLogEntrySchema,
+    recentActions: z.array(ActionLogEntrySchema),
+  }),
+});
+
 export const archiveWorkspaceRpc = defineRpc({
   name: "finder.archive_workspace",
   input: z.object({
@@ -345,6 +420,7 @@ export const archiveWorkspaceRpc = defineRpc({
     ok: z.boolean(),
     workspaceId: z.string(),
     archivedAt: z.string().nullable().optional(),
+    canceled: z.boolean().optional(),
     message: z.string().optional(),
     error: z.string().optional(),
   }),
@@ -674,33 +750,159 @@ export const AgentHistoryTargetReceiptSchema = z.object({
 
 export type AgentHistoryTargetReceipt = z.infer<typeof AgentHistoryTargetReceiptSchema>;
 
+export const UpdateSurvivalStatusSchema = z.object({
+  overlayEnabled: z.boolean(),
+  appVersion: z.string().nullable(),
+  cliVersion: z.string().nullable(),
+  overlayDir: z.string().nullable(),
+  overlayPatched: z.boolean(),
+  runtimeRedirected: z.boolean(),
+  supervisorIsElectron: z.boolean(),
+  workerPid: z.number().nullable(),
+  redirectHookExists: z.boolean(),
+  appBundleVanillaCovered: z.boolean(),
+  nodeVersion: z.string().nullable().optional(),
+  nodePinned: z.boolean().optional(),
+  daemonExecPath: z.string().nullable().optional(),
+  daemonExecPathExists: z.boolean().optional(),
+  redirectHookVersion: z.string().nullable().optional(),
+});
+
+export const ReplayTimelineItemSchema = z.object({
+  id: z.string(),
+  kind: z.enum(["user_message", "assistant_message", "compaction"]),
+  clientMessageId: z.string().optional(),
+  text: z.string().optional(),
+  timestamp: z.string(),
+  stepIndex: z.number().optional(),
+  isMediaOnly: z.boolean().optional(),
+  trigger: z.enum(["auto", "manual"]).optional(),
+  preTokens: z.number().optional(),
+});
+
+export type ReplayTimelineItem = z.infer<typeof ReplayTimelineItemSchema>;
+
+export const ReplayTurnTimingSchema = z.object({
+  turnIndex: z.number(),
+  userStepIndex: z.number().optional(),
+  assistantStepIndex: z.number().optional(),
+  userTextFingerprint: z.string(),
+  assistantTextFingerprint: z.string(),
+  assistantTailFingerprint: z.string(),
+  isMediaOnlyUser: z.boolean().optional(),
+  userLabel: z.string().optional(),
+  startedAt: z.string(),
+  completedAt: z.string(),
+  durationMs: z.number(),
+  source: z.enum(["db_proto", "transcript"]),
+});
+
+export type ReplayTurnTiming = z.infer<typeof ReplayTurnTimingSchema>;
+
+export const ReplayTimelinePayloadSchema = z.object({
+  agentId: z.string().nullable(),
+  conversationId: z.string().nullable(),
+  hasPersistence: z.boolean(),
+  noticePolicy: z.enum(["once", "off", "upstream"]),
+  historyReplayEnabled: z.boolean(),
+  items: z.array(ReplayTimelineItemSchema),
+  turnTimings: z.array(ReplayTurnTimingSchema).optional(),
+  timingSource: z.enum(["db_proto", "transcript", "none"]).optional(),
+  sourcePath: z.string().nullable(),
+});
+
+export type ReplayTimelinePayload = z.infer<typeof ReplayTimelinePayloadSchema>;
+
+export const AgentRewindPointSchema = z.object({
+  ordinal: z.number(),
+  step: z.number(),
+  createdAt: z.string().nullable().optional(),
+  text: z.string(),
+});
+
+export const AgentRewindStatusSchema = z.object({
+  ok: z.boolean(),
+  enabled: z.boolean(),
+  mode: z.enum(["patched", "native", "missing", "off", "legacy"]),
+  source: z.string(),
+  overlayPatched: z.boolean(),
+  needsRestart: z.boolean().default(false),
+  ledgerCount: z.number().default(0),
+  lastBranch: z
+    .object({
+      at: z.string().nullable().optional(),
+      kind: z.string(),
+      sourceConversationId: z.string(),
+      conversationId: z.string(),
+      stepsKept: z.number().nullable().optional(),
+    })
+    .nullable()
+    .optional(),
+  probedConversationId: z.string().nullable().optional(),
+  probedPoints: z.array(AgentRewindPointSchema).optional(),
+  summary: z.string(),
+});
+export type AgentRewindStatus = z.infer<typeof AgentRewindStatusSchema>;
+
 export const manageAgentHistoryRpc = defineRpc({
   name: "finder.manage_agent_history",
   input: z.object({
-    action: z.enum(["inspect", "probe", "heal"]).default("inspect"),
+    action: z
+      .enum([
+        "inspect",
+        "probe",
+        "heal",
+        "sync_overlay",
+        "reset_overlay",
+        "replay_timeline",
+        "probe_rewind",
+        "toggle_rewind",
+      ])
+      .default("inspect"),
     workspaceId: z.string().optional(),
     agentId: z.string().optional(),
     conversationId: z.string().optional(),
+    rewindMode: z.enum(["on", "off", "reset"]).optional(),
     source: z
       .enum([
         "settings-ui",
         "slash-command",
         "command-center",
         "timeline-banner",
+        "timeline-shield",
         "agent-tool",
       ])
       .optional(),
   }),
   output: z.object({
     ok: z.boolean(),
-    action: z.enum(["inspect", "probe", "heal"]),
+    action: z.enum([
+      "inspect",
+      "probe",
+      "heal",
+      "sync_overlay",
+      "reset_overlay",
+      "replay_timeline",
+      "probe_rewind",
+      "toggle_rewind",
+    ]),
     sessionPatches: z.object({
       ok: z.boolean(),
       appPatched: z.boolean(),
       cliPatched: z.boolean(),
       configSummary: z.string(),
       details: z.string(),
+      updateSurvival: UpdateSurvivalStatusSchema.optional(),
     }),
+    overlayProbe: z
+      .object({
+        ok: z.boolean(),
+        summary: z.string(),
+      })
+      .nullable()
+      .optional(),
+    rewindStatus: AgentRewindStatusSchema.nullable().optional(),
+    replayTimeline: ReplayTimelinePayloadSchema.nullable().optional(),
     vaultStats: z.object({
       activeWorkspacesCount: z.number(),
       antigravityAgentsCount: z.number(),
@@ -722,6 +924,54 @@ export const PaseoRecoveryQuotaCooldownSchema = z.object({
   remainingSecs: z.number().nullable().optional(),
   resumeAt: z.string().nullable().optional(),
   deferred: z.boolean().optional(),
+});
+
+export const PaseoRecoveryStuckToolSchema = z.object({
+  stuck: z.boolean(),
+  autoSettleEligible: z.boolean().default(false),
+  idleSinceReplySecs: z.number().default(0),
+  openTools: z
+    .array(
+      z.object({
+        stepIndex: z.number(),
+        name: z.string(),
+        commandPreview: z.string(),
+        ageSecs: z.number(),
+      }),
+    )
+    .default([]),
+  childPids: z
+    .array(
+      z.object({
+        pid: z.number(),
+        parentAgyPid: z.number().optional(),
+        etime: z.string(),
+        ageSecs: z.number().optional(),
+        rssMb: z.number().optional(),
+        command: z.string(),
+      }),
+    )
+    .default([]),
+});
+
+export const PaseoRecoveryDeferredGuardSchema = z.object({
+  mode: z.enum(["on", "notice", "off"]),
+  noticeSecs: z.number(),
+  settleSecs: z.number(),
+  executorErrorMode: z.enum(["on", "fail", "notice", "off"]).default("on"),
+  executorErrorMaxRetries: z.number().default(2),
+  source: z.string(),
+  overlayPatched: z.boolean(),
+  overlayDetails: z.string().default(""),
+});
+
+export const PaseoRecoveryAcpStartupGuardSchema = z.object({
+  startupTimeoutMs: z.number().default(45_000),
+  initRetries: z.number().default(1),
+  statusCacheMs: z.number().default(30_000),
+  source: z.string().default("default"),
+  overlayPatched: z.boolean().default(false),
+  overlayDetails: z.string().default(""),
 });
 
 export const PaseoRecoveryAgentItemSchema = z.object({
@@ -749,8 +999,10 @@ export const PaseoRecoveryAgentItemSchema = z.object({
   reason: z.string(),
   attemptsAtCurrentStep: z.number(),
   healed: z.boolean(),
+  unstuck: z.boolean().optional(),
   healError: z.string().nullable().optional(),
   quotaCooldown: PaseoRecoveryQuotaCooldownSchema.nullable().optional(),
+  stuckDeferredTool: PaseoRecoveryStuckToolSchema.nullable().optional(),
 });
 
 export type PaseoRecoveryAgentItem = z.infer<typeof PaseoRecoveryAgentItemSchema>;
@@ -758,10 +1010,19 @@ export type PaseoRecoveryAgentItem = z.infer<typeof PaseoRecoveryAgentItemSchema
 export const reconcilePaseoRecoveryRpc = defineRpc({
   name: "finder.reconcile_paseo_recovery",
   input: z.object({
-    action: z.enum(["status", "simulate", "heal", "reset"]).default("status"),
+    action: z.enum(["status", "simulate", "heal", "unstick", "config", "reset"]).default("status"),
     agentId: z.string().optional(),
     maxAgeHours: z.number().optional(),
     prompt: z.string().optional(),
+    deferredGuardMode: z.enum(["on", "notice", "off"]).optional(),
+    deferredNoticeSecs: z.number().optional(),
+    deferredSettleSecs: z.number().optional(),
+    executorGuardMode: z.enum(["on", "fail", "notice", "off"]).optional(),
+    executorMaxRetries: z.number().optional(),
+    acpStartupTimeoutMs: z.number().optional(),
+    acpInitRetries: z.number().optional(),
+    acpStatusCacheMs: z.number().optional(),
+    resetDeferredGuard: z.boolean().optional(),
     source: z
       .enum([
         "settings-ui",
@@ -773,7 +1034,7 @@ export const reconcilePaseoRecoveryRpc = defineRpc({
   }),
   output: z.object({
     ok: z.boolean(),
-    action: z.enum(["status", "simulate", "heal", "reset"]),
+    action: z.enum(["status", "simulate", "heal", "unstick", "config", "reset"]),
     resumeOnStartup: z.boolean(),
     versionCacheOk: z.boolean(),
     catalogSingleflightOk: z.boolean(),
@@ -783,10 +1044,29 @@ export const reconcilePaseoRecoveryRpc = defineRpc({
     interruptedCount: z.number(),
     healedCount: z.number(),
     unhealedCount: z.number(),
+    stuckDeferredCount: z.number().optional(),
+    stuckRetryLoopCount: z.number().optional(),
+    unstuckCount: z.number().optional(),
+    deferredToolGuard: PaseoRecoveryDeferredGuardSchema.nullable().optional(),
+    acpStartupGuard: PaseoRecoveryAcpStartupGuardSchema.nullable().optional(),
     timelineDesyncCount: z.number().optional(),
     timelineSyncedCount: z.number().optional(),
+    transcriptStaleCount: z.number().optional(),
+    quotaDeferredCount: z.number().optional(),
     circuitBreakerCount: z.number(),
     totalScanned: z.number(),
+    ledgerQuality: z
+      .object({
+        ok: z.boolean(),
+        hours: z.number(),
+        guardPullups: z.number(),
+        guardFalseCount: z.number(),
+        hubPullups: z.number(),
+        hubFalseCount: z.number(),
+        issues: z.array(z.string()),
+      })
+      .nullable()
+      .optional(),
     agents: z.array(PaseoRecoveryAgentItemSchema),
     interruptedAgents: z.array(PaseoRecoveryAgentItemSchema),
     healedAgents: z.array(PaseoRecoveryAgentItemSchema),
@@ -910,8 +1190,45 @@ export const manageSlashSkillsRpc = defineRpc({
       resolutions: z.array(SlashDryRunResolutionSchema),
     }),
     actions: z.array(z.string()),
+    subharnessAutoSync: z
+      .object({
+        ok: z.boolean(),
+        catalogSignature: z.string().nullable(),
+        agyVersion: z.string().nullable(),
+        builtinSkillsCount: z.number(),
+        dynamicNativeCount: z.number(),
+        needsSync: z.boolean(),
+      })
+      .optional(),
     message: z.string(),
     durationMs: z.number(),
+  }),
+});
+
+export const SlashAutocompleteCatalogEntrySchema = z.object({
+  name: z.string(),
+  description: z.string(),
+  argumentHint: z.string(),
+  kind: z.enum(["command", "skill"]),
+  pinned: z.boolean(),
+});
+
+export type SlashAutocompleteCatalogEntry = z.infer<
+  typeof SlashAutocompleteCatalogEntrySchema
+>;
+
+export const listSlashAutocompleteCatalogRpc = defineRpc({
+  name: "finder.list_slash_autocomplete_catalog",
+  input: z.object({
+    knownSignature: z.string().optional(),
+    cwd: z.string().optional(),
+  }),
+  output: z.object({
+    unchanged: z.boolean(),
+    signature: z.string(),
+    pinnedSlashCommands: z.array(z.string()),
+    disabledSlashCommands: z.array(z.string()),
+    commands: z.array(SlashAutocompleteCatalogEntrySchema),
   }),
 });
 
@@ -1015,38 +1332,57 @@ export const FlatSubagentNodeSchema = z.object({
   stepIndex: z.number().nullable().optional(),
   subAgentType: z.string(),
   role: z.string(),
-  promptPreview: z.string(),
+  provider: z.string().optional(),
+  model: z.string().optional(),
+  promptPreview: z.string().optional(),
   status: z.enum(["running", "completed", "failed"]),
-  badge: z.string(),
+  swarmMemberState: z.enum(["working", "waiting", "stopped", "killed"]).optional(),
+  isSystemRoleWorker: z.boolean().optional(),
+  liveActivity: z.string().optional(),
+  badge: z.string().optional(),
   stepCount: z.number(),
-  toolCallCount: z.number(),
-  lastToolName: z.string(),
-  lastMessagePreview: z.string(),
-  lastErrorText: z.string(),
+  toolCallCount: z.number().optional(),
+  lastToolName: z.string().optional(),
+  lastMessagePreview: z.string().optional(),
+  lastErrorText: z.string().optional(),
   updatedAt: z.string(),
-  mtimeAgeSeconds: z.number(),
-  transcriptPath: z.string(),
-  nestedSubagentCount: z.number(),
-  nestedRunningCount: z.number(),
+  mtimeAgeSeconds: z.number().optional(),
+  transcriptPath: z.string().optional(),
+  nestedSubagentCount: z.number().optional(),
+  nestedRunningCount: z.number().optional(),
   timersAndTasks: z.array(SubagentTimerOrTaskNodeSchema).optional(),
   timeline: z.array(SubagentTimelineItemSchema).optional(),
 });
 
 export type FlatSubagentNode = z.infer<typeof FlatSubagentNodeSchema>;
 
+export const SwarmMetaSummarySchema = z.object({
+  swarmId: z.string(),
+  title: z.string(),
+  phase: z.enum(["working", "standby", "failed", "completed"]),
+  inProgress: z.boolean(),
+  primaryTotal: z.number(),
+  workingCount: z.number(),
+  waitingCount: z.number(),
+  killedCount: z.number(),
+  failedCount: z.number(),
+  roleWorkerCount: z.number(),
+  boardPostCount: z.number(),
+});
+
 export const SubagentAgentTreeSchema = z.object({
   agentId: z.string(),
   workspaceId: z.string(),
-  workspaceName: z.string(),
-  title: z.string(),
-  cwd: z.string(),
+  workspaceName: z.string().optional(),
+  title: z.string().optional(),
+  cwd: z.string().optional(),
   model: z.string(),
   agentStatus: z.string(),
   archived: z.boolean(),
   rootConversationId: z.string(),
-  rootStepCount: z.number(),
-  rootToolCallCount: z.number(),
-  rootLastMessagePreview: z.string(),
+  rootStepCount: z.number().optional(),
+  rootToolCallCount: z.number().optional(),
+  rootLastMessagePreview: z.string().optional(),
   rootTimersAndTasks: z.array(SubagentTimerOrTaskNodeSchema).optional(),
   updatedAt: z.string(),
   subagentSummary: z.object({
@@ -1057,8 +1393,9 @@ export const SubagentAgentTreeSchema = z.object({
     maxDepth: z.number(),
     totalSubagentSteps: z.number(),
   }),
+  swarmMeta: SwarmMetaSummarySchema.optional(),
   flatSubagents: z.array(FlatSubagentNodeSchema),
-  rootTimeline: z.array(SubagentTimelineItemSchema),
+  rootTimeline: z.array(SubagentTimelineItemSchema).optional(),
 });
 
 export type SubagentAgentTree = z.infer<typeof SubagentAgentTreeSchema>;
@@ -1069,6 +1406,7 @@ export const manageSubagentsRpc = defineRpc({
     action: z.enum(["status", "tree", "inspect", "timeline"]).default("status"),
     agentId: z.string().optional(),
     workspaceId: z.string().optional(),
+    includeWorkspaceIds: z.array(z.string()).max(60).optional(),
     conversationId: z.string().optional(),
     includeTimeline: z.boolean().optional(),
     limit: z.number().int().min(1).max(50).optional(),
@@ -1090,6 +1428,8 @@ export const manageSubagentsRpc = defineRpc({
       failedSubagents: z.number(),
     }),
     trees: z.array(SubagentAgentTreeSchema),
+    checkedWorkspaceIds: z.array(z.string()).optional(),
+    scannedAtMs: z.number().optional(),
     singleConversation: FlatSubagentNodeSchema.nullable(),
     message: z.string(),
     durationMs: z.number(),
@@ -1157,7 +1497,19 @@ function isSubsequenceMatch(needle: string, haystack: string): boolean {
   return ni === needle.length;
 }
 
-export function scoreProjectJumpQuery(
+export interface PreparedProjectJumpSearchEntry {
+  nameLower: string;
+  strippedLower: string;
+  strippedCompact: string;
+  baseLower: string;
+  shortLower: string;
+  titleLower: string;
+  words: string[];
+  acronym: string;
+  extraTokens: Array<{ raw: string; noWksPrefix: string }>;
+}
+
+export function prepareProjectJumpSearchEntry(
   candidate: Pick<
     ProjectJumpCandidate,
     "projectName" | "projectRootPath" | "shortPath" | "primaryWorkspaceTitle"
@@ -1165,6 +1517,48 @@ export function scoreProjectJumpQuery(
     workspaceIds?: string[];
     searchTokens?: string[];
   },
+): PreparedProjectJumpSearchEntry {
+  const nameLower = candidate.projectName.trim().toLowerCase();
+  const strippedLower = stripLeadingDatePrefix(candidate.projectName).toLowerCase();
+  const strippedCompact = strippedLower.replace(/\s+/g, "");
+  const pathParts = candidate.projectRootPath.split(/[/\\]+/).filter(Boolean);
+  const baseLower = (pathParts[pathParts.length - 1] ?? "").toLowerCase();
+  const shortLower = candidate.shortPath.toLowerCase();
+  const titleLower = (candidate.primaryWorkspaceTitle ?? "").toLowerCase();
+
+  const seenExtra = new Set<string>();
+  const extraTokens: Array<{ raw: string; noWksPrefix: string }> = [];
+  for (const s of [...(candidate.workspaceIds ?? []), ...(candidate.searchTokens ?? [])]) {
+    const cleaned = s.trim().toLowerCase();
+    if (!cleaned || seenExtra.has(cleaned)) continue;
+    seenExtra.add(cleaned);
+    extraTokens.push({
+      raw: cleaned,
+      noWksPrefix: cleaned.startsWith("wks_") ? cleaned.slice(4) : cleaned,
+    });
+  }
+
+  const words = `${nameLower} ${baseLower}`.split(/[\s._/-]+/).filter(Boolean);
+  const alphaWords = strippedLower
+    .split(/[\s._/-]+/)
+    .filter((w) => w.length > 0 && !/^\d+$/.test(w));
+  const acronym = alphaWords.map((w) => w[0]).join("");
+
+  return {
+    nameLower,
+    strippedLower,
+    strippedCompact,
+    baseLower,
+    shortLower,
+    titleLower,
+    words,
+    acronym,
+    extraTokens,
+  };
+}
+
+export function scorePreparedProjectJumpQuery(
+  prepared: PreparedProjectJumpSearchEntry,
   rawQuery?: string | null,
 ): number {
   const trimmed = (rawQuery ?? "").trim().toLowerCase();
@@ -1173,62 +1567,47 @@ export function scoreProjectJumpQuery(
   const tokens = trimmed.split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return 100;
 
-  const nameLower = candidate.projectName.trim().toLowerCase();
-  const strippedLower = stripLeadingDatePrefix(candidate.projectName).toLowerCase();
-  const pathParts = candidate.projectRootPath.split(/[/\\]+/).filter(Boolean);
-  const baseLower = (pathParts[pathParts.length - 1] ?? "").toLowerCase();
-  const shortLower = candidate.shortPath.toLowerCase();
-  const titleLower = (candidate.primaryWorkspaceTitle ?? "").toLowerCase();
-  const extraTokens = [
-    ...(candidate.workspaceIds ?? []),
-    ...(candidate.searchTokens ?? []),
-  ]
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-
-  const words = `${nameLower} ${baseLower}`.split(/[\s._/-]+/).filter(Boolean);
-  const alphaWords = strippedLower
-    .split(/[\s._/-]+/)
-    .filter((w) => w.length > 0 && !/^\d+$/.test(w));
-  const acronym = alphaWords.map((w) => w[0]).join("");
-
   let totalScore = 0;
   for (const rawToken of tokens) {
-    const token = rawToken.replace(/^#/, "");
+    const token = rawToken.startsWith("#") ? rawToken.slice(1) : rawToken;
     if (!token) continue;
     let tokenScore = 0;
-    if (nameLower === token || strippedLower === token || baseLower === token) {
+    if (
+      prepared.nameLower === token ||
+      prepared.strippedLower === token ||
+      prepared.baseLower === token
+    ) {
       tokenScore = 1000;
     } else if (
       token.length >= 4 &&
-      extraTokens.some(
+      prepared.extraTokens.some(
         (ext) =>
-          ext === token ||
-          ext.replace(/^wks_/, "") === token ||
-          ext.startsWith(token) ||
-          ext.replace(/^wks_/, "").startsWith(token),
+          ext.raw === token ||
+          ext.noWksPrefix === token ||
+          ext.raw.startsWith(token) ||
+          ext.noWksPrefix.startsWith(token),
       )
     ) {
       tokenScore = 950;
-    } else if (strippedLower.startsWith(token) || nameLower.startsWith(token)) {
+    } else if (prepared.strippedLower.startsWith(token) || prepared.nameLower.startsWith(token)) {
       tokenScore = 880;
-    } else if (words.some((w) => w === token)) {
+    } else if (prepared.words.some((w) => w === token)) {
       tokenScore = 820;
-    } else if (words.some((w) => w.startsWith(token))) {
+    } else if (prepared.words.some((w) => w.startsWith(token))) {
       tokenScore = 760;
-    } else if (acronym.length >= 2 && acronym.startsWith(token)) {
+    } else if (prepared.acronym.length >= 2 && prepared.acronym.startsWith(token)) {
       tokenScore = 720;
-    } else if (strippedLower.includes(token) || nameLower.includes(token)) {
+    } else if (prepared.strippedLower.includes(token) || prepared.nameLower.includes(token)) {
       tokenScore = 640;
-    } else if (baseLower.includes(token)) {
+    } else if (prepared.baseLower.includes(token)) {
       tokenScore = 560;
-    } else if (shortLower.includes(token)) {
+    } else if (prepared.shortLower.includes(token)) {
       tokenScore = 420;
-    } else if (extraTokens.some((ext) => ext.includes(token))) {
+    } else if (prepared.extraTokens.some((ext) => ext.raw.includes(token))) {
       tokenScore = 360;
-    } else if (token.length >= 2 && isSubsequenceMatch(token, strippedLower.replace(/\s+/g, ""))) {
+    } else if (token.length >= 2 && isSubsequenceMatch(token, prepared.strippedCompact)) {
       tokenScore = 300;
-    } else if (titleLower.includes(token)) {
+    } else if (prepared.titleLower.includes(token)) {
       tokenScore = 180;
     }
 
@@ -1239,6 +1618,21 @@ export function scoreProjectJumpQuery(
   }
 
   return totalScore;
+}
+
+export function scoreProjectJumpQuery(
+  candidate: Pick<
+    ProjectJumpCandidate,
+    "projectName" | "projectRootPath" | "shortPath" | "primaryWorkspaceTitle"
+  > & {
+    workspaceIds?: string[];
+    searchTokens?: string[];
+  },
+  rawQuery?: string | null,
+): number {
+  const trimmed = (rawQuery ?? "").trim();
+  if (!trimmed) return 100;
+  return scorePreparedProjectJumpQuery(prepareProjectJumpSearchEntry(candidate), trimmed);
 }
 
 export const SessionRelationKindSchema = z.enum([
@@ -1265,6 +1659,7 @@ export const SessionLineageNodeSchema = z.object({
   provider: z.string(),
   model: z.string(),
   providerSessionId: z.string().nullable().optional(),
+  externalSource: z.enum(["antigravity-ide", "antigravity-cli", "vault"]).nullable().optional(),
   relationKind: SessionRelationKindSchema.optional(),
   routedByAgentId: z.string().nullable().optional(),
   createdAt: z.string().nullable(),
@@ -1285,6 +1680,7 @@ export const manageSessionLineageRpc = defineRpc({
     workspaceId: z.string().optional(),
     agentId: z.string().optional(),
     autoFixTitles: z.boolean().optional(),
+    referencedIds: z.array(z.string()).max(60).optional(),
     source: z
       .enum(["lineage-bar", "settings-ui", "slash-command", "command-center", "agent-tool"])
       .optional(),
@@ -1300,6 +1696,7 @@ export const manageSessionLineageRpc = defineRpc({
     colleagues: z.array(SessionLineageNodeSchema).optional(),
     projectPeers: z.array(SessionLineageNodeSchema).optional(),
     directory: z.array(SessionLineageNodeSchema).optional(),
+    referencedNodes: z.array(SessionLineageNodeSchema).optional(),
     reconcileSummary: z.object({
       untitledFound: z.number(),
       renamedCount: z.number(),
@@ -1557,6 +1954,14 @@ export const manageRelayHealthRpc = defineRpc({
   }),
 });
 
+export const HarnessLabelDriftItemSchema = z.object({
+  id: z.string(),
+  paseo: z.string(),
+  desired: z.string(),
+});
+
+export type HarnessLabelDriftItem = z.infer<typeof HarnessLabelDriftItemSchema>;
+
 export const HarnessCatalogItemSchema = z.object({
   provider: z.string(),
   paseoModelCount: z.number(),
@@ -1564,23 +1969,40 @@ export const HarnessCatalogItemSchema = z.object({
   inSync: z.boolean(),
   topModels: z.array(z.string()),
   missingInPaseo: z.array(z.string()),
+  labelDrift: z.array(HarnessLabelDriftItemSchema).optional(),
+  orderDrift: z.boolean().optional(),
 });
 
 export type HarnessCatalogItem = z.infer<typeof HarnessCatalogItemSchema>;
 
+export const PaidProxyDisabledAccountSchema = z.object({
+  email: z.string(),
+  tier: z.string(),
+  reason: z.string(),
+  geminiPct: z.number(),
+  claudePct: z.number(),
+});
+
+export type PaidProxyDisabledAccount = z.infer<typeof PaidProxyDisabledAccountSchema>;
+
 export const manageHarnessCatalogsRpc = defineRpc({
   name: "finder.manage_harness_catalogs",
   input: z.object({
-    action: z.enum(["status", "sync", "refresh"]).default("status"),
+    action: z.enum(["status", "sync", "refresh", "enable_paid_routes"]).default("status"),
   }),
   output: z.object({
     ok: z.boolean(),
-    action: z.enum(["status", "sync", "refresh"]),
+    action: z.enum(["status", "sync", "refresh", "enable_paid_routes"]),
     catalogSignature: z.string(),
+    catalogSource: z.string().optional(),
+    agyCliVersion: z.string().nullable().optional(),
     syncedAt: z.string(),
     antigravityTotal: z.number(),
+    readyModelCount: z.number().optional(),
+    exhaustedModelCount: z.number().optional(),
     nativeEffortCount: z.number(),
     bridgeCount: z.number(),
+    paidProxyDisabledAccounts: z.array(PaidProxyDisabledAccountSchema).optional(),
     harnesses: z.array(HarnessCatalogItemSchema),
     actions: z.array(z.string()),
     issues: z.array(z.string()),
@@ -1598,23 +2020,92 @@ export const PinPrefixWorkspaceItemSchema = z.object({
   updated: z.boolean(),
 });
 
+export const PinPrefixMismatchItemSchema = z.object({
+  workspaceId: z.string(),
+  title: z.string(),
+  pinned: z.boolean(),
+  primaryAgentTitle: z.string().nullable(),
+  kind: z.enum(["unpinned_with_pin_prefix", "duplicate_pin_title", "duplicate_foreign_title"]),
+  duplicateWithWorkspaceIds: z.array(z.string()),
+  suggestedTitle: z.string().nullable(),
+  reason: z.string(),
+});
+
 export const managePinPrefixRpc = defineRpc({
   name: "finder.manage_pin_prefix",
   input: z.object({
-    action: z.enum(["status", "inspect", "sync"]).default("status"),
+    action: z
+      .enum(["status", "inspect", "sync", "audit_mismatches", "repair_mismatch"])
+      .default("status"),
     workspaceId: z.string().optional(),
     prefix: z.string().optional(),
+    targetTitle: z.string().nullable().optional(),
     dryRun: z.boolean().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
-    action: z.enum(["status", "inspect", "sync"]),
+    action: z.enum(["status", "inspect", "sync", "audit_mismatches", "repair_mismatch"]),
     prefix: z.string(),
     pinnedCount: z.number(),
     withPrefixCount: z.number(),
     missingPrefixCount: z.number(),
     updatedCount: z.number(),
+    blockedCount: z.number().optional(),
+    mismatchCount: z.number().optional(),
+    repairedCount: z.number().optional(),
     items: z.array(PinPrefixWorkspaceItemSchema),
+    mismatches: z.array(PinPrefixMismatchItemSchema).optional(),
+    message: z.string(),
+    durationMs: z.number(),
+  }),
+});
+
+export const reorderMarkdownTableRpc = defineRpc({
+  name: "finder.reorder_markdown_table",
+  input: z.object({
+    filePath: z.string().min(1),
+    workspaceId: z.string().optional(),
+    workspaceRoot: z.string().optional(),
+    tableIndex: z.number().int().min(0).optional(),
+    expectedHeaders: z.array(z.string()).optional(),
+    firstRowCells: z.array(z.string()).optional(),
+    columnOrder: z.array(z.number().int().min(0)).min(2),
+    dryRun: z.boolean().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    changed: z.boolean(),
+    dryRun: z.boolean(),
+    resolvedPath: z.string(),
+    tableIndex: z.number().int(),
+    startLine: z.number().int(),
+    endLine: z.number().int(),
+    previousHeaders: z.array(z.string()),
+    nextHeaders: z.array(z.string()),
+    previewTableMarkdown: z.string().optional(),
+    message: z.string(),
+    durationMs: z.number(),
+  }),
+});
+
+export const readMarkdownSourceRpc = defineRpc({
+  name: "finder.read_markdown_source",
+  input: z.object({
+    filePath: z.string().min(1),
+    workspaceId: z.string().optional(),
+    workspaceRoot: z.string().optional(),
+    tableIndex: z.number().int().min(0).optional(),
+    expectedHeaders: z.array(z.string()).optional(),
+    firstRowCells: z.array(z.string()).optional(),
+    columnCount: z.number().int().min(1).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    resolvedPath: z.string(),
+    content: z.string(),
+    lineCount: z.number().int(),
+    sizeBytes: z.number().int(),
+    matchedTableMarkdown: z.string().optional(),
     message: z.string(),
     durationMs: z.number(),
   }),
@@ -1626,3 +2117,7 @@ export {
   QuotaQueueAgentEntrySchema,
   QuotaQueueReceiptSchema,
 } from "./quota-queue-contracts";
+
+export * from "./send-ack-guard-contracts";
+
+export * from "./media-player-contracts";

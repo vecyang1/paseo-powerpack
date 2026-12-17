@@ -3,6 +3,7 @@ import type {
   IntakeDecisionItem,
   manageIntakeDecisionsRpc,
 } from "../shared/intake-decisions-contracts";
+import { mountPluginModalPopover, unmountPluginModalPopover } from "./dom-overlay-guard";
 import { navigateToPaseoWorkspace } from "./schedule-runs-web";
 import { syncPaseoThemeCssVariables } from "./theme-web";
 import type { MinimalWindow } from "./web";
@@ -347,7 +348,7 @@ export async function openIntakeDecisionsDrawer(
   const isZh = detectZhLocale(window);
 
   const existing = doc.getElementById(DRAWER_ID);
-  if (existing) existing.remove();
+  if (existing) unmountPluginModalPopover(existing);
 
   const overlay = doc.createElement("div");
   overlay.id = DRAWER_ID;
@@ -367,7 +368,7 @@ export async function openIntakeDecisionsDrawer(
 
   const closeDrawer = () => {
     window.removeEventListener("keydown", onModalKeyDown, true);
-    overlay.remove();
+    unmountPluginModalPopover(overlay);
   };
 
   overlay.addEventListener("click", (ev) => {
@@ -742,7 +743,7 @@ export async function openIntakeDecisionsDrawer(
   };
 
   window.addEventListener("keydown", onModalKeyDown, true);
-  doc.body.appendChild(overlay);
+  mountPluginModalPopover(overlay, doc.body);
   await loadList(false);
   return true;
 }

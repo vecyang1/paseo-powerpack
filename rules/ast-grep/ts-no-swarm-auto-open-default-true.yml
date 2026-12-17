@@ -1,0 +1,16 @@
+id: ts-no-swarm-auto-open-default-true
+language: typescript
+severity: error
+files:
+  - "client/swarm-workflow-web.ts"
+message: "Keep DEFAULT_SWARM_WORKFLOW_PREFS.autoOpenSwarmTabOnStart set to false (opt-in) so entering a Swarm session never steals focus away from chat. Gate opt-in auto-open through shouldAutoOpenSwarmPanel from shared/swarm-workflow-contracts.ts."
+rule:
+  pattern:
+    context: "const _ = { autoOpenSwarmTabOnStart: true }"
+    selector: pair
+  inside:
+    kind: variable_declarator
+    has:
+      kind: identifier
+      regex: "^DEFAULT_SWARM_WORKFLOW_PREFS$"
+    stopBy: end

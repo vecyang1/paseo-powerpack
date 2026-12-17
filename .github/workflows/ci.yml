@@ -23,6 +23,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -33,8 +35,21 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Install ast-grep CLI
+        run: npm install -g @ast-grep/cli && ast-grep --version
+
+      - name: Materialize legacy-900c50c fixture
+        run: |
+          mkdir -p /tmp/legacy-900c50c
+          git archive 900c50c | tar -x -C /tmp/legacy-900c50c
+          ln -s "$GITHUB_WORKSPACE/node_modules" /tmp/legacy-900c50c/node_modules
+          echo "PASEO_LEGACY_900C50C_DIR=/tmp/legacy-900c50c" >> "$GITHUB_ENV"
+
       - name: Typecheck
         run: npm run typecheck
+
+      - name: AST-grep scan
+        run: ast-grep scan
 
       - name: Run tests
         run: npm test

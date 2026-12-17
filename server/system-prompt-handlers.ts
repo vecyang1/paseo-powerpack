@@ -1,13 +1,25 @@
-import { execFileSync } from "node:child_process";
-import * as fs from "node:fs";
+import { execFile } from "node:child_process";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { promisify } from "node:util";
 import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type {
   inspectSystemPromptRpc,
   SystemPromptSection,
 } from "../shared/contracts.ts";
+
+const execFileAsync = promisify(execFile);
+
+async function pathExistsAsync(targetPath: string): Promise<boolean> {
+  try {
+    await fs.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export function inspectPromptBoundary(raw: string): {
   boundaryOk: boolean;
@@ -138,19 +150,19 @@ export async function handleInspectSystemPrompt(
   let mtime: string | null = null;
 
   try {
-    if (fs.existsSync(configPath)) {
-      const stat = fs.statSync(configPath);
-      mtime = stat.mtime.toISOString();
-      const content = fs.readFileSync(configPath, "utf-8");
-      const parsed = JSON.parse(content) as {
-        daemon?: { appendSystemPrompt?: string; systemPrompt?: string };
-        systemPrompt?: string;
-      };
-      appendSystemPrompt = parsed.daemon?.appendSystemPrompt ?? "";
-      systemPrompt = parsed.daemon?.systemPrompt ?? parsed.systemPrompt ?? "";
-    }
+    const stat = await fs.stat(configPath);
+    mtime = stat.mtime.toISOString();
+    const content = await fs.readFile(configPath, "utf-8");
+    const parsed = JSON.parse(content) as {
+      daemon?: { appendSystemPrompt?: string; systemPrompt?: string };
+      systemPrompt?: string;
+    };
+    appendSystemPrompt = parsed.daemon?.appendSystemPrompt ?? "";
+    systemPrompt = parsed.daemon?.systemPrompt ?? parsed.systemPrompt ?? "";
   } catch (err) {
-    appendSystemPrompt = `Error reading config.json: ${err instanceof Error ? err.message : String(err)}`;
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      appendSystemPrompt = `Error reading config.json: ${err instanceof Error ? err.message : String(err)}`;
+    }
   }
 
   if (input.action === "normalize_boundary" && appendSystemPrompt) {
@@ -161,15 +173,23 @@ export async function handleInspectSystemPrompt(
         "/opt/homebrew/bin/paseo",
         "/Applications/Paseo.app/Contents/Resources/bin/paseo",
       ];
-      const paseoBin = paseoCandidates.find((p) => fs.existsSync(p)) ?? "paseo";
-      execFileSync(
+      let paseoBin = "paseo";
+      for (const candidate of paseoCandidates) {
+        if (await pathExistsAsync(candidate)) {
+          paseoBin = candidate;
+          break;
+        }
+      }
+      await execFileAsync(
         paseoBin,
         ["daemon", "config", "set", "--string", "--", "daemon.appendSystemPrompt", normalized],
-        { timeout: 15_000, stdio: "pipe" },
+        { timeout: 15_000 },
       );
       appendSystemPrompt = normalized;
-      if (fs.existsSync(configPath)) {
-        mtime = fs.statSync(configPath).mtime.toISOString();
+      try {
+        mtime = (await fs.stat(configPath)).mtime.toISOString();
+      } catch {
+        // ignore
       }
     }
   }

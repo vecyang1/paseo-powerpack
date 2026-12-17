@@ -288,3 +288,171 @@ test("Multi-Model Race 4: configure and reset persist SSOT defaults", async () =
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+function writeAgentRecord(home: string, rec: Record<string, unknown>) {
+  const bucket = path.join(home, "agents", "bucket-a");
+  fs.mkdirSync(bucket, { recursive: true });
+  fs.writeFileSync(path.join(bucket, `${String(rec.id)}.json`), JSON.stringify(rec));
+}
+
+function recordingPaseo() {
+  const agentCreates: Array<Record<string, unknown>> = [];
+  let n = 0;
+  const paseo = {
+    workspaces: {
+      create: async () => {
+        n += 1;
+        const idx = n;
+        return {
+          id: `wks_c${idx}`,
+          directory: `/tmp/wt-c${idx}`,
+          agents: {
+            create: async (opts: Record<string, unknown>) => {
+              agentCreates.push(opts);
+              return { id: `ag_c${idx}`, send: async () => undefined };
+            },
+          },
+        };
+      },
+      ref: () => ({ archive: async () => ({ archivedAt: null, error: null }) }),
+    },
+  };
+  return { paseo, agentCreates };
+}
+
+const GIT_DEP = (repoDir: string) => (cwd: string) => ({
+  cwd,
+  isGit: true,
+  repoRoot: repoDir,
+  currentBranch: "main",
+  defaultBaseRef: "origin/main",
+});
+
+const TWO_CONTENDERS = [
+  { profile: "Hydrogen", provider: "antigravity", model: "gemini-4-hydrogen" },
+  { profile: "Opus", provider: "claude", model: "claude-opus-5-5" },
+];
+
+test("Multi-Model Race 5: launch from a session mounts contenders via race-parent labels, never the native parent label", async () => {
+  const { dir, repoDir } = makeTempPaseoHome();
+  const { paseo, agentCreates } = recordingPaseo();
+  try {
+    const dry = await handleManageMultiModelRace(
+      { action: "dry_run", cwd: repoDir, prompt: "p", contenders: TWO_CONTENDERS, parentAgentId: "ag-parent", parentWorkspaceId: "wks_parent" },
+      { paseoHome: dir, inspectGit: GIT_DEP(repoDir) },
+    );
+    assert.equal(dry.ok, true);
+    assert.equal(dry.preview?.attachToParent, true);
+    assert.equal(dry.preview?.parentAgentId, "ag-parent");
+    assert.equal(dry.preview?.parentWorkspaceId, "wks_parent");
+    assert.equal(agentCreates.length, 0, "dry_run must not create anything");
+
+    const launched = await handleManageMultiModelRace(
+      { action: "launch", cwd: repoDir, prompt: "p", contenders: TWO_CONTENDERS, parentAgentId: "ag-parent", parentWorkspaceId: "wks_parent", createdBy: "agent" },
+      { paseoHome: dir, paseo: paseo as never, inspectGit: GIT_DEP(repoDir) },
+    );
+    assert.equal(launched.ok, true);
+    assert.equal(agentCreates.length, 2);
+    for (const opts of agentCreates) {
+      const labels = opts.labels as Record<string, string>;
+      assert.equal(labels["relation-kind"], "race-contender");
+      assert.equal(labels["race-parent-agent-id"], "ag-parent");
+      assert.equal(labels["race-parent-workspace-id"], "wks_parent");
+      assert.equal(labels["paseo.parent-agent-id"], undefined, "native label would inflate subagent counts and wake the parent");
+      assert.equal("parent" in opts, false, "SDK `parent` option writes the native label too");
+    }
+    assert.equal(launched.launchedRace?.parentAgentId, "ag-parent");
+    const stored = await loadRacesLedger(dir);
+    assert.equal(stored[0]?.parentAgentId, "ag-parent");
+    assert.equal(stored[0]?.parentWorkspaceId, "wks_parent");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Multi-Model Race 6: workspace-only parent resolves to the workspace root session; attachToParent false and config default detach", async () => {
+  const { dir, repoDir } = makeTempPaseoHome();
+  writeAgentRecord(dir, { id: "ag-root", workspaceId: "wks_p", createdAt: "2026-12-01T00:00:00Z", labels: {} });
+  writeAgentRecord(dir, {
+    id: "ag-tab-child",
+    workspaceId: "wks_p",
+    createdAt: "2026-11-01T00:00:00Z",
+    labels: { "paseo.parent-agent-id": "ag-root" },
+  });
+  writeAgentRecord(dir, { id: "ag-old", workspaceId: "wks_p", createdAt: "2026-10-01T00:00:00Z", archivedAt: "2026-10-02T00:00:00Z", labels: {} });
+  try {
+    const viaWs = await handleManageMultiModelRace(
+      { action: "dry_run", cwd: repoDir, prompt: "p", contenders: TWO_CONTENDERS, parentWorkspaceId: "wks_p" },
+      { paseoHome: dir, inspectGit: GIT_DEP(repoDir) },
+    );
+    assert.equal(viaWs.preview?.parentAgentId, "ag-root", "earliest live root, not the older tab child or archived agent");
+
+    const detached = await handleManageMultiModelRace(
+      { action: "dry_run", cwd: repoDir, prompt: "p", contenders: TWO_CONTENDERS, parentAgentId: "ag-root", attachToParent: false },
+      { paseoHome: dir, inspectGit: GIT_DEP(repoDir) },
+    );
+    assert.equal(detached.preview?.attachToParent, false);
+    assert.equal(detached.preview?.parentAgentId, null);
+
+    await handleManageMultiModelRace({ action: "configure", config: { attachToParentByDefault: false } }, { paseoHome: dir });
+    assert.equal((await loadRaceConfig(dir)).attachToParentByDefault, false);
+    const { paseo, agentCreates } = recordingPaseo();
+    await handleManageMultiModelRace(
+      { action: "launch", cwd: repoDir, prompt: "p", contenders: TWO_CONTENDERS, parentAgentId: "ag-root" },
+      { paseoHome: dir, paseo: paseo as never, inspectGit: GIT_DEP(repoDir) },
+    );
+    for (const opts of agentCreates) {
+      assert.equal((opts.labels as Record<string, string>)["race-parent-agent-id"], undefined);
+    }
+    const reset = await handleManageMultiModelRace({ action: "reset" }, { paseoHome: dir });
+    assert.equal(reset.config.attachToParentByDefault, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Multi-Model Race 7: a pre-T-195 ledger without parent fields still loads", async () => {
+  const { dir } = makeTempPaseoHome();
+  try {
+    fs.mkdirSync(path.join(dir, "vec-races"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "vec-races", "races.json"),
+      JSON.stringify({ version: 1, races: [{ raceId: "race-old", contenders: [{ slotId: "c1", provider: "claude" }] }] }),
+    );
+    const races = await loadRacesLedger(dir);
+    assert.equal(races.length, 1);
+    assert.equal(races[0]?.parentAgentId, null);
+    assert.equal(races[0]?.parentWorkspaceId, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Multi-Model Race 8: workspace-only parent skips colleague and race-contender sessions like the sidebar does", async () => {
+  const { dir, repoDir } = makeTempPaseoHome();
+  // All three are older than the real root and carry no native parent label.
+  writeAgentRecord(dir, {
+    id: "ag-colleague",
+    workspaceId: "wks_p",
+    createdAt: "2026-11-01T00:00:00Z",
+    labels: { "relation-kind": "colleague", "colleague-of": "ag-root" },
+  });
+  writeAgentRecord(dir, {
+    id: "ag-contender",
+    workspaceId: "wks_p",
+    createdAt: "2026-11-02T00:00:00Z",
+    labels: { "relation-kind": "race-contender", "race-parent-agent-id": "ag-root", "race-id": "r1" },
+  });
+  writeAgentRecord(dir, { id: "ag-legacy-child", workspaceId: "wks_p", createdAt: "2026-11-03T00:00:00Z", parentAgentId: "ag-root" });
+  writeAgentRecord(dir, { id: "ag-root", workspaceId: "wks_p", createdAt: "2026-12-01T00:00:00Z", labels: {} });
+  try {
+    const out = await handleManageMultiModelRace(
+      { action: "dry_run", cwd: repoDir, prompt: "p", contenders: TWO_CONTENDERS, parentWorkspaceId: "wks_p" },
+      { paseoHome: dir, inspectGit: GIT_DEP(repoDir) },
+    );
+    assert.equal(out.preview?.parentAgentId, "ag-root");
+    assert.equal(out.preview?.parentWorkspaceId, "wks_p");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -321,8 +321,8 @@ function isGenericMultiSitePath(normalizedPathname: string): boolean {
 /**
  * An opaque resource identifier (e.g. `DbYBm_xjv78`, `1234567890123456`, `id6796377172`) specific
  * enough to link `/p/DbYBm_xjv78/` to `instagram.com/reel/DbYBm_xjv78/`. Plain lowercase hyphenated
- * product slugs like `demo-app` or `privacy-policy` are explicitly rejected because they
- * collide across unrelated origins (e.g. `apps.apple.com` vs `example.com`).
+ * product slugs like `merchant-glance` or `privacy-policy` are explicitly rejected because they
+ * collide across unrelated origins (e.g. `apps.apple.com` vs `vectoryang.com`).
  */
 function isOpaqueDistinctiveId(segment: string): boolean {
   if (segment.length < 6) return false;

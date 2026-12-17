@@ -16,6 +16,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ensureHarness, resolveHarnessSetup, sleep } from "./paseo-harness.mts";
+import {
+  SIDEBAR_WORKSPACE_CADENCE_BADGE_PREFIX,
+  WORKSPACE_HEADER_CADENCE_BADGE_PREFIX,
+} from "../shared/legacy-coexistence-dom";
 
 const args = process.argv.slice(2);
 const argValue = (flag: string) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
@@ -51,8 +55,8 @@ async function run(page: Page, shots: string[]): Promise<void> {
   let firstMountedMs: number | null = null;
   let hydratedMs: number | null = null;
   for (let i = 0; i < 35; i += 1) {
-    const state = await page.evaluate(() => {
-      const badges = Array.from(document.querySelectorAll('[data-testid^="sidebar-workspace-cadence-badge-"]'));
+    const state = await page.evaluate((sidebarPrefix: string) => {
+      const badges = Array.from(document.querySelectorAll(`[data-testid^="${sidebarPrefix}"]`));
       const bareCount = badges.filter((b) =>
         /^(?:Cadence|定时任务节奏): [0-9a-f]{8}(?:\s|\(|$)/i.test(b.getAttribute("title") ?? ""),
       ).length;
@@ -61,7 +65,7 @@ async function run(page: Page, shots: string[]): Promise<void> {
         return /^(?:Cadence|定时任务节奏): AG · [a-z0-9-]+(?:\s|\(|$)/i.test(title);
       }).length;
       return { total: badges.length, bareCount, provisionalOnlyCount };
-    });
+    }, SIDEBAR_WORKSPACE_CADENCE_BADGE_PREFIX);
     if (state.total > 0 && firstMountedMs === null) {
       firstMountedMs = Date.now() - waitStarted;
     }
@@ -73,22 +77,23 @@ async function run(page: Page, shots: string[]): Promise<void> {
   }
   await sleep(300);
 
-  const sidebarReport = await page.evaluate((focusWs: string | undefined) => {
-    const rows = Array.from(document.querySelectorAll('[data-testid^="sidebar-workspace-row-"]'));
-    const badges = Array.from(document.querySelectorAll('[data-testid^="sidebar-workspace-cadence-badge-"]'));
-    const rowRoleSample = rows.slice(0, 5).map((r) => ({
-      testId: r.getAttribute("data-testid"),
-      role: r.getAttribute("role"),
-      text: (r.textContent || "").trim().slice(0, 60),
-    }));
-    const cadenceLikeRows = rows
-      .filter((r) => /\b(Run |sentinel|cadence|audit|health)\b/i.test(r.textContent || ""))
-      .map((r) => ({
+  const sidebarReport = await page.evaluate(
+    ({ focusWs, sidebarPrefix }: { focusWs: string | undefined; sidebarPrefix: string }) => {
+      const rows = Array.from(document.querySelectorAll('[data-testid^="sidebar-workspace-row-"]'));
+      const badges = Array.from(document.querySelectorAll(`[data-testid^="${sidebarPrefix}"]`));
+      const rowRoleSample = rows.slice(0, 5).map((r) => ({
         testId: r.getAttribute("data-testid"),
-        text: (r.textContent || "").trim().slice(0, 80),
-        hasBadge: Boolean(r.querySelector('[data-testid^="sidebar-workspace-cadence-badge-"]')),
-        badgeTitle: r.querySelector('[data-testid^="sidebar-workspace-cadence-badge-"]')?.getAttribute("title") ?? null,
+        role: r.getAttribute("role"),
+        text: (r.textContent || "").trim().slice(0, 60),
       }));
+      const cadenceLikeRows = rows
+        .filter((r) => /\b(Run |sentinel|cadence|audit|health)\b/i.test(r.textContent || ""))
+        .map((r) => ({
+          testId: r.getAttribute("data-testid"),
+          text: (r.textContent || "").trim().slice(0, 80),
+          hasBadge: Boolean(r.querySelector(`[data-testid^="${sidebarPrefix}"]`)),
+          badgeTitle: r.querySelector(`[data-testid^="${sidebarPrefix}"]`)?.getAttribute("title") ?? null,
+        }));
     const badgeDetails = badges.map((b) => {
       const rect = b.getBoundingClientRect();
       const row = b.closest('[data-testid^="sidebar-workspace-row-"]');
@@ -118,7 +123,7 @@ async function run(page: Page, shots: string[]): Promise<void> {
       badgeDetails,
       focusMatch,
     };
-  }, FOCUS_WS);
+  }, { focusWs: FOCUS_WS, sidebarPrefix: SIDEBAR_WORKSPACE_CADENCE_BADGE_PREFIX });
 
   console.log("cadenceLikeRows:", JSON.stringify(sidebarReport.cadenceLikeRows, null, 2));
   console.log(`hydrationTiming: firstMounted=${firstMountedMs ?? "never"}ms hydrated=${hydratedMs ?? "timeout"}ms`);
@@ -176,9 +181,9 @@ async function run(page: Page, shots: string[]): Promise<void> {
   if (navTarget) {
     await page.click(`[data-testid="${navTarget}"]`);
     await sleep(1200);
-    const headerReport = await page.evaluate(() => {
+    const headerReport = await page.evaluate((headerPrefix: string) => {
       const headers = Array.from(document.querySelectorAll('[data-testid="workspace-header-title"]'));
-      const headerBadges = Array.from(document.querySelectorAll('[data-testid^="workspace-header-cadence-badge-"]'));
+      const headerBadges = Array.from(document.querySelectorAll(`[data-testid^="${headerPrefix}"]`));
       return {
         headerCount: headers.length,
         headersInfo: headers.map((h) => {
@@ -199,7 +204,7 @@ async function run(page: Page, shots: string[]): Promise<void> {
           };
         }),
       };
-    });
+    }, WORKSPACE_HEADER_CADENCE_BADGE_PREFIX);
     const visibleHeaderBadge = headerReport.headerBadges.find((b: any) => b.visible && b.hasSvg);
     check(
       "active visible workspace header mounts cadence badge with resolved name",

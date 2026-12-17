@@ -1,0 +1,56 @@
+id: ts-no-unfiltered-file-pane-queryselector
+language: typescript
+severity: error
+files:
+  - "client/**/*.ts"
+  - "client/**/*.tsx"
+message: "Never call unfiltered `querySelector` for `[data-testid=\"file-panel-bar\"]`, `[data-testid=\"markdown-preview-frame\"]`, or `[data-testid=\"paseo-finder-file-path-bar\"]`. Paseo v0.17.5+ (PR #10195) keeps background file tabs mounted inside hidden `display: none` RetainedPanel wrappers, so `querySelector` silently hijacks hidden tab #0. Use `findVisibleFilePaneElement` / `queryVisibleFilePaneElements` from `client/markdown-link-web.ts`."
+rule:
+  any:
+    - pattern: $ROOT.querySelector($SEL)
+    - pattern: $ROOT.querySelector<$TYPE>($SEL)
+    - pattern: $ROOT.querySelector?.($SEL)
+    - pattern: $ROOT.querySelector?.<$TYPE>($SEL)
+constraints:
+  SEL:
+    regex: "(file-panel-bar|markdown-preview-frame|paseo-finder-file-path-bar)"
+---
+id: ts-no-raw-file-opentab-linestart
+language: typescript
+severity: error
+files:
+  - "client/**/*.ts"
+  - "client/**/*.tsx"
+  - "index.client.ts"
+  - "index.client.tsx"
+ignores:
+  - "client/markdown-link-web.ts"
+message: "Never call `openTab({ ..., target: { kind: \"file\", ..., lineStart } })` directly outside `client/markdown-link-web.ts`. Paseo's TextFilePanel forces Markdown files into raw CodeMirror Source mode whenever `lineStart` is truthy (PR #7614). Route through `openResolvedFileInPaseoWorkspace` and `shouldOpenMarkdownLineInPreview` in `shared/markdown-link-contracts.ts`."
+rule:
+  pattern: $ST.openTab($ARG)
+  has:
+    stopBy: end
+    kind: pair
+    all:
+      - has:
+          field: key
+          regex: "^target$"
+      - has:
+          field: value
+          all:
+            - has:
+                stopBy: end
+                kind: pair
+                all:
+                  - has:
+                      field: key
+                      regex: "^kind$"
+                  - has:
+                      field: value
+                      regex: "^[\"']file[\"']$"
+            - has:
+                stopBy: end
+                kind: pair
+                has:
+                  field: key
+                  regex: "^lineStart$"

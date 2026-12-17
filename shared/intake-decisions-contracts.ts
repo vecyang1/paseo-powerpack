@@ -76,11 +76,89 @@ export const ExternalScanSummarySchema = z.object({
 
 export type ExternalScanSummary = z.infer<typeof ExternalScanSummarySchema>;
 
+export const SignalAuditNoiseActorSchema = z.object({
+  actor: z.string(),
+  count: z.number(),
+});
+
+export const SignalAuditSummarySchema = z.object({
+  generatedAt: z.string().nullable().optional(),
+  windowDays: z.number(),
+  needsAttention: z.boolean(),
+  ossTotal: z.number(),
+  ossSpawned: z.number(),
+  ossProductive: z.number(),
+  ossNoopWaste: z.number(),
+  ossWasteRate: z.number(),
+  ossSuppressedHigh: z.number(),
+  ciBillingLocked: z.number(),
+  topNoiseActors: z.array(SignalAuditNoiseActorSchema),
+  recommendationsCount: z.number(),
+  appliedCount: z.number(),
+});
+
+export type SignalAuditSummary = z.infer<typeof SignalAuditSummarySchema>;
+
+export const MetaEvolutionOwnerBatchSchema = z.object({
+  ownerKey: z.string(),
+  ownerLabel: z.string(),
+  count: z.number(),
+  maxSeverity: z.string(),
+  status: z.string(),
+  cooldownUntil: z.string().nullable().optional(),
+  titles: z.array(z.string()),
+});
+
+export type MetaEvolutionOwnerBatch = z.infer<typeof MetaEvolutionOwnerBatchSchema>;
+
+export const MetaEvolutionHumanDecisionSchema = z.object({
+  id: z.string(),
+  ownerKey: z.string(),
+  severity: z.string(),
+  title: z.string(),
+  reason: z.string(),
+});
+
+export type MetaEvolutionHumanDecision = z.infer<typeof MetaEvolutionHumanDecisionSchema>;
+
+export const MetaEvolutionSummarySchema = z.object({
+  generatedAt: z.string().nullable().optional(),
+  dryRun: z.boolean(),
+  windowDays: z.number(),
+  hotDays: z.number(),
+  enabled: z.boolean(),
+  maxOpenMetaTasks: z.number(),
+  cooldownDays: z.number(),
+  openMetaTasksCount: z.number(),
+  availableSlots: z.number(),
+  candidatesTotal: z.number(),
+  safeAutoHealCount: z.number(),
+  autoDispatchEngineeringCount: z.number(),
+  humanDecisionCount: z.number(),
+  ownerBatchesCount: z.number(),
+  readyBatchesCount: z.number(),
+  ownerBatches: z.array(MetaEvolutionOwnerBatchSchema),
+  humanDecisions: z.array(MetaEvolutionHumanDecisionSchema),
+  dispatchedCount: z.number(),
+  errors: z.array(z.string()),
+});
+
+export type MetaEvolutionSummary = z.infer<typeof MetaEvolutionSummarySchema>;
+
 export const manageIntakeDecisionsRpc = defineRpc({
   name: "finder.manage_intake_decisions",
   input: z.object({
     action: z
-      .enum(["list", "preview_answer", "answer", "resolve_done", "tune_config", "scan_external"])
+      .enum([
+        "list",
+        "preview_answer",
+        "answer",
+        "resolve_done",
+        "tune_config",
+        "scan_external",
+        "audit_signals",
+        "meta_evolve",
+      ])
       .default("list"),
     refresh: z.boolean().optional(),
     taskId: z.string().optional(),
@@ -92,11 +170,23 @@ export const manageIntakeDecisionsRpc = defineRpc({
     dryRun: z.boolean().optional(),
     sources: z.string().optional(),
     force: z.boolean().optional(),
+    days: z.number().int().min(0).max(90).optional(),
+    applySafe: z.boolean().optional(),
+    windowDays: z.number().int().min(7).max(180).optional(),
   }),
   output: z.object({
     ok: z.boolean(),
     available: z.boolean(),
-    action: z.enum(["list", "preview_answer", "answer", "resolve_done", "tune_config", "scan_external"]),
+    action: z.enum([
+      "list",
+      "preview_answer",
+      "answer",
+      "resolve_done",
+      "tune_config",
+      "scan_external",
+      "audit_signals",
+      "meta_evolve",
+    ]),
     generatedAt: z.string().nullable().optional(),
     totalTasks: z.number(),
     actionableBlockedCount: z.number(),
@@ -109,8 +199,17 @@ export const manageIntakeDecisionsRpc = defineRpc({
     includeSources: z.array(z.string()),
     githubScanIntervalMinutes: z.number(),
     emailScanIntervalMinutes: z.number(),
+    githubOssTriggerPolicy: z.string().optional(),
+    githubPrBotMinSeverity: z.string().optional(),
+    githubEmailOssFallback: z.boolean().optional(),
+    metaEvolutionEnabled: z.boolean().optional(),
+    maxOpenMetaTasks: z.number().optional(),
+    metaEvolutionWindowDays: z.number().optional(),
+    metaEvolutionCooldownDays: z.number().optional(),
     lastExternalScanAt: z.string().nullable().optional(),
     externalScan: ExternalScanSummarySchema.nullable().optional(),
+    signalAudit: SignalAuditSummarySchema.nullable().optional(),
+    metaEvolution: MetaEvolutionSummarySchema.nullable().optional(),
     items: z.array(IntakeDecisionItemSchema),
     preview: IntakeAnswerPreviewSchema.nullable().optional(),
     message: z.string(),

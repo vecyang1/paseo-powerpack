@@ -1,0 +1,45 @@
+id: ts-no-direct-workspaces-json-write
+language: typescript
+severity: error
+files:
+  - "server/**/*.ts"
+  - "client/**/*.ts"
+  - "shared/**/*.ts"
+  - "index.server.ts"
+message: "Never write, rename, or append to Paseo's `workspaces.json` directly from plugin code — Paseo's FileBackedWorkspaceRegistry caches `workspaces.json` in memory once at boot and silently clobbers external writes. Route all workspace moves through the authenticated daemon loopback bridge (`/api/vec/workspace-move`)."
+rule:
+  any:
+    - pattern: $FS.writeFile($TARGET, $$$)
+    - pattern: $FS.writeFileSync($TARGET, $$$)
+    - pattern: $FS.appendFile($TARGET, $$$)
+    - pattern: $FS.appendFileSync($TARGET, $$$)
+    - pattern: $FS.rename($SRC, $TARGET)
+    - pattern: $FS.renameSync($SRC, $TARGET)
+    - pattern: $FS.copyFile($SRC, $TARGET)
+    - pattern: $FS.copyFileSync($SRC, $TARGET)
+    - pattern: writeFile($TARGET, $$$)
+    - pattern: writeFileSync($TARGET, $$$)
+    - pattern: rename($SRC, $TARGET)
+    - pattern: renameSync($SRC, $TARGET)
+constraints:
+  TARGET:
+    regex: "workspaces\\.json"
+---
+id: tsx-no-direct-workspaces-json-write
+language: tsx
+severity: error
+files:
+  - "client/**/*.tsx"
+  - "index.client.tsx"
+message: "Never write, rename, or append to Paseo's `workspaces.json` directly from plugin code — route all workspace moves through the authenticated daemon loopback bridge (`/api/vec/workspace-move`)."
+rule:
+  any:
+    - pattern: $FS.writeFile($TARGET, $$$)
+    - pattern: $FS.writeFileSync($TARGET, $$$)
+    - pattern: $FS.appendFile($TARGET, $$$)
+    - pattern: $FS.appendFileSync($TARGET, $$$)
+    - pattern: $FS.rename($SRC, $TARGET)
+    - pattern: $FS.renameSync($SRC, $TARGET)
+constraints:
+  TARGET:
+    regex: "workspaces\\.json"

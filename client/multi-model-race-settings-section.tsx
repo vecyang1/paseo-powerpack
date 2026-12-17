@@ -10,6 +10,8 @@ import { Pressable, Text, View } from "react-native";
 import type { RpcOutput } from "@getpaseo/plugin";
 import { manageMultiModelRaceRpc } from "../shared/multi-model-race-contracts";
 import { openMultiModelRaceModal } from "./multi-model-race-web";
+import { extractCurrentWorkspaceAndAgent } from "./session-lineage-web";
+import { getWebWindow } from "./web";
 
 type RaceSnapshot = RpcOutput<typeof manageMultiModelRaceRpc>;
 
@@ -107,11 +109,16 @@ export function MultiModelRaceSettingsSection({
     }
     const first = profs[0];
     const second = profs.find((p) => p.provider !== first.provider) || profs[1];
+    const win = getWebWindow() as Window | null;
+    const ctx = win?.document ? extractCurrentWorkspaceAndAgent(win.document, win) : { agentId: null, workspaceId: null };
     invoke(
       {
         action: "dry_run",
         prompt: "Dry-run probe: verify parallel worktree branch plan",
         title: "probe",
+        parentAgentId: ctx.agentId ?? undefined,
+        parentWorkspaceId: ctx.workspaceId ?? undefined,
+        attachToParent: snap?.config.attachToParentByDefault ?? true,
         contenders: [
           {
             profileId: first.id,
@@ -139,6 +146,7 @@ export function MultiModelRaceSettingsSection({
   const isoValue = cfg?.defaultIsolation ?? "worktree";
   const maxValue = String(cfg?.maxContenders ?? 6);
   const showTrigger = cfg?.showNewWorkspaceTrigger ?? true;
+  const attachByDefault = cfg?.attachToParentByDefault ?? true;
 
   return (
     <SettingsSection
@@ -147,8 +155,8 @@ export function MultiModelRaceSettingsSection({
       <View style={styles.diagBox} testID="multi-model-race-settings-card">
         <Text style={styles.label}>
           {isZh
-            ? "单条提示词同时派发给多个模型/配置在独立 Worktree 并行实现，持久化台账存于 ~/.paseo/vec-races/races.json（⇧⌘M / /race）。"
-            : "Dispatch one prompt across multiple models or profiles in isolated worktrees, persisted in ~/.paseo/vec-races/races.json (⇧⌘M / /race)."}
+            ? "单条提示词同时派发给多个模型/配置在独立 Worktree 并行实现，并与 antigravity-ops peers race 共用同一持久化台账（⇧⌘M / /race）。"
+            : "Dispatch one prompt across multiple models or profiles in isolated worktrees, sharing one SSOT ledger with antigravity-ops peers race (⇧⌘M / /race)."}
         </Text>
         <Text style={styles.detail}>
           {snap
@@ -162,8 +170,8 @@ export function MultiModelRaceSettingsSection({
         {snap?.preview ? (
           <Text style={styles.detail}>
             {isZh
-              ? `最近预演：${snap.preview.isolation} · ${snap.preview.contenders.map((c) => `${c.profile} -> ${c.branch || "local"}`).join(" | ")}`
-              : `Last dry-run: ${snap.preview.isolation} · ${snap.preview.contenders.map((c) => `${c.profile} -> ${c.branch || "local"}`).join(" | ")}`}
+              ? `最近预演：${snap.preview.isolation} · ${snap.preview.contenders.map((c) => `${c.profile} -> ${c.branch || "local"}`).join(" | ")}${snap.preview.parentAgentId ? ` · race-parent-agent-id=${snap.preview.parentAgentId}` : snap.preview.attachToParent === false ? " · 顶层独立线程" : ""}`
+              : `Last dry-run: ${snap.preview.isolation} · ${snap.preview.contenders.map((c) => `${c.profile} -> ${c.branch || "local"}`).join(" | ")}${snap.preview.parentAgentId ? ` · race-parent-agent-id=${snap.preview.parentAgentId}` : snap.preview.attachToParent === false ? " · detached top-level" : ""}`}
           </Text>
         ) : null}
 
@@ -234,6 +242,21 @@ export function MultiModelRaceSettingsSection({
           invoke(
             { action: "configure", config: { showNewWorkspaceTrigger: val } },
             isZh ? "已更新入口显示开关" : "Updated New Workspace trigger setting",
+          )
+        }
+      />
+
+      <SettingsSwitch
+        label={
+          isZh
+            ? "从会话内发起赛马时默认挂载到该会话下"
+            : "Attach races launched in a thread under that thread"
+        }
+        value={attachByDefault}
+        onValueChange={(val) =>
+          invoke(
+            { action: "configure", config: { attachToParentByDefault: val } },
+            isZh ? "已更新赛马默认挂载设置" : "Updated race parent attachment default",
           )
         }
       />

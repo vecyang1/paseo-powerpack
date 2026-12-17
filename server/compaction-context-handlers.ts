@@ -1,5 +1,4 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
-import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -10,110 +9,56 @@ import {
   resolveAntigravityAutoCompactCeilingTokens,
   resolveAntigravityModelContextMaxTokens,
 } from "../shared/compaction-context-contracts";
+import {
+  type CachedAgentRecord,
+  getAgentIndex,
+  readJsonFileCached,
+  runWithConcurrency,
+} from "./agent-index-cache";
+import {
+  DEFAULT_TAIL_CHUNK_BYTES,
+  DEFAULT_TAIL_MAX_BYTES,
+  TranscriptMtimeCache,
+  readTranscriptTailChunk,
+  resetTranscriptPathCacheForTesting,
+  resolveAntigravityTranscriptPathFast,
+} from "./transcript-tail";
 
-interface RawAgentDiskRecord {
-  id?: string;
-  workspaceId?: string | null;
-  provider?: string;
-  model?: string | null;
-  config?: { model?: string | null };
-  persistence?: { sessionId?: string };
+type ParsedTranscriptMetrics = Omit<
+  AntigravityContextSnapshot,
+  "agentId" | "workspaceId" | "conversationId" | "model" | "contextWindowMaxTokens" | "autoCompactCeilingTokens"
+>;
+
+const transcriptMetricsCache = new TranscriptMtimeCache<ParsedTranscriptMetrics>(512);
+
+export function resetCompactionContextCacheForTesting(): void {
+  transcriptMetricsCache.clear();
+  resetTranscriptPathCacheForTesting();
 }
 
-function extractConversationIdFromRecord(record: RawAgentDiskRecord): string | null {
-  const sid = record.persistence?.sessionId ?? "";
-  if (!sid.startsWith("plugin:")) return null;
-  try {
-    const parsed = JSON.parse(sid.slice("plugin:".length)) as {
-      data?: { conversationId?: string };
-    };
-    const cid = parsed.data?.conversationId?.trim();
-    return cid && /^[A-Za-z0-9-]+$/.test(cid) ? cid : null;
-  } catch {
-    return null;
-  }
-}
-
-async function resolveTranscriptPath(conversationId: string, homeDir: string): Promise<string | null> {
-  const logDirs = [
-    path.join(homeDir, ".gemini", "antigravity-cli", "brain", conversationId, ".system_generated", "logs"),
-    path.join(
-      homeDir,
-      ".gemini",
-      "antigravity-cli",
-      "conversation_vault",
-      "transcript_shelf",
-      conversationId,
-      ".system_generated",
-      "logs",
-    ),
-    path.join(
-      homeDir,
-      ".gemini",
-      "antigravity-cli",
-      "conversation_vault",
-      "pinned_conversations",
-      "brain",
-      conversationId,
-      ".system_generated",
-      "logs",
-    ),
-    path.join(
-      homeDir,
-      ".gemini",
-      "antigravity-cli",
-      "conversation_vault",
-      "brain",
-      conversationId,
-      ".system_generated",
-      "logs",
-    ),
-    path.join(homeDir, ".gemini", "antigravity", "brain", conversationId, ".system_generated", "logs"),
-    path.join(
-      homeDir,
-      ".gemini",
-      "antigravity",
-      "conversation_vault",
-      "transcript_shelf",
-      conversationId,
-      ".system_generated",
-      "logs",
-    ),
-  ];
-
-  for (const dir of logDirs) {
-    for (const fileName of ["transcript_full.jsonl", "transcript.jsonl"]) {
-      const candidate = path.join(dir, fileName);
-      try {
-        const st = await fs.stat(candidate);
-        if (st.isFile() && st.size > 0 && st.size <= 64 * 1024 * 1024) {
-          return candidate;
-        }
-      } catch {
-        continue;
-      }
-    }
-  }
-  return null;
+export function getCompactionContextCacheStats() {
+  return {
+    hits: transcriptMetricsCache.hits,
+    misses: transcriptMetricsCache.misses,
+    coalesced: transcriptMetricsCache.coalesced,
+    size: transcriptMetricsCache.size,
+  };
 }
 
 async function readAntigravityContextLimits(homeDir: string): Promise<AntigravityRuntimeContextLimits> {
   const limPath =
     process.env.VEC_AGY_CONTEXT_LIMITS_PATH ||
     path.join(homeDir, ".gemini", "antigravity-cli", "context_limits.json");
-  try {
-    const raw = JSON.parse(await fs.readFile(limPath, "utf8")) as Record<string, unknown>;
-    const num = (v: unknown): number | undefined =>
-      typeof v === "number" && Number.isFinite(v) && v >= 32_000 && v <= 2_000_000 ? Math.round(v) : undefined;
-    return {
-      effectiveGeminiMaxTokens: num(raw.effective_gemini_max_tokens),
-      fallbackMaxTokens: num(raw.fallback_max_tokens),
-      claude4MaxTokens: num(raw.claude_4_max_tokens),
-      gptOssMaxTokens: num(raw.gpt_oss_max_tokens),
-    };
-  } catch {
-    return {};
-  }
+  const raw = await readJsonFileCached<Record<string, unknown>>(limPath, { statTtlMs: 5_000 });
+  if (!raw || typeof raw !== "object") return {};
+  const num = (v: unknown): number | undefined =>
+    typeof v === "number" && Number.isFinite(v) && v >= 32_000 && v <= 2_000_000 ? Math.round(v) : undefined;
+  return {
+    effectiveGeminiMaxTokens: num(raw.effective_gemini_max_tokens),
+    fallbackMaxTokens: num(raw.fallback_max_tokens),
+    claude4MaxTokens: num(raw.claude_4_max_tokens),
+    gptOssMaxTokens: num(raw.gpt_oss_max_tokens),
+  };
 }
 
 export function cleanUserPromptBody(raw: string): string {
@@ -132,13 +77,7 @@ export function cleanUserPromptBody(raw: string): string {
   return text.trim();
 }
 
-export function parseAntigravityTranscriptContext(
-  rawTranscript: string,
-  modelId?: string | null,
-  limits?: AntigravityRuntimeContextLimits | null,
-): Omit<AntigravityContextSnapshot, "agentId" | "workspaceId" | "conversationId" | "model"> {
-  const contextWindowMaxTokens = resolveAntigravityModelContextMaxTokens(modelId);
-  const autoCompactCeilingTokens = resolveAntigravityAutoCompactCeilingTokens(modelId, limits);
+function parseTranscriptMetricsOnly(rawTranscript: string): ParsedTranscriptMetrics {
   let inputTokens = 0;
   let outputTokens = 0;
   let cachedInputTokens = 0;
@@ -261,8 +200,6 @@ export function parseAntigravityTranscriptContext(
   }
 
   return {
-    contextWindowMaxTokens,
-    autoCompactCeilingTokens,
     contextWindowUsedTokens,
     inputTokens,
     outputTokens,
@@ -274,44 +211,71 @@ export function parseAntigravityTranscriptContext(
   };
 }
 
+export function parseAntigravityTranscriptContext(
+  rawTranscript: string,
+  modelId?: string | null,
+  limits?: AntigravityRuntimeContextLimits | null,
+): Omit<AntigravityContextSnapshot, "agentId" | "workspaceId" | "conversationId" | "model"> {
+  const contextWindowMaxTokens = resolveAntigravityModelContextMaxTokens(modelId);
+  const autoCompactCeilingTokens = resolveAntigravityAutoCompactCeilingTokens(modelId, limits);
+  return {
+    contextWindowMaxTokens,
+    autoCompactCeilingTokens,
+    ...parseTranscriptMetricsOnly(rawTranscript),
+  };
+}
+
+async function readParsedTranscriptMetricsCached(
+  transcriptPath: string,
+  includeCompactionHistory: boolean,
+): Promise<ParsedTranscriptMetrics | null> {
+  const cacheKey = `${transcriptPath}|${includeCompactionHistory ? "hist" : "live"}`;
+  return transcriptMetricsCache.getOrCompute(cacheKey, transcriptPath, async () => {
+    const tail = await readTranscriptTailChunk(transcriptPath, {
+      initialBytes: DEFAULT_TAIL_CHUNK_BYTES,
+      maxBytes: includeCompactionHistory ? DEFAULT_TAIL_MAX_BYTES : 2 * 1024 * 1024,
+      stopWhen: (text) => {
+        const hasPlannerTokens =
+          text.includes('"PLANNER_RESPONSE"') &&
+          (text.includes('"input_tokens"') || text.includes('"cache_read_tokens"'));
+        const hasCheckpoint = text.includes('"CHECKPOINT"');
+        return hasPlannerTokens || hasCheckpoint;
+      },
+    });
+    if (!tail) {
+      return {
+        contextWindowUsedTokens: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedInputTokens: 0,
+        stepCount: 0,
+        compactionCount: 0,
+        lastCompaction: null,
+        compactions: [],
+      };
+    }
+    return parseTranscriptMetricsOnly(tail.text);
+  });
+}
+
 export async function handleInspectAntigravityContext(
   input: RpcInput<typeof inspectAntigravityContextRpc>,
   options?: { homeDir?: string },
 ): Promise<RpcOutput<typeof inspectAntigravityContextRpc>> {
   const startMs = Date.now();
   const homeDir = options?.homeDir ?? os.homedir();
-  const agentsRoot = path.join(homeDir, ".paseo", "agents");
   const targetAgentSet =
-    input.agentIds && input.agentIds.length > 0 ? new Set(input.agentIds.map((x) => x.trim()).filter(Boolean)) : null;
+    input.agentIds && input.agentIds.length > 0
+      ? new Set(input.agentIds.map((x) => x.trim()).filter(Boolean))
+      : null;
   const targetWorkspaceId = input.workspaceId?.trim() || null;
 
-  const candidateFiles: string[] = [];
-  try {
-    const entries = await fs.readdir(agentsRoot, { withFileTypes: true });
-    for (const ent of entries) {
-      if (ent.name.startsWith(".")) continue;
-      const fullPath = path.join(agentsRoot, ent.name);
-      if (ent.isFile() && ent.name.endsWith(".json")) {
-        const stem = ent.name.slice(0, -5);
-        if (!targetAgentSet || targetAgentSet.has(stem)) {
-          candidateFiles.push(fullPath);
-        }
-      } else if (ent.isDirectory()) {
-        try {
-          const subFiles = await fs.readdir(fullPath);
-          for (const sf of subFiles) {
-            if (!sf.endsWith(".json")) continue;
-            const stem = sf.slice(0, -5);
-            if (!targetAgentSet || targetAgentSet.has(stem)) {
-              candidateFiles.push(path.join(fullPath, sf));
-            }
-          }
-        } catch {
-          continue;
-        }
-      }
-    }
-  } catch {
+  const [agentIndex, runtimeLimits] = await Promise.all([
+    getAgentIndex({ homeDir }),
+    readAntigravityContextLimits(homeDir),
+  ]);
+
+  if (agentIndex.records.length === 0) {
     return {
       ok: true,
       items: [],
@@ -321,30 +285,44 @@ export async function handleInspectAntigravityContext(
   }
 
   const maxScan = targetAgentSet ? targetAgentSet.size + 10 : targetWorkspaceId ? 1000 : 200;
-  const runtimeLimits = await readAntigravityContextLimits(homeDir);
-  const items: AntigravityContextSnapshot[] = [];
-  for (const filePath of candidateFiles.slice(0, maxScan)) {
-    let record: RawAgentDiskRecord;
-    try {
-      record = JSON.parse(await fs.readFile(filePath, "utf8")) as RawAgentDiskRecord;
-    } catch {
-      continue;
-    }
-    if (record.provider !== "antigravity") continue;
-    const agentId = record.id?.trim() || path.basename(filePath, ".json");
-    if (targetAgentSet && !targetAgentSet.has(agentId)) continue;
-    if (targetWorkspaceId && record.workspaceId !== targetWorkspaceId) continue;
+  let candidates: CachedAgentRecord[];
 
-    const conversationId = extractConversationIdFromRecord(record);
-    const model = record.model ?? record.config?.model ?? null;
+  if (targetAgentSet) {
+    candidates = [];
+    for (const id of targetAgentSet) {
+      const rec = agentIndex.byId.get(id);
+      if (rec && rec.provider === "antigravity") {
+        if (!targetWorkspaceId || rec.workspaceId === targetWorkspaceId) {
+          candidates.push(rec);
+        }
+      }
+    }
+  } else if (targetWorkspaceId) {
+    candidates = (agentIndex.byWorkspaceId.get(targetWorkspaceId) ?? []).filter(
+      (rec) => rec.provider === "antigravity",
+    );
+  } else {
+    candidates = agentIndex.antigravityRecords;
+  }
+
+  const bounded = candidates.slice(0, maxScan);
+  const includeHistory = input.includeCompactionHistory !== false;
+
+  const resolved = await runWithConcurrency(bounded, 12, async (record): Promise<AntigravityContextSnapshot | null> => {
+    const agentId = record.id;
+    const conversationId = record.conversationId;
+    const model = record.model;
+    const contextWindowMaxTokens = resolveAntigravityModelContextMaxTokens(model);
+    const autoCompactCeilingTokens = resolveAntigravityAutoCompactCeilingTokens(model, runtimeLimits);
+
     if (!conversationId) {
-      items.push({
+      return {
         agentId,
-        workspaceId: record.workspaceId ?? null,
+        workspaceId: record.workspaceId,
         conversationId: null,
         model,
-        contextWindowMaxTokens: resolveAntigravityModelContextMaxTokens(model),
-        autoCompactCeilingTokens: resolveAntigravityAutoCompactCeilingTokens(model, runtimeLimits),
+        contextWindowMaxTokens,
+        autoCompactCeilingTokens,
         contextWindowUsedTokens: 0,
         inputTokens: 0,
         outputTokens: 0,
@@ -352,29 +330,31 @@ export async function handleInspectAntigravityContext(
         stepCount: 0,
         compactionCount: 0,
         lastCompaction: null,
-      });
-      continue;
+      };
     }
 
-    const tp = await resolveTranscriptPath(conversationId, homeDir);
-    if (!tp) continue;
-    let rawTranscript = "";
-    try {
-      rawTranscript = await fs.readFile(tp, "utf8");
-    } catch {
-      continue;
-    }
-    const parsed = parseAntigravityTranscriptContext(rawTranscript, model, runtimeLimits);
-    items.push({
+    const tp = await resolveAntigravityTranscriptPathFast(conversationId, homeDir, {
+      preferCompact: true,
+    });
+    if (!tp) return null;
+
+    const metrics = await readParsedTranscriptMetricsCached(tp, includeHistory);
+    if (!metrics) return null;
+
+    return {
       agentId,
-      workspaceId: record.workspaceId ?? null,
+      workspaceId: record.workspaceId,
       conversationId,
       model,
-      ...parsed,
-      lastCompaction: input.includeCompactionHistory === false ? null : parsed.lastCompaction,
-      compactions: input.includeCompactionHistory === false ? undefined : parsed.compactions,
-    });
-  }
+      contextWindowMaxTokens,
+      autoCompactCeilingTokens,
+      ...metrics,
+      lastCompaction: includeHistory ? metrics.lastCompaction : null,
+      compactions: includeHistory ? metrics.compactions : undefined,
+    };
+  });
+
+  const items = resolved.filter((item): item is AntigravityContextSnapshot => item !== null);
 
   return {
     ok: true,

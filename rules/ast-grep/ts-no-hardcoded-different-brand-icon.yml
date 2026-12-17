@@ -1,0 +1,39 @@
+id: ts-no-hardcoded-different-brand-icon
+language: typescript
+severity: error
+files:
+  - "client/**/*.ts"
+message: "Do not hard-code `mode: \"different\"` in `createModelBrandIconElement(...)`. It hides the icon for a same-brand child on another model (Hydrogen under Neon). Pass the user's setting through `normalizeSubsessionModelIconMode(...)` / `normalizeSubsessionModelBadgeMode(...)` and decide text with `shouldShowModelBadge(...)` from `shared/model-brand-icons.ts`. A deliberate corner use takes a `// ast-grep-ignore: ts-no-hardcoded-different-brand-icon` line with the reason."
+rule:
+  pattern: createModelBrandIconElement($OPTS)
+  has:
+    stopBy: end
+    kind: pair
+    all:
+      - has:
+          field: key
+          regex: "^mode$"
+      - has:
+          field: value
+          kind: string
+          regex: "^[\"']different[\"']$"
+---
+id: tsx-no-hardcoded-different-brand-icon
+language: tsx
+severity: error
+files:
+  - "client/**/*.tsx"
+message: "Do not hard-code `mode: \"different\"` in `createModelBrandIconElement(...)`. Pass the user's setting through `normalizeSubsessionModelIconMode(...)` / `normalizeSubsessionModelBadgeMode(...)` and decide text with `shouldShowModelBadge(...)` from `shared/model-brand-icons.ts`. A deliberate corner use takes a `// ast-grep-ignore: tsx-no-hardcoded-different-brand-icon` line with the reason."
+rule:
+  pattern: createModelBrandIconElement($OPTS)
+  has:
+    stopBy: end
+    kind: pair
+    all:
+      - has:
+          field: key
+          regex: "^mode$"
+      - has:
+          field: value
+          kind: string
+          regex: "^[\"']different[\"']$"

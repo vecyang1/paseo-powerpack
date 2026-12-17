@@ -1,0 +1,49 @@
+id: ts-no-react-memo-cache-writes
+language: typescript
+severity: error
+files:
+  - "client/**/*.ts"
+  - "shared/**/*.ts"
+  - "server/**/*.ts"
+  - "index.server.ts"
+message: "Never mutate React Compiler `fiber.updateQueue.memoCache` slots from plugin code (T-196 Invariant I6). React Compiler slot layouts change across Paseo upgrades (e.g. c(29) -> c(30) where slot 19 became actions JSX); read-only fiber inspection is allowed, writes are forbidden."
+rule:
+  any:
+    - pattern: $ARR[$IDX] = $VAL
+      inside:
+        any:
+          - kind: function_declaration
+          - kind: arrow_function
+          - kind: function_expression
+          - kind: method_definition
+        has:
+          kind: property_identifier
+          regex: "^memoCache$"
+          stopBy: end
+        stopBy: end
+    - pattern: $F.memoCache = $VAL
+    - pattern: $F.memoCache.$PROP = $VAL
+---
+id: tsx-no-react-memo-cache-writes
+language: tsx
+severity: error
+files:
+  - "client/**/*.tsx"
+  - "index.client.tsx"
+message: "Never mutate React Compiler `fiber.updateQueue.memoCache` slots from plugin code (T-196 Invariant I6). Read-only fiber inspection is allowed, writes are forbidden."
+rule:
+  any:
+    - pattern: $ARR[$IDX] = $VAL
+      inside:
+        any:
+          - kind: function_declaration
+          - kind: arrow_function
+          - kind: function_expression
+          - kind: method_definition
+        has:
+          kind: property_identifier
+          regex: "^memoCache$"
+          stopBy: end
+        stopBy: end
+    - pattern: $F.memoCache = $VAL
+    - pattern: $F.memoCache.$PROP = $VAL

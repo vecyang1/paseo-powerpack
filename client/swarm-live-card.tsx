@@ -15,10 +15,12 @@ import {
   SwarmLiveCardDataSchema,
   type InspectSwarmWorkflowInput,
   type InspectSwarmWorkflowOutput,
+  type SwarmAnchorCandidate,
   type SwarmLiveCardData,
   type SwarmMemberSummary,
   buildSwarmLiveCardData,
   inspectSwarmWorkflowRpc,
+  selectSwarmLiveCardAnchor,
 } from "../shared/swarm-workflow-contracts";
 import { isChineseLocale } from "./i18n";
 import {
@@ -42,40 +44,123 @@ export const swarmLiveCardStatus = {
 };
 
 // Track which callId is the primary full-card anchor per Paseo agent session so repeated
-// `swarm{action:"add"|"status"|"kill"}` tool calls in the same turn stay compact 1-line rows.
-const anchorCallIdByAgent = new Map<string, string>();
-const mountedCallIdsByAgent = new Map<string, Set<string>>();
+// `swarm{action:"add"|"status"|"kill"}` tool calls in the same turn stay compact 1-line rows,
+// while the LATEST mutating swarm call (`add`/`title`/`kill`/`model`) reactively takes over as
+// the full live card at the bottom of the chat timeline (never stuck on an early `models`/`status`
+// probe mounted minutes before `members.json` existed).
+export { selectSwarmLiveCardAnchor, type SwarmAnchorCandidate };
 
-function claimAnchorRole(agentId: string, data: SwarmLiveCardData): boolean {
-  let set = mountedCallIdsByAgent.get(agentId);
-  if (!set) {
-    set = new Set<string>();
-    mountedCallIdsByAgent.set(agentId, set);
+let nextAnchorOrderSeq = 0;
+const anchorCallIdByAgent = new Map<string, string>();
+const mountedEntriesByAgent = new Map<string, Map<string, SwarmAnchorCandidate>>();
+const anchorChangeListenersByAgent = new Map<string, Set<() => void>>();
+const anchorRefreshListenersByAgent = new Map<string, Set<() => void>>();
+
+function subscribeAgentAnchorChange(agentId: string, fn: () => void): () => void {
+  let listeners = anchorChangeListenersByAgent.get(agentId);
+  if (!listeners) {
+    listeners = new Set();
+    anchorChangeListenersByAgent.set(agentId, listeners);
   }
-  set.add(data.callId);
-  const current = anchorCallIdByAgent.get(agentId);
-  if (!current || !set.has(current)) {
-    anchorCallIdByAgent.set(agentId, data.callId);
-    return true;
+  listeners.add(fn);
+  return () => {
+    const cur = anchorChangeListenersByAgent.get(agentId);
+    if (!cur) return;
+    cur.delete(fn);
+    if (cur.size === 0) anchorChangeListenersByAgent.delete(agentId);
+  };
+}
+
+function notifyAgentAnchorChange(agentId: string): void {
+  const listeners = anchorChangeListenersByAgent.get(agentId);
+  if (!listeners) return;
+  for (const fn of listeners) {
+    try {
+      fn();
+    } catch {
+      // ignore
+    }
   }
-  // Prefer a `title` call as anchor if one appears before any other card settled as anchor
-  if (data.action === "title" && current !== data.callId && !current.includes(":title:")) {
-    anchorCallIdByAgent.set(agentId, data.callId);
-    return true;
+}
+
+function subscribeAgentSwarmRefresh(agentId: string, fn: () => void): () => void {
+  let listeners = anchorRefreshListenersByAgent.get(agentId);
+  if (!listeners) {
+    listeners = new Set();
+    anchorRefreshListenersByAgent.set(agentId, listeners);
   }
-  return current === data.callId;
+  listeners.add(fn);
+  return () => {
+    const cur = anchorRefreshListenersByAgent.get(agentId);
+    if (!cur) return;
+    cur.delete(fn);
+    if (cur.size === 0) anchorRefreshListenersByAgent.delete(agentId);
+  };
+}
+
+function notifyAgentSwarmRefresh(agentId: string): void {
+  const listeners = anchorRefreshListenersByAgent.get(agentId);
+  if (!listeners) return;
+  for (const fn of listeners) {
+    try {
+      fn();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function registerMountedCall(agentId: string, data: SwarmLiveCardData): boolean {
+  let map = mountedEntriesByAgent.get(agentId);
+  if (!map) {
+    map = new Map<string, SwarmAnchorCandidate>();
+    mountedEntriesByAgent.set(agentId, map);
+  }
+  const existing = map.get(data.callId);
+  if (!existing) {
+    map.set(data.callId, {
+      callId: data.callId,
+      action: data.action,
+      order: ++nextAnchorOrderSeq,
+    });
+  } else if (existing.action !== data.action) {
+    map.set(data.callId, {
+      ...existing,
+      action: data.action,
+    });
+  }
+  const prevAnchor = anchorCallIdByAgent.get(agentId);
+  const nextAnchor = selectSwarmLiveCardAnchor(Array.from(map.values()));
+  if (nextAnchor) {
+    anchorCallIdByAgent.set(agentId, nextAnchor);
+  } else {
+    anchorCallIdByAgent.delete(agentId);
+  }
+  if (prevAnchor !== nextAnchor) {
+    notifyAgentAnchorChange(agentId);
+  }
+  return nextAnchor === data.callId;
 }
 
 function releaseMountedCall(agentId: string, callId: string): void {
-  const set = mountedCallIdsByAgent.get(agentId);
-  if (!set) return;
-  set.delete(callId);
-  if (set.size === 0) {
-    mountedCallIdsByAgent.delete(agentId);
+  const map = mountedEntriesByAgent.get(agentId);
+  if (!map) return;
+  map.delete(callId);
+  const prevAnchor = anchorCallIdByAgent.get(agentId);
+  if (map.size === 0) {
+    mountedEntriesByAgent.delete(agentId);
     anchorCallIdByAgent.delete(agentId);
-  } else if (anchorCallIdByAgent.get(agentId) === callId) {
-    const next = set.values().next().value;
-    if (next) anchorCallIdByAgent.set(agentId, next);
+    if (prevAnchor) notifyAgentAnchorChange(agentId);
+    return;
+  }
+  const nextAnchor = selectSwarmLiveCardAnchor(Array.from(map.values()));
+  if (nextAnchor) {
+    anchorCallIdByAgent.set(agentId, nextAnchor);
+  } else {
+    anchorCallIdByAgent.delete(agentId);
+  }
+  if (prevAnchor !== nextAnchor) {
+    notifyAgentAnchorChange(agentId);
   }
 }
 
@@ -148,24 +233,41 @@ function createSwarmLiveCard(getRpc: () => SwarmRpc, getLocale: () => string) {
     const isZh = isChineseLocale(getLocale());
     const rpc = useMemo(() => getRpc(), []);
 
-    const [isAnchor] = useState(() => claimAnchorRole(agentId, data));
+    const [isAnchor, setIsAnchor] = useState(
+      () => anchorCallIdByAgent.get(agentId) === data.callId,
+    );
     const [snapshot, setSnapshot] = useState<InspectSwarmWorkflowOutput["activeSwarmSnapshot"]>(null);
+    const [resolvedCid, setResolvedCid] = useState<string | null>(null);
+    const [resolvedWsId, setResolvedWsId] = useState<string | null>(null);
 
     useEffect(() => {
       swarmLiveCardStatus.mounted += 1;
+      const syncRole = () => {
+        setIsAnchor(anchorCallIdByAgent.get(agentId) === data.callId);
+      };
+      const unsubAnchor = subscribeAgentAnchorChange(agentId, syncRole);
+      const becameAnchor = registerMountedCall(agentId, data);
+      setIsAnchor(becameAnchor);
+      // Wake the active anchor card whenever a later `swarm` tool call mounts for this agent.
+      notifyAgentSwarmRefresh(agentId);
       return () => {
+        unsubAnchor();
         swarmLiveCardStatus.mounted = Math.max(0, swarmLiveCardStatus.mounted - 1);
         releaseMountedCall(agentId, data.callId);
       };
-    }, [agentId, data.callId]);
+    }, [agentId, data.callId, data.action, data.isLiveStreaming]);
 
     useEffect(() => {
       if (!isAnchor) return;
       let alive = true;
       let timer: ReturnType<typeof setTimeout> | null = null;
-      const mountedAt = Date.now();
+      let windowStartAt = Date.now();
 
       const tick = async () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
         const hidden =
           typeof document !== "undefined" && document.visibilityState === "hidden";
         let keepPolling = false;
@@ -179,6 +281,12 @@ function createSwarmLiveCard(getRpc: () => SwarmRpc, getLocale: () => string) {
             swarmLiveCardStatus.polls += 1;
             swarmLiveCardStatus.lastPollMs = out.durationMs;
             if (!alive) return;
+            if (out.resolvedConversationId) {
+              setResolvedCid(out.resolvedConversationId);
+            }
+            if (out.resolvedWorkspaceId) {
+              setResolvedWsId(out.resolvedWorkspaceId);
+            }
             const snap = out.activeSwarmSnapshot;
             if (snap) {
               setSnapshot(snap);
@@ -187,9 +295,10 @@ function createSwarmLiveCard(getRpc: () => SwarmRpc, getLocale: () => string) {
               const activeCount =
                 snap.activeCount ??
                 snap.members.filter((m) => m.status === "working" && !m.killed).length;
-              if (snap.paseoWorkspaceId) {
+              const wsId = snap.paseoWorkspaceId ?? out.resolvedWorkspaceId ?? null;
+              if (wsId) {
                 notifyWorkspaceSwarmPresence({
-                  workspaceId: snap.paseoWorkspaceId,
+                  workspaceId: wsId,
                   swarmId: snap.swarmId,
                   title: snap.title,
                   activeCount,
@@ -197,23 +306,27 @@ function createSwarmLiveCard(getRpc: () => SwarmRpc, getLocale: () => string) {
                   postCount: snap.postCount,
                 });
               }
-              if (data.isLiveStreaming || activeCount > 0) {
+              // Only consider opt-in auto-open during a live streaming creation/add call
+              // (never simply because a user opened an existing session).
+              if (data.isLiveStreaming) {
                 maybeAutoOpenSwarmPanelForActiveRun({
                   swarmId: snap.swarmId,
-                  workspaceId: snap.paseoWorkspaceId,
+                  workspaceId: wsId,
                   conversationId: snap.swarmId,
+                  action: data.action,
                   activeCount,
+                  memberCount: snap.memberCount,
                   isLiveStreaming: data.isLiveStreaming,
                 });
               }
               keepPolling = activeCount > 0 || data.isLiveStreaming;
             } else {
               // Brief retry window right after swarm creation before members.json flushes
-              keepPolling = data.isLiveStreaming || Date.now() - mountedAt < 25_000;
+              keepPolling = data.isLiveStreaming || Date.now() - windowStartAt < 45_000;
             }
           } catch (err) {
             swarmLiveCardStatus.lastError = err instanceof Error ? err.message : String(err);
-            keepPolling = Date.now() - mountedAt < 15_000;
+            keepPolling = Date.now() - windowStartAt < 15_000;
           }
         } else {
           keepPolling = data.isLiveStreaming;
@@ -223,23 +336,30 @@ function createSwarmLiveCard(getRpc: () => SwarmRpc, getLocale: () => string) {
         }
       };
 
+      const unsubRefresh = subscribeAgentSwarmRefresh(agentId, () => {
+        if (!alive) return;
+        windowStartAt = Date.now();
+        void tick();
+      });
+
       void tick();
       return () => {
         alive = false;
+        unsubRefresh();
         if (timer) clearTimeout(timer);
       };
-    }, [agentId, data.isLiveStreaming, isAnchor, rpc]);
+    }, [agentId, data.action, data.isLiveStreaming, isAnchor, rpc]);
 
     const openBoard = useCallback(
       (swarmTab?: string) => {
         requestOpenSwarmWorkspacePanel({
           tab: "swarm",
-          conversationId: snapshot?.swarmId,
+          conversationId: snapshot?.swarmId ?? resolvedCid ?? undefined,
           swarmTab,
-          workspaceId: snapshot?.paseoWorkspaceId ?? undefined,
+          workspaceId: snapshot?.paseoWorkspaceId ?? resolvedWsId ?? undefined,
         });
       },
-      [snapshot?.paseoWorkspaceId, snapshot?.swarmId],
+      [resolvedCid, resolvedWsId, snapshot?.paseoWorkspaceId, snapshot?.swarmId],
     );
 
     const openMember = useCallback(
@@ -369,7 +489,15 @@ function createSwarmLiveCard(getRpc: () => SwarmRpc, getLocale: () => string) {
                 color: isLive ? colors.statusSuccess : colors.foregroundMuted,
               }}
             >
-              {isLive ? "Live" : isZh ? "已就绪" : "Ready"}
+              {isLive
+                ? "Live"
+                : snapshot
+                  ? isZh
+                    ? "已就绪"
+                    : "Ready"
+                  : isZh
+                    ? "待启动"
+                    : "Standby"}
             </Text>
           </View>
           <Pressable

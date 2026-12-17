@@ -3,6 +3,9 @@ import { SettingsSection, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { RpcOutput } from "@getpaseo/plugin";
+import type {
+  MetaEvolutionSummary,
+} from "../shared/intake-decisions-contracts";
 import { manageIntakeDecisionsRpc } from "../shared/intake-decisions-contracts";
 import {
   openIntakeDecisionsDrawer,
@@ -36,6 +39,7 @@ export function IntakeDecisionsSettingsSection({
   const toast = useToast();
   const callDecisions = useRpc(manageIntakeDecisionsRpc);
   const [snap, setSnap] = useState<DecisionsSnapshot | null>(null);
+  const [metaPreview, setMetaPreview] = useState<MetaEvolutionSummary | null>(null);
   const [busy, setBusy] = useState(false);
   const [shortcutEnabled, setShortcutEnabled] = useState<boolean>(() =>
     readIntakeDecisionsPrefs(getWebWindow()).enableShortcut,
@@ -158,6 +162,205 @@ export function IntakeDecisionsSettingsSection({
       .finally(() => setBusy(false));
   };
 
+  const runSignalAudit = (applySafe: boolean) => {
+    if (busy) return;
+    setBusy(true);
+    void callDecisions({
+      action: "audit_signals",
+      days: 14,
+      applySafe,
+    })
+      .then((res) => {
+        setSnap(res);
+        toast.show(res.message);
+      })
+      .catch((err: unknown) => {
+        toast.show(err instanceof Error ? err.message : String(err), { variant: "error" });
+      })
+      .finally(() => setBusy(false));
+  };
+
+  const cycleOssPolicy = () => {
+    if (busy) return;
+    const cur = snap?.githubOssTriggerPolicy ?? "strict_actionable";
+    const order = ["strict_actionable", "balanced", "all"];
+    const next = order[(order.indexOf(cur) + 1) % order.length] ?? "strict_actionable";
+    setBusy(true);
+    void callDecisions({
+      action: "tune_config",
+      configAction: "set",
+      configKey: "github_oss_trigger_policy",
+      configValue: JSON.stringify(next),
+    })
+      .then((res) => {
+        setSnap(res);
+        toast.show(
+          isZh ? `开源触发策略已切换为 ${next}` : `OSS trigger policy switched to ${next}`,
+        );
+      })
+      .catch((err: unknown) => {
+        toast.show(err instanceof Error ? err.message : String(err), { variant: "error" });
+      })
+      .finally(() => setBusy(false));
+  };
+
+  const cycleGithubInterval = () => {
+    if (busy) return;
+    const cur = snap?.githubScanIntervalMinutes ?? 15;
+    const order = [15, 30, 60];
+    const next = order[(order.indexOf(cur) + 1) % order.length] ?? 30;
+    setBusy(true);
+    void callDecisions({
+      action: "tune_config",
+      configAction: "set",
+      configKey: "github_scan_interval_minutes",
+      configValue: String(next),
+    })
+      .then((res) => {
+        setSnap(res);
+        toast.show(
+          isZh ? `GitHub 扫描周期已调整为 ${next} 分钟` : `GitHub scan interval set to ${next}m`,
+        );
+      })
+      .catch((err: unknown) => {
+        toast.show(err instanceof Error ? err.message : String(err), { variant: "error" });
+      })
+      .finally(() => setBusy(false));
+  };
+
+  const cycleBotSeverity = () => {
+    if (busy) return;
+    const cur = snap?.githubPrBotMinSeverity ?? "p2";
+    const order = ["p2", "p1", "all", "off"];
+    const next = order[(order.indexOf(cur) + 1) % order.length] ?? "p2";
+    setBusy(true);
+    void callDecisions({
+      action: "tune_config",
+      configAction: "set",
+      configKey: "github_pr_bot_min_severity",
+      configValue: JSON.stringify(next),
+    })
+      .then((res) => {
+        setSnap(res);
+        toast.show(
+          isZh ? `AI 评审机器人门槛已调整为 ${next}` : `PR review bot threshold set to ${next}`,
+        );
+      })
+      .catch((err: unknown) => {
+        toast.show(err instanceof Error ? err.message : String(err), { variant: "error" });
+      })
+      .finally(() => setBusy(false));
+  };
+
+  const runMetaEvolve = (dryRun: boolean) => {
+    if (busy) return;
+    const windowDays = snap?.metaEvolutionWindowDays ?? snap?.metaEvolution?.windowDays ?? 30;
+    setBusy(true);
+    void callDecisions({
+      action: "meta_evolve",
+      dryRun,
+      windowDays,
+    })
+      .then((res) => {
+        setSnap(res);
+        if (res.metaEvolution) {
+          setMetaPreview(res.metaEvolution);
+          toast.show(
+            isZh
+              ? `元演化预演完成：${res.metaEvolution.ownerBatchesCount} 组归属批次，反压余量 ${res.metaEvolution.availableSlots}/${res.metaEvolution.maxOpenMetaTasks} 槽`
+              : `Meta-evolution dry-run: ${res.metaEvolution.ownerBatchesCount} owner batches, ${res.metaEvolution.availableSlots}/${res.metaEvolution.maxOpenMetaTasks} slots free`,
+            res.ok ? undefined : { variant: "error" },
+          );
+        } else {
+          toast.show(res.message, res.ok ? undefined : { variant: "error" });
+        }
+      })
+      .catch((err: unknown) => {
+        toast.show(err instanceof Error ? err.message : String(err), { variant: "error" });
+      })
+      .finally(() => setBusy(false));
+  };
+
+  const toggleMetaEvolution = () => {
+    if (busy) return;
+    const next = !(snap?.metaEvolutionEnabled ?? snap?.metaEvolution?.enabled ?? true);
+    setBusy(true);
+    void callDecisions({
+      action: "tune_config",
+      configAction: "set",
+      configKey: "meta_evolution_enabled",
+      configValue: next ? "true" : "false",
+    })
+      .then((res) => {
+        setSnap(res);
+        toast.show(
+          isZh
+            ? next
+              ? "已开启元演化自驱扫描"
+              : "已暂停元演化自驱扫描"
+            : next
+              ? "Enabled meta-evolution loop"
+              : "Paused meta-evolution loop",
+        );
+      })
+      .catch((err: unknown) => {
+        toast.show(err instanceof Error ? err.message : String(err), { variant: "error" });
+      })
+      .finally(() => setBusy(false));
+  };
+
+  const cycleMetaSlots = () => {
+    if (busy) return;
+    const cur = snap?.maxOpenMetaTasks ?? snap?.metaEvolution?.maxOpenMetaTasks ?? 4;
+    const order = [2, 4, 6];
+    const next = order[(order.indexOf(cur) + 1) % order.length] ?? 4;
+    setBusy(true);
+    void callDecisions({
+      action: "tune_config",
+      configAction: "set",
+      configKey: "max_open_meta_tasks",
+      configValue: String(next),
+    })
+      .then((res) => {
+        setSnap(res);
+        toast.show(
+          isZh
+            ? `元演化反压槽位上限已调整为 ${next}`
+            : `Meta-evolution backpressure ceiling set to ${next}`,
+        );
+      })
+      .catch((err: unknown) => {
+        toast.show(err instanceof Error ? err.message : String(err), { variant: "error" });
+      })
+      .finally(() => setBusy(false));
+  };
+
+  const cycleMetaWindow = () => {
+    if (busy) return;
+    const cur = snap?.metaEvolutionWindowDays ?? snap?.metaEvolution?.windowDays ?? 30;
+    const order = [14, 30, 60];
+    const next = order[(order.indexOf(cur) + 1) % order.length] ?? 30;
+    setBusy(true);
+    void callDecisions({
+      action: "tune_config",
+      configAction: "set",
+      configKey: "meta_evolution_window_days",
+      configValue: String(next),
+    })
+      .then((res) => {
+        setSnap(res);
+        toast.show(
+          isZh
+            ? `元演化扫描窗口已调整为 ${next} 天`
+            : `Meta-evolution scan window set to ${next}d`,
+        );
+      })
+      .catch((err: unknown) => {
+        toast.show(err instanceof Error ? err.message : String(err), { variant: "error" });
+      })
+      .finally(() => setBusy(false));
+  };
+
   const toggleShortcut = () => {
     const next = !shortcutEnabled;
     writeIntakeDecisionsPrefs({ enableShortcut: next }, getWebWindow());
@@ -175,6 +378,32 @@ export function IntakeDecisionsSettingsSection({
 
   const externalEnabled = snap?.externalScanEnabled ?? true;
   const sourcesSummary = (snap?.includeSources ?? []).join(" / ") || "-";
+  const ossPolicy = snap?.githubOssTriggerPolicy ?? "strict_actionable";
+  const botMinSev = snap?.githubPrBotMinSeverity ?? "p2";
+  const emailOssFb = snap?.githubEmailOssFallback ?? false;
+  const sigAudit = snap?.signalAudit ?? null;
+  const topActorsText = (sigAudit?.topNoiseActors ?? [])
+    .slice(0, 3)
+    .map((a) => `${a.actor}(${a.count})`)
+    .join(", ");
+  const metaEvo = snap?.metaEvolution ?? null;
+  const metaEnabled = snap?.metaEvolutionEnabled ?? metaEvo?.enabled ?? true;
+  const metaMaxSlots = snap?.maxOpenMetaTasks ?? metaEvo?.maxOpenMetaTasks ?? 4;
+  const metaWindowDays = snap?.metaEvolutionWindowDays ?? metaEvo?.windowDays ?? 30;
+  const metaHotDays = metaEvo?.hotDays ?? 7;
+  const metaOpenCount = metaEvo?.openMetaTasksCount ?? 0;
+  const metaAvailSlots = Math.max(0, metaMaxSlots - metaOpenCount);
+  const metaBatchesCount = metaEvo?.ownerBatchesCount ?? 0;
+  const metaHumanCount = metaEvo?.humanDecisionCount ?? 0;
+  const metaLastScan = metaEvo?.generatedAt ?? null;
+  const metaPreviewBatchesZh = (metaPreview?.ownerBatches ?? [])
+    .slice(0, 4)
+    .map((b) => `${b.ownerKey}(${b.count})`)
+    .join("、");
+  const metaPreviewBatchesEn = (metaPreview?.ownerBatches ?? [])
+    .slice(0, 4)
+    .map((b) => `${b.ownerKey}(${b.count})`)
+    .join(", ");
 
   return (
     <SettingsSection
@@ -195,9 +424,33 @@ export function IntakeDecisionsSettingsSection({
 
         <Text style={styles.detail} testID="intake-external-scan-status">
           {isZh
-            ? `邮件与 GitHub 自动扫描：${externalEnabled ? "已开启" : "已暂停"} · 周期：GitHub 每 ${snap?.githubScanIntervalMinutes ?? 15} 分钟 / 邮件每 ${snap?.emailScanIntervalMinutes ?? 120} 分钟 · 最近扫描：${snap?.lastExternalScanAt ?? "尚未运行"}`
-            : `Auto email & GitHub scan: ${externalEnabled ? "enabled" : "paused"} · Cadence: GitHub every ${snap?.githubScanIntervalMinutes ?? 15}m / Email every ${snap?.emailScanIntervalMinutes ?? 120}m · Last scan: ${snap?.lastExternalScanAt ?? "never"}`}
+            ? `邮件与 GitHub 自动扫描：${externalEnabled ? "已开启" : "已暂停"} · 周期：GitHub 每 ${snap?.githubScanIntervalMinutes ?? 15} 分钟 / 邮件每 ${snap?.emailScanIntervalMinutes ?? 120} 分钟 · 开源策略：${ossPolicy} · AI 评审门槛：${botMinSev} · 邮件双发兜底：${emailOssFb ? "开启" : "关闭"} · 最近扫描：${snap?.lastExternalScanAt ?? "尚未运行"}`
+            : `Auto email & GitHub scan: ${externalEnabled ? "enabled" : "paused"} · Cadence: GitHub every ${snap?.githubScanIntervalMinutes ?? 15}m / Email every ${snap?.emailScanIntervalMinutes ?? 120}m · OSS policy: ${ossPolicy} · Bot min: ${botMinSev} · Email fallback: ${emailOssFb ? "on" : "off"} · Last scan: ${snap?.lastExternalScanAt ?? "never"}`}
         </Text>
+
+        {sigAudit ? (
+          <Text style={styles.detail} testID="intake-signal-audit-summary">
+            {isZh
+              ? `近 ${sigAudit.windowDays} 天开源触发信噪比：有效 ${sigAudit.ossProductive} / 无效 ${sigAudit.ossNoopWaste}（无效触发率 ${Math.round(sigAudit.ossWasteRate * 100)}%，误吞高优 ${sigAudit.ossSuppressedHigh}，CI 计费锁 ${sigAudit.ciBillingLocked}）${topActorsText ? ` · 噪音源：${topActorsText}` : ""} · 优化建议 ${sigAudit.recommendationsCount} 项`
+              : `Last ${sigAudit.windowDays}d OSS signal quality: ${sigAudit.ossProductive} productive / ${sigAudit.ossNoopWaste} no-op waste (${Math.round(sigAudit.ossWasteRate * 100)}% waste, ${sigAudit.ossSuppressedHigh} suppressed high-signal, ${sigAudit.ciBillingLocked} CI billing locks)${topActorsText ? ` · top noise: ${topActorsText}` : ""} · ${sigAudit.recommendationsCount} recommendations`}
+          </Text>
+        ) : null}
+
+        {snap ? (
+          <Text style={styles.detail} testID="intake-meta-evolution-summary">
+            {isZh
+              ? `元演化自驱：${metaEnabled ? "已开启" : "已暂停"} · 窗口 ${metaWindowDays} 天 / 热区 ${metaHotDays} 天 · 反压在途 ${metaOpenCount}/${metaMaxSlots}（余量 ${metaAvailSlots} 槽）· 归并批次 ${metaBatchesCount} 组 · 人工决策 ${metaHumanCount} 项 · 最近扫描：${metaLastScan ?? "尚未运行"}`
+              : `Meta-evolution: ${metaEnabled ? "enabled" : "paused"} · Window ${metaWindowDays}d / ${metaHotDays}d hot · Backpressure ${metaOpenCount}/${metaMaxSlots} open (${metaAvailSlots} slots free) · Owner batches ${metaBatchesCount} · Human decisions ${metaHumanCount} · Last scan: ${metaLastScan ?? "never"}`}
+          </Text>
+        ) : null}
+
+        {metaPreview ? (
+          <Text style={styles.detail} testID="intake-meta-evolution-preview">
+            {isZh
+              ? `元演化预演结果（只读不改写）：候选 ${metaPreview.candidatesTotal} 项 · 就绪 ${metaPreview.readyBatchesCount}/${metaPreview.ownerBatchesCount} 组批次${metaPreviewBatchesZh ? `（${metaPreviewBatchesZh}）` : ""} · 反压余量 ${metaPreview.availableSlots}/${metaPreview.maxOpenMetaTasks} 槽 · 人工决策 ${metaPreview.humanDecisionCount} 项`
+              : `Meta-evolution dry-run (read-only): ${metaPreview.candidatesTotal} candidates · ${metaPreview.readyBatchesCount}/${metaPreview.ownerBatchesCount} ready batches${metaPreviewBatchesEn ? ` (${metaPreviewBatchesEn})` : ""} · ${metaPreview.availableSlots}/${metaPreview.maxOpenMetaTasks} slots free · ${metaPreview.humanDecisionCount} human decisions`}
+          </Text>
+        ) : null}
 
         <Text style={styles.detail}>
           {isZh
@@ -254,6 +507,102 @@ export function IntakeDecisionsSettingsSection({
           >
             <Text style={styles.secondaryBtnText}>
               {isZh ? "立即扫描邮件与 GitHub" : "Scan Email & GitHub Now"}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            style={styles.secondaryBtn}
+            disabled={busy}
+            onPress={() => runSignalAudit(false)}
+            testID="intake-signal-audit-btn"
+          >
+            <Text style={styles.secondaryBtnText}>
+              {isZh ? "审计触发信噪比" : "Audit Signal Quality"}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            style={styles.secondaryBtn}
+            disabled={busy}
+            onPress={() => runMetaEvolve(true)}
+            testID="intake-meta-evolve-dryrun-btn"
+          >
+            <Text style={styles.secondaryBtnText}>
+              {isZh ? "预演元演化扫描" : "Dry-Run Meta-Evolution"}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            style={styles.secondaryBtn}
+            disabled={busy}
+            onPress={toggleMetaEvolution}
+            testID="intake-meta-evolve-toggle-btn"
+          >
+            <Text style={styles.secondaryBtnText}>
+              {isZh
+                ? metaEnabled
+                  ? "元演化：开启"
+                  : "元演化：暂停"
+                : metaEnabled
+                  ? "Meta-Evolution: On"
+                  : "Meta-Evolution: Paused"}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            style={styles.secondaryBtn}
+            disabled={busy}
+            onPress={cycleMetaSlots}
+            testID="intake-meta-slots-cycle-btn"
+          >
+            <Text style={styles.secondaryBtnText}>
+              {isZh ? `反压槽位：${metaMaxSlots}` : `Meta Slots: ${metaMaxSlots}`}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            style={styles.secondaryBtn}
+            disabled={busy}
+            onPress={cycleMetaWindow}
+            testID="intake-meta-window-cycle-btn"
+          >
+            <Text style={styles.secondaryBtnText}>
+              {isZh ? `扫描窗口：${metaWindowDays} 天` : `Scan Window: ${metaWindowDays}d`}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            style={styles.secondaryBtn}
+            disabled={busy}
+            onPress={cycleOssPolicy}
+            testID="intake-oss-policy-toggle-btn"
+          >
+            <Text style={styles.secondaryBtnText}>
+              {isZh ? `开源策略：${ossPolicy}` : `OSS Policy: ${ossPolicy}`}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            style={styles.secondaryBtn}
+            disabled={busy}
+            onPress={cycleGithubInterval}
+            testID="intake-gh-interval-cycle-btn"
+          >
+            <Text style={styles.secondaryBtnText}>
+              {isZh
+                ? `GitHub 周期：${snap?.githubScanIntervalMinutes ?? 15}m`
+                : `GitHub Interval: ${snap?.githubScanIntervalMinutes ?? 15}m`}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            style={styles.secondaryBtn}
+            disabled={busy}
+            onPress={cycleBotSeverity}
+            testID="intake-bot-sev-cycle-btn"
+          >
+            <Text style={styles.secondaryBtnText}>
+              {isZh ? `评审 Bot：${botMinSev}` : `Review Bot: ${botMinSev}`}
             </Text>
           </Pressable>
 

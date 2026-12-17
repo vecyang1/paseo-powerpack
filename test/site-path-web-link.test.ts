@@ -58,15 +58,15 @@ test("a URL already in the conversation outranks the platform registry", () => {
 
   // Unknown site: the distinctive slug ties the path to the page the agent was on
   const blog = inferWebUrlForSitePath("/blog/2026-11-17-launch-notes", {
-    contextUrls: ["https://example.com/blog/2026-11-17-launch-notes?utm_source=x"],
+    contextUrls: ["https://example.org/blog/2026-11-17-launch-notes?utm_source=x"],
   });
-  assert.equal(blog?.url, "https://example.com/blog/2026-11-17-launch-notes");
+  assert.equal(blog?.url, "https://example.org/blog/2026-11-17-launch-notes");
 
   // Exact path equality is evidence even without a distinctive segment
   const exact = inferWebUrlForSitePath("/settings", {
-    contextUrls: ["https://dash.example.com/settings"],
+    contextUrls: ["https://dash.example.org/settings"],
   });
-  assert.equal(exact?.url, "https://dash.example.com/settings");
+  assert.equal(exact?.url, "https://dash.example.org/settings");
 });
 
 test("query strings and fragments survive, and the route registry needs the right query", () => {
@@ -154,12 +154,12 @@ test("handleResolveMarkdownLink keeps local files first, then answers site paths
       {
         rawLink: "/blog/2026-11-17-launch-notes",
         workspaceRoot: tmpRoot,
-        contextUrls: ["https://example.com/blog/2026-11-17-launch-notes"],
+        contextUrls: ["https://example.org/blog/2026-11-17-launch-notes"],
       },
       ctx,
     );
     assert.equal(withContext.kind, "web");
-    assert.equal(withContext.webUrl, "https://example.com/blog/2026-11-17-launch-notes");
+    assert.equal(withContext.webUrl, "https://example.org/blog/2026-11-17-launch-notes");
     assert.equal(withContext.matchedStrategy, "web-context-url");
 
     const optedOut = await handleResolveMarkdownLink(
@@ -284,29 +284,29 @@ test("collectConversationContextUrls reads the clicked turn first, then earlier 
 
 test("regressions: blocks cross-origin slug hijack, cross-turn generic route bleed, and over-broad platform routes", () => {
   // 1. Cross-origin sharesSegment hijack (thread 70d3368): lowercase hyphenated product slug
-  // must NOT graft `/go/demo-app` or `/demo-app/` onto `apps.apple.com`
-  const appleStoreContext = ["https://apps.apple.com/us/app/demo-app/id6796377172"];
+  // must NOT graft `/go/merchant-glance` or `/merchant-glance/` onto `apps.apple.com`
+  const appleStoreContext = ["https://apps.apple.com/us/app/merchant-glance/id6796377172"];
   assert.equal(
-    inferWebUrlForSitePath("/go/demo-app", { contextUrls: appleStoreContext }),
+    inferWebUrlForSitePath("/go/merchant-glance", { contextUrls: appleStoreContext }),
     null,
   );
   assert.equal(
-    inferWebUrlForSitePath("/demo-app/", { contextUrls: appleStoreContext }),
+    inferWebUrlForSitePath("/merchant-glance/", { contextUrls: appleStoreContext }),
     null,
   );
 
   // 2. Cross-turn generic route bleed (threads 5f2ef37 & 26f1291): `/api/health` in a turn
-  // about `app.example.org` must NOT open `https://service.example.net/api/health` from an earlier turn
+  // about `kol.example.net` must NOT open `https://collabsend.com/api/health` from an earlier turn
   assert.equal(
     inferWebUrlForSitePath("/api/health", {
-      contextUrls: ["https://app.example.org/runs", "https://service.example.net/api/health"],
-      sameTurnContextUrls: ["https://app.example.org/runs"],
+      contextUrls: ["https://kol.example.net/runs", "https://collabsend.com/api/health"],
+      sameTurnContextUrls: ["https://kol.example.net/runs"],
     }),
     null,
   );
   assert.equal(
     inferWebUrlForSitePath("/api/health", {
-      contextUrls: ["https://service.example.net/api/health"],
+      contextUrls: ["https://collabsend.com/api/health"],
       sameTurnContextUrls: [],
     }),
     null,
@@ -314,10 +314,10 @@ test("regressions: blocks cross-origin slug hijack, cross-turn generic route ble
   // Same-turn exact URL still resolves cleanly
   assert.equal(
     inferWebUrlForSitePath("/api/health", {
-      contextUrls: ["https://service.example.net/api/health"],
-      sameTurnContextUrls: ["https://service.example.net/api/health"],
+      contextUrls: ["https://collabsend.com/api/health"],
+      sameTurnContextUrls: ["https://collabsend.com/api/health"],
     })?.url,
-    "https://service.example.net/api/health",
+    "https://collabsend.com/api/health",
   );
   // Non-generic path with matching context URL still works
   assert.equal(
@@ -335,12 +335,12 @@ test("regressions: blocks cross-origin slug hijack, cross-turn generic route ble
     "/company/careers",
     "/in/progress",
     "/in/stock",
-    "/p/11111111222243338444555555555555",
+    "/p/b8df7f9af8db4c44b9398139ef5e851d",
     "/docs/tv/guide",
     "/blog/p/my-post-slug",
     "/api/v1/actions/run",
     "/v1/users/issues",
-    "/01-characters/mascot-alpha/tree",
+    "/01-characters/yaxiaochai/tree",
     "/app/dashboard/releases",
   ]) {
     assert.equal(

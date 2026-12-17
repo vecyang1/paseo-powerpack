@@ -1,0 +1,1151 @@
+{
+  "schemaVersion": 2,
+  "legacyCommit": "900c50c",
+  "generatedBy": "node --experimental-strip-types scripts/generate-legacy-shared-identifiers.mts --legacy <legacy-900c50c-dir> --write",
+  "legacyScanDigest": "3c20f741c31c6ef5a2c9765d34ffff7f632eae5f750f523f9e46948b547ae00e",
+  "totalLegacyIdentifiers": 72,
+  "currentUnresolvedWriterCount": 3,
+  "currentUnresolvedWriters": [
+    {
+      "file": "client/schedule-runs-web.ts",
+      "line": 4024,
+      "op": ".id=",
+      "expr": "v"
+    },
+    {
+      "file": "client/sidebar-grouping-shortcut-web.ts",
+      "line": 688,
+      "op": "setAttribute(data-testid)",
+      "expr": "pair.badgeTestId"
+    },
+    {
+      "file": "client/web.ts",
+      "line": 6710,
+      "op": "setAttribute(data-testid)",
+      "expr": "options.testId"
+    }
+  ],
+  "identifiers": [
+    {
+      "kind": "attr",
+      "name": "data-finder-settings-hidden",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/settings-search-web.ts:733",
+        "client/settings-search-web.ts:874",
+        "client/settings-search-web.ts:906"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "user-action-only",
+      "allowReason": "E12 re-judged (no): legacy settings-search-web.ts:733/874/906 only touches this while Settings is open and user types a search query; pure DOM input value, zero host RPC dependency, never runs idle."
+    },
+    {
+      "kind": "attr",
+      "name": "data-finder-settings-hit",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/settings-search-web.ts:470",
+        "client/settings-search-web.ts:473"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "one-shot-transient",
+      "allowReason": "E12 re-judged (no): legacy settings-search-web.ts:470/473 sets and clears a one-shot flash timer only after user clicks a Settings search result; never runs idle and zero host RPC dependency."
+    },
+    {
+      "kind": "attr",
+      "name": "data-markdown-copy-ignore",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/smart-copy-web.ts:668"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "cloned-node-only",
+      "allowReason": "E12 re-judged (no): legacy smart-copy-web.ts:668 only removes matching nodes inside an off-DOM latest.cloneNode(true) fragment during explicit user Copy; never touches the live DOM or runs idle."
+    },
+    {
+      "kind": "attr",
+      "name": "data-native-send",
+      "legacyOps": [
+        "toggleAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/quote-reply-web.ts:1068"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "dom-route-agreed",
+      "allowReason": "E12 re-judged (no): legacy quote-reply-web.ts:1068 toggles data-native-send purely from Boolean(composer && findNativeSendButton(composer)) in the same document + shared localStorage tray; zero host RPC dependency so both copies compute identical state."
+    },
+    {
+      "kind": "attr",
+      "name": "data-paseo-finder-dictation-hidden",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/dictation-guard-web.ts:192"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "dom-route-agreed",
+      "allowReason": "E12 re-judged (no): legacy dictation-guard-web.ts:192 reads only in-DOM mic recording state and shared localStorage prefs; zero host RPC dependency and never hides send button while idle."
+    },
+    {
+      "kind": "attr",
+      "name": "data-paseo-finder-entity-ref-hover",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/entity-link-web.ts:1919"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "user-action-only",
+      "allowReason": "E12 re-judged (no): legacy entity-link-web.ts:1919 clears hover attribute only on pointerleave/scroll/clearHover after pointermove; never set or cleared while idle."
+    },
+    {
+      "kind": "attr",
+      "name": "data-paseo-finder-model-index",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/model-quick-switch-web.ts:425"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "user-action-only",
+      "allowReason": "E12 re-judged (no): legacy model-quick-switch-web.ts:425 only labels rows while the user has the model picker popover open, reading the same DOM rows and shared localStorage prefs; zero host RPC dependency."
+    },
+    {
+      "kind": "attr",
+      "name": "data-paseo-finder-session-ref-hover",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/session-ref-text-web.ts:240"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "user-action-only",
+      "allowReason": "E12 re-judged (no): legacy session-ref-text-web.ts:240 clears hover state only on pointerleave/scroll/clearHover; never runs while idle."
+    },
+    {
+      "kind": "attr",
+      "name": "data-paseo-finder-subagent-cid",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/subagents-tree-web.ts:4141"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 (E6) to data-paseo-finder-subagents-v2-cid; zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-paseo-finder-subagent-kind",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/subagents-tree-web.ts:4140"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 (E6) to data-paseo-finder-subagents-v2-kind; zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-paseo-heading-flash",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/markdown-link-web.ts:784"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "one-shot-transient",
+      "allowReason": "E12 re-judged (no): legacy markdown-link-web.ts:784 sets and clears a one-shot 1.6s flash only after user clicks an internal heading link; never runs while idle."
+    },
+    {
+      "kind": "attr",
+      "name": "data-paseo-inline-rename-hidden",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/web.ts:1598"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "cleanup-only",
+      "allowReason": "E12 re-judged (no): legacy web.ts:1598 only removes this in inline-rename cleanupDom when an active user rename finishes or aborts; never runs while idle."
+    },
+    {
+      "kind": "attr",
+      "name": "data-paseo-inline-rename-row",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/web.ts:1604"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "cleanup-only",
+      "allowReason": "E12 re-judged (no): legacy web.ts:1604 only removes this in inline-rename cleanupDom when an active user rename finishes or aborts; never runs while idle."
+    },
+    {
+      "kind": "attr",
+      "name": "data-paseo-project-jump-flash",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/web.ts:2159",
+        "client/web.ts:2289",
+        "client/web.ts:2496"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "one-shot-transient",
+      "allowReason": "E12 re-judged (no): legacy web.ts:2159/2289/2496 sets and clears a one-shot 1.1s flash only after explicit Cmd+J/Cmd+K project jump; never runs while idle."
+    },
+    {
+      "kind": "attr",
+      "name": "data-paseo-recording-shortcut",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/settings-screen.tsx:481"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "cleanup-only",
+      "allowReason": "E12 re-judged (no): legacy settings-screen.tsx:481 only removes this in React effect cleanup after user finishes shortcut capture in Settings; never runs while idle."
+    },
+    {
+      "kind": "attr",
+      "name": "data-paseo-workspace-jump-flash",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/web.ts:2156",
+        "client/web.ts:2495"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "one-shot-transient",
+      "allowReason": "E12 re-judged (no): legacy web.ts:2156/2495 sets and clears a one-shot 1.1s flash only after explicit workspace jump; never runs while idle."
+    },
+    {
+      "kind": "attr",
+      "name": "data-render-sig",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/session-lineage-web.ts:2899",
+        "client/session-lineage-web.ts:2959",
+        "client/session-lineage-web.ts:3014"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "user-action-only",
+      "allowReason": "E12 re-judged (no): legacy session-lineage-web.ts:2899/2959/3014 only calls removeAttribute(\"data-render-sig\") inside click handlers on the old lineage bar (and our bar is renamed to paseo-finder-session-lineage-v2-bar); never runs while idle."
+    },
+    {
+      "kind": "attr",
+      "name": "data-row-key",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/sidebar-child-sessions-web.ts:604",
+        "client/sidebar-child-sessions-web.ts:652",
+        "client/sidebar-child-sessions-web.ts:812"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in v1.10.0 to ROW_KEY_ATTR (data-pff-row-key) so legacy 900c50c clear() never touches v2 sidebar nodes; zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-vec-bypass-intercept",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/subagents-tree-web.ts:979"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 (E1) to data-paseo-finder-subagents-v2-bypass-intercept; zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-vec-cadence-bound",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/entity-link-web.ts:2149"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 Round 3 (E9) to CADENCE_PILL_V2_BOUND_ATTR (data-paseo-finder-cadence-v2-bound); isolates listener binding from legacy copy. Zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-vec-cadence-meta",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/entity-link-web.ts:316"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 Round 3 (E9) to CADENCE_PILL_V2_META_ATTR (data-paseo-finder-cadence-v2-meta); cleared in legacy entity-link-web.ts:316 when remote lacks schedule. Zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-vec-cadence-pill",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/entity-link-web.ts:315"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 Round 3 (E9) to CADENCE_PILL_V2_ATTR (data-paseo-finder-cadence-v2-pill); remote host has no local schedules so legacy entity-link-web.ts:315 clears it idle. Zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-vec-commit-bound",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/commit-origin-web.ts:385"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 Round 3 (E9) to COMMIT_PILL_V2_BOUND_ATTR (data-paseo-finder-commit-v2-bound); isolates click/keydown listener binding from legacy copy. Zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-vec-commit-checked",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/commit-origin-web.ts:386"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 Round 3 (E9) to COMMIT_PILL_V2_CHECKED_ATTR (data-paseo-finder-commit-v2-checked); prevents signature ping-pong with legacy commit-origin-web.ts. Zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-vec-commit-meta",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/commit-origin-web.ts:205"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 Round 3 (E9) to COMMIT_PILL_V2_META_ATTR (data-paseo-finder-commit-v2-meta); cleared alongside legacy commit pill when remote rejects local commit. Zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-vec-commit-pill",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/commit-origin-web.ts:204"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 Round 3 (E9) to COMMIT_PILL_V2_ATTR (data-paseo-finder-commit-v2-pill); remote without local repo caused idle removal in legacy commit-origin-web.ts:204. Zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-vec-github-repo-bound",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/entity-link-web.ts:2150"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 Round 3 (E9) to GITHUB_REPO_PILL_V2_BOUND_ATTR (data-paseo-finder-github-repo-v2-bound); isolates listener binding from legacy copy. Zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-vec-github-repo-meta",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/entity-link-web.ts:316"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 Round 3 (E9) to GITHUB_REPO_PILL_V2_META_ATTR (data-paseo-finder-github-repo-v2-meta); cleared in legacy entity-link-web.ts:316. Zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-vec-github-repo-pill",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/entity-link-web.ts:315"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 Round 3 (E9) to GITHUB_REPO_PILL_V2_ATTR (data-paseo-finder-github-repo-v2-pill); remote without private repo access clears it in legacy entity-link-web.ts:315. Zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-vec-notion-bound",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/entity-link-web.ts:2148"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 Round 3 (E9) to NOTION_PILL_V2_BOUND_ATTR (data-paseo-finder-notion-v2-bound); isolates listener binding from legacy copy. Zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-vec-notion-checked",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/entity-link-web.ts:2151",
+        "client/entity-link-web.ts:317"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 Round 3 (E9) to ENTITY_PILL_V2_CHECKED_ATTR (data-paseo-finder-entity-v2-checked); legacy entity-link-web.ts:317 clears it during normal runtime scan passes, not only teardown. Zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-vec-notion-meta",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/entity-link-web.ts:316"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 Round 3 (E9) to NOTION_PILL_V2_META_ATTR (data-paseo-finder-notion-v2-meta); cleared in legacy entity-link-web.ts:316. Zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-vec-notion-pill",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/entity-link-web.ts:315"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 Round 3 (E9) to NOTION_PILL_V2_ATTR (data-paseo-finder-notion-v2-pill); legacy entity-link-web.ts:315 clears pills remote cannot resolve. Zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-vec-parent-subagent-cid",
+      "legacyOps": [
+        "removeAttribute"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/subagents-tree-web.ts:3544"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 (E1) to data-paseo-finder-subagents-v2-parent-cid; zero writers remain."
+    },
+    {
+      "kind": "attr",
+      "name": "data-vec-suppressed-by-unified-bar",
+      "legacyOps": [
+        "removeAttribute",
+        "style.display=\"\""
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/subagents-tree-web.ts:3576",
+        "client/subagents-tree-web.ts:3577"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Replaced in Wave 5 (E1/E3) with data-paseo-finder-subagents-v2-suppressed + stylesheet rule; zero writers remain."
+    },
+    {
+      "kind": "id",
+      "name": "paseo-finder-all-runs-toolbar",
+      "legacyOps": [
+        "forEach.remove"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/schedule-runs-web.ts:3730"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "cleanup-only",
+      "allowReason": "E12 re-judged (no): legacy schedule-runs-web.ts:3730 removes this only inside removeInjectedScheduleNodes() called exclusively on dispose (line 3898), never during idle runtime passes."
+    },
+    {
+      "kind": "id",
+      "name": "paseo-finder-cadence-toast",
+      "legacyOps": [
+        "forEach.remove"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/schedule-runs-web.ts:3730"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "cleanup-only",
+      "allowReason": "E12 re-judged (no): legacy schedule-runs-web.ts:3730 removes this only inside dispose (line 3898), never during idle runtime passes."
+    },
+    {
+      "kind": "id",
+      "name": "paseo-finder-entity-context-menu",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/entity-link-web.ts:1198"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "user-action-only",
+      "allowReason": "E12 re-judged (no): legacy entity-link-web.ts:1198 only closes a right-click context menu opened by user; never exists or runs while idle."
+    },
+    {
+      "kind": "id",
+      "name": "paseo-finder-entity-ref-tooltip",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/entity-link-web.ts:1920"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "user-action-only",
+      "allowReason": "E12 re-judged (no): legacy entity-link-web.ts:1920 only removes hover tooltip on pointerleave/scroll; never exists while idle."
+    },
+    {
+      "kind": "id",
+      "name": "paseo-finder-intake-decisions-overlay",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/intake-decisions-web.ts:350",
+        "client/intake-decisions-web.ts:786"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "user-action-only",
+      "allowReason": "E12 re-judged (no): legacy intake-decisions-web.ts:350/786 only opens/closes overlay on explicit Ctrl+Cmd+D shortcut; never exists while idle."
+    },
+    {
+      "kind": "id",
+      "name": "paseo-finder-markdown-table-style",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/markdown-table-web.ts:1647"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "local-storage-agreed",
+      "allowReason": "E12 re-judged (no): legacy markdown-table-web.ts:1647 removes style only when shared localStorage prefs disable table typography; zero host RPC dependency so both copies agree while idle."
+    },
+    {
+      "kind": "id",
+      "name": "paseo-finder-model-quick-switch-style",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/model-quick-switch-web.ts:662"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "cleanup-only",
+      "allowReason": "E12 re-judged (no): legacy model-quick-switch-web.ts:662 removes style only inside dispose cleanup, never during idle runtime passes."
+    },
+    {
+      "kind": "id",
+      "name": "paseo-finder-nw-race-trigger",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/multi-model-race-web.ts:1138",
+        "client/multi-model-race-web.ts:1195"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "dom-route-agreed",
+      "allowReason": "E12 re-judged (no): legacy multi-model-race-web.ts:1138/1195 checks only isOnNewWorkspacePage(win, doc) on the shared URL/DOM (and dispose); zero host RPC dependency so both copies agree while idle."
+    },
+    {
+      "kind": "id",
+      "name": "paseo-finder-quota-queue-banner",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/quota-queue-guard-web.ts:374"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 Round 2 to QUOTA_QUEUE_BANNER_ID (paseo-finder-quota-queue-v2-banner) with CSS-only legacy hiding; zero writers remain."
+    },
+    {
+      "kind": "id",
+      "name": "paseo-finder-quote-style",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/quote-reply-web.ts:1391"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "cleanup-only",
+      "allowReason": "E12 re-judged (no): legacy quote-reply-web.ts:1391 removes style only inside dispose, never during idle runtime passes."
+    },
+    {
+      "kind": "id",
+      "name": "paseo-finder-quote-toolbar",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/quote-reply-web.ts:1389",
+        "client/quote-reply-web.ts:862"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "user-action-only",
+      "allowReason": "E12 re-judged (no): legacy quote-reply-web.ts:862/1389 only creates/hides floating toolbar on active text selection (and dispose); never exists while idle."
+    },
+    {
+      "kind": "id",
+      "name": "paseo-finder-quote-tray",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/quote-reply-web.ts:1000",
+        "client/quote-reply-web.ts:1213",
+        "client/quote-reply-web.ts:1390",
+        "client/quote-reply-web.ts:995"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "local-storage-agreed",
+      "allowReason": "E12 re-judged (no): legacy quote-reply-web.ts:995/1000/1213/1390 is driven purely by shared window.localStorage quote tray/prefs and same-DOM composer; zero host RPC dependency so both copies agree while idle."
+    },
+    {
+      "kind": "id",
+      "name": "paseo-finder-schedules-col-header",
+      "legacyOps": [
+        "forEach.remove"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/schedule-runs-web.ts:3730"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "cleanup-only",
+      "allowReason": "E12 re-judged (no): legacy schedule-runs-web.ts:3730 removes this only inside dispose (line 3898), never during idle runtime passes."
+    },
+    {
+      "kind": "id",
+      "name": "paseo-finder-session-ref-tooltip",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/session-ref-text-web.ts:241"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "user-action-only",
+      "allowReason": "E12 re-judged (no): legacy session-ref-text-web.ts:241 only removes hover tooltip on pointerleave/scroll; never exists while idle."
+    },
+    {
+      "kind": "id",
+      "name": "paseo-finder-sidebar-child-sessions-style",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/sidebar-child-sessions-web.ts:881"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in v1.10.0 to SIDEBAR_CHILD_SESSIONS_STYLE_ID (paseo-finder-sidebar-child-sessions-v2-style) so legacy 900c50c clear() cannot delete v2 styles; zero writers remain."
+    },
+    {
+      "kind": "id",
+      "name": "paseo-finder-sidebar-ts-style",
+      "legacyOps": [
+        "forEach.remove"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/schedule-runs-web.ts:3730"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "cleanup-only",
+      "allowReason": "E12 re-judged (no): legacy schedule-runs-web.ts:3730 removes this only inside dispose (line 3898), never during idle runtime passes."
+    },
+    {
+      "kind": "id",
+      "name": "paseo-finder-smart-copy-toast",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/smart-copy-web.ts:599"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "one-shot-transient",
+      "allowReason": "E12 re-judged (no): legacy smart-copy-web.ts:599 only creates/replaces a transient toast on explicit Cmd+C smart copy; never exists while idle."
+    },
+    {
+      "kind": "id",
+      "name": "paseo-finder-system-prompt-modal-root",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/session-lineage-web.ts:2118"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "user-action-only",
+      "allowReason": "E12 re-judged (no): legacy session-lineage-web.ts:2118 only toggles/closes modal on explicit user click; never exists while idle."
+    },
+    {
+      "kind": "testid-prefix",
+      "name": "schedule-menu-runs-",
+      "legacyOps": [
+        "forEach.remove"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/schedule-runs-web.ts:3730"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "cleanup-only",
+      "allowReason": "E12 re-judged (no): legacy schedule-runs-web.ts:3730 removes this only inside dispose (line 3898), never during idle runtime passes."
+    },
+    {
+      "kind": "testid-prefix",
+      "name": "schedule-runs-pill-",
+      "legacyOps": [
+        "forEach.remove"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/schedule-runs-web.ts:3730"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "cleanup-only",
+      "allowReason": "E12 re-judged (no): legacy schedule-runs-web.ts:3730 removes this only inside dispose (line 3898), never during idle runtime passes."
+    },
+    {
+      "kind": "testid-prefix",
+      "name": "schedule-time-cols-",
+      "legacyOps": [
+        "forEach.remove"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/schedule-runs-web.ts:3730"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "cleanup-only",
+      "allowReason": "E12 re-judged (no): legacy schedule-runs-web.ts:3730 removes this only inside dispose (line 3898), never during idle runtime passes."
+    },
+    {
+      "kind": "testid-prefix",
+      "name": "sidebar-project-timestamp-",
+      "legacyOps": [
+        "forEach.remove"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/schedule-runs-web.ts:3730"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "cleanup-only",
+      "allowReason": "E12 re-judged (no): legacy schedule-runs-web.ts:3730 removes this only inside dispose (line 3898), never during idle runtime passes."
+    },
+    {
+      "kind": "testid-prefix",
+      "name": "sidebar-workspace-cadence-badge-",
+      "legacyOps": [
+        "forEach.remove",
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/schedule-runs-web.ts:1827",
+        "client/schedule-runs-web.ts:3730"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 Round 2 to SIDEBAR_WORKSPACE_CADENCE_BADGE_PREFIX (paseo-finder-cadence-sidebar-badge-) outside all legacy prefix selectors; zero writers remain."
+    },
+    {
+      "kind": "testid-prefix",
+      "name": "sidebar-workspace-menu-run-cadence-",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/web.ts:5150"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "user-action-only",
+      "allowReason": "E12 re-judged (no while idle; menu-open caveat): menu does not exist while idle so it cannot blink idle; however, while the user opens a workspace kebab menu on a local-only scheduled workspace, legacy web.ts:5149-5150 sees no schedule on the remote host and may remove this item."
+    },
+    {
+      "kind": "testid-prefix",
+      "name": "workspace-header-cadence-badge-",
+      "legacyOps": [
+        "forEach.remove",
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/schedule-runs-web.ts:2041",
+        "client/schedule-runs-web.ts:2100",
+        "client/schedule-runs-web.ts:3730"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 Round 2 to WORKSPACE_HEADER_CADENCE_BADGE_PREFIX (paseo-finder-cadence-header-badge-) outside all legacy prefix selectors; zero writers remain."
+    },
+    {
+      "kind": "testid",
+      "name": "paseo-finder-callout-open-root",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/subagents-tree-web.ts:3545"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 (E1) to paseo-finder-subagents-v2-callout-open-root; zero writers remain."
+    },
+    {
+      "kind": "testid",
+      "name": "paseo-finder-inline-subagent-chip",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/subagents-tree-web.ts:4139",
+        "client/subagents-tree-web.ts:4213"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 (E6) to paseo-finder-subagents-v2-inline-chip; zero writers remain."
+    },
+    {
+      "kind": "testid",
+      "name": "paseo-finder-left-sidebar-subagents",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/subagents-tree-web.ts:2832",
+        "client/subagents-tree-web.ts:2851",
+        "client/subagents-tree-web.ts:3154"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 (E1) to paseo-finder-subagents-tree-block; zero writers remain."
+    },
+    {
+      "kind": "testid",
+      "name": "paseo-finder-moved-child-brand",
+      "legacyOps": [
+        "forEach.remove",
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/sidebar-child-sessions-web.ts:812",
+        "client/sidebar-child-sessions-web.ts:839",
+        "client/sidebar-child-sessions-web.ts:883"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in v1.10.0 to MOVED_BRAND_BADGE_TESTID (paseo-finder-moved-child-v2-brand) so legacy 900c50c clear() cannot delete v2 badges; zero writers remain."
+    },
+    {
+      "kind": "testid",
+      "name": "paseo-finder-quick-jump-modal",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/web.ts:5184"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "user-action-only",
+      "allowReason": "E12 re-judged (no): legacy web.ts:5184 only opens/replaces modal on explicit Cmd+J shortcut; never exists while idle."
+    },
+    {
+      "kind": "testid",
+      "name": "paseo-finder-quick-thread-bar",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/web.ts:6173",
+        "client/web.ts:6367"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "user-action-only",
+      "allowReason": "E12 re-judged (no): legacy web.ts:6173/6367 only opens/closes quick-thread bar on explicit user action; never exists while idle."
+    },
+    {
+      "kind": "testid",
+      "name": "paseo-finder-quick-thread-bar-backdrop",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/web.ts:6179",
+        "client/web.ts:6373"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "user-action-only",
+      "allowReason": "E12 re-judged (no): legacy web.ts:6179/6373 only exists as backdrop while user opened quick-thread bar; never exists while idle."
+    },
+    {
+      "kind": "testid",
+      "name": "paseo-finder-session-lineage-bar",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/session-lineage-web.ts:2541",
+        "client/session-lineage-web.ts:2552",
+        "client/session-lineage-web.ts:2579",
+        "client/session-lineage-web.ts:3347"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 Round 2 to SESSION_LINEAGE_BAR_TESTID (paseo-finder-session-lineage-v2-bar) with CSS-only legacy hiding; zero writers remain."
+    },
+    {
+      "kind": "testid",
+      "name": "paseo-finder-sidebar-child-rows",
+      "legacyOps": [
+        "forEach.remove",
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/sidebar-child-sessions-web.ts:604",
+        "client/sidebar-child-sessions-web.ts:652",
+        "client/sidebar-child-sessions-web.ts:882",
+        "client/sidebar-child-sessions-web.ts:958"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in v1.10.0 to TAB_BLOCK_TESTID (paseo-finder-sidebar-child-v2-rows) so legacy 900c50c clear() cannot delete v2 blocks; zero writers remain."
+    },
+    {
+      "kind": "testid",
+      "name": "paseo-finder-subagents-bar",
+      "legacyOps": [
+        "remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/subagents-tree-web.ts:3582",
+        "client/subagents-tree-web.ts:3617"
+      ],
+      "canBlinkIdle": true,
+      "disposition": "renamed",
+      "idleVerdict": "renamed",
+      "allowReason": "Renamed in Wave 5 (E1) to paseo-finder-subagents-composer-bar; zero writers remain."
+    },
+    {
+      "kind": "testid",
+      "name": "paseo-finder-voice-settings-card",
+      "legacyOps": [
+        "forEach.remove"
+      ],
+      "legacyScope": "runtime",
+      "legacyLocations": [
+        "client/voice-stt-web.ts:399",
+        "client/voice-stt-web.ts:480"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "no-current-writer",
+      "allowReason": "E12 re-judged (no): deprecated card has 0 writers in current client; legacy voice-stt-web.ts:399/480 removal matches nothing."
+    },
+    {
+      "kind": "testid",
+      "name": "paseo-finder-voice-stt-sheet-enhancer",
+      "legacyOps": [
+        "forEach.remove"
+      ],
+      "legacyScope": "cleanup-only",
+      "legacyLocations": [
+        "client/voice-stt-web.ts:480"
+      ],
+      "canBlinkIdle": false,
+      "disposition": "allowlisted",
+      "idleVerdict": "cleanup-only",
+      "allowReason": "E12 re-judged (no): legacy voice-stt-web.ts:480 removes this only inside dispose, never during idle runtime passes."
+    }
+  ]
+}

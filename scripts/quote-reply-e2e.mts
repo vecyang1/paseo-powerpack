@@ -51,6 +51,7 @@ const PORT = Number(argValue("--port") || 6796) || 6796;
 const AGENT = argValue("--agent");
 const SERVER = argValue("--server");
 const SEND = !args.includes("--no-send");
+const SIDEBAR_ONLY = args.includes("--sidebar-only");
 const SHOTS = argValue("--shots") ?? path.join(os.tmpdir(), "paseo-quote-reply-e2e");
 const OTHERS = (argValues("--other").length ? argValues("--other") : [process.env.PASEO_AGENT_ID ?? ""]).filter(
   (id) => id && id !== AGENT,
@@ -341,10 +342,215 @@ async function run(page: Page, shots: string): Promise<void> {
   await page.screenshot({ path: path.join(shots, "5-done.png") });
 }
 
+async function runSidebarMarkdownOnly(page: Page, shots: string): Promise<void> {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (e: Error) => pageErrors.push(e.message));
+  await page.goto(`http://localhost:${PORT}/`, { waitUntil: "domcontentloaded" });
+  await page.waitForSelector('[data-testid^="sidebar-workspace-row-"]', { timeout: 25_000 });
+  await sleep(1200);
+
+  let serverId = SERVER ?? (await page.evaluate(() => {
+    try {
+      const raw = localStorage.getItem("@paseo:daemon-registry");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const entries = parsed?.daemons || parsed?.hosts || parsed?.entries || [];
+        for (const item of Array.isArray(entries) ? entries : Object.values(entries)) {
+          const sid = (item as any)?.serverId || (item as any)?.id;
+          if (typeof sid === "string" && sid.startsWith("srv_")) return sid;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }));
+  if (!serverId) {
+    const f = path.join(os.homedir(), ".paseo", "server-id");
+    if (fs.existsSync(f)) serverId = fs.readFileSync(f, "utf8").trim();
+  }
+  check("sidebar: server id resolved", Boolean(serverId), serverId ?? "missing");
+  if (!serverId) return;
+
+  const info = await page.evaluate(() => {
+    const workspaces: Array<{ id: string; dir: string }> = [];
+    const agents: Array<{ id: string; workspaceId: string }> = [];
+    const store = (globalThis as any).__paseoHostRuntimeStore;
+    if (store?.workspacesByServer?.values) {
+      for (const mapOrList of store.workspacesByServer.values() as any[]) {
+        const items = Array.isArray(mapOrList) ? mapOrList : mapOrList instanceof Map ? Array.from(mapOrList.values()) : Object.values(mapOrList ?? {});
+        for (const ws of items) {
+          if (ws?.archivedAt) continue;
+          const dir = String(ws?.directory ?? ws?.workspaceDirectory ?? "");
+          const id = String(ws?.id ?? "");
+          if (dir && id) workspaces.push({ id, dir });
+        }
+      }
+    }
+    if (store?.controllers?.values) {
+      for (const ctrl of store.controllers.values() as any[]) {
+        const snap = ctrl?.getSnapshot?.() ?? ctrl?.state ?? null;
+        for (const ws of snap?.workspaces ?? []) {
+          if (ws?.archivedAt) continue;
+          const dir = String(ws?.directory ?? ws?.workspaceDirectory ?? "");
+          const id = String(ws?.id ?? "");
+          if (dir && id) workspaces.push({ id, dir });
+        }
+        for (const ag of snap?.agents ?? []) {
+          if (ag?.archivedAt) continue;
+          if (ag?.id && ag?.workspaceId) agents.push({ id: String(ag.id), workspaceId: String(ag.workspaceId) });
+        }
+      }
+    }
+    return { workspaces, agents };
+  });
+
+  const hasArchDoc = (dir: string) => fs.existsSync(path.join(dir, "docs", "architecture.md"));
+  let hitWs = info.workspaces.find((w: any) => hasArchDoc(w.dir));
+  let hitAgent = hitWs ? info.agents.find((a: any) => a.workspaceId === hitWs.id) : undefined;
+  if (!hitWs || !hitAgent) {
+    const agentsRoot = path.join(os.homedir(), ".paseo", "agents");
+    if (fs.existsSync(agentsRoot)) {
+      const recentFiles: Array<{ file: string; mtimeMs: number }> = [];
+      for (const bucket of fs.readdirSync(agentsRoot)) {
+        const bucketDir = path.join(agentsRoot, bucket);
+        try {
+          for (const f of fs.readdirSync(bucketDir).filter((n) => n.endsWith(".json"))) {
+            const full = path.join(bucketDir, f);
+            recentFiles.push({ file: full, mtimeMs: fs.statSync(full).mtimeMs });
+          }
+        } catch {
+          continue;
+        }
+      }
+      recentFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (const item of recentFiles.slice(0, 80)) {
+        try {
+          const p = JSON.parse(fs.readFileSync(item.file, "utf8"));
+          if (typeof p?.workspaceId === "string" && typeof p?.cwd === "string" && hasArchDoc(p.cwd)) {
+            hitWs = hitWs ?? { id: p.workspaceId, dir: p.cwd };
+            if (!hitAgent && p.workspaceId === hitWs.id && typeof p.id === "string") {
+              hitAgent = { id: p.id, workspaceId: p.workspaceId };
+            }
+            if (hitWs && hitAgent) break;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  check("sidebar: resolved workspace + session with docs/architecture.md", Boolean(hitWs && hitAgent), hitWs?.id ?? "missing");
+  if (!hitWs || !hitAgent) return;
+
+  await page.goto(`http://localhost:${PORT}/h/${serverId}/agent/${hitAgent.id}`, { waitUntil: "domcontentloaded" });
+  await page.waitForSelector(COMPOSER, { timeout: 30_000 });
+  await sleep(1200);
+  await page.evaluate(({ TRAYS_KEY, RECEIPTS_KEY }: Record<string, string>) => {
+    localStorage.removeItem(TRAYS_KEY);
+    localStorage.removeItem(RECEIPTS_KEY);
+  }, { TRAYS_KEY, RECEIPTS_KEY });
+
+  const opened = await page.evaluate((wsId: string) => (globalThis as any).__paseoFinderDocPreview?.openFileTabs?.(wsId, ["docs/architecture.md"]) ?? -1, hitWs.id);
+  check("sidebar: opened docs/architecture.md split pane", opened >= 1, `opened=${opened}`);
+  await page.waitForSelector('[data-testid="workspace-file-pane"]', { timeout: 20_000 });
+  await sleep(1000);
+
+  // 1. Preview mode quote
+  const modeBar = page.locator('[data-testid="file-preview-mode"]');
+  if ((await modeBar.count()) > 0) {
+    await modeBar.getByText(/Preview|预览/i).first().click().catch(() => {});
+    await sleep(600);
+  }
+  await page.waitForSelector('[data-testid="markdown-preview-frame"]', { timeout: 15_000 });
+  const previewBox = await page.evaluate(() => {
+    const el = document.querySelector('[data-testid="markdown-preview-frame"] p, [data-testid="markdown-preview-frame"] h1') as HTMLElement | null;
+    if (!el) return null;
+    el.scrollIntoView({ block: "center" });
+    const r = el.getBoundingClientRect();
+    return { x1: r.left + 8, y1: r.top + r.height / 2, x2: Math.min(r.right - 8, r.left + 150), y2: r.top + r.height / 2 };
+  });
+  if (previewBox) {
+    await page.mouse.move(previewBox.x1, previewBox.y1);
+    await page.mouse.down();
+    await page.mouse.move(previewBox.x2, previewBox.y2, { steps: 6 });
+    await page.mouse.up();
+  }
+  const previewBar = await page.waitForSelector(TOOLBAR, { timeout: 3000 }).then(() => true, () => false);
+  check("sidebar Preview: toolbar appears on drag selection", previewBar);
+  if (previewBar) {
+    await page.click('[data-testid="quote-reply-quote"]');
+    await sleep(350);
+    const previewState: { items: number; srcs: string[] } = await page.evaluate(() => ({
+      items: document.querySelectorAll('[data-testid="quote-reply-item"]').length,
+      srcs: Array.from(document.querySelectorAll(".qr-src")).map((e) => e.textContent ?? ""),
+    }));
+    check("sidebar Preview: quote added with architecture.md file source label", previewState.items === 1 && previewState.srcs.some((s: string) => /architecture\.md/.test(s)), JSON.stringify(previewState));
+  }
+
+  // 2. Source mode (CodeMirror) comment + focus retention
+  await page.locator('[data-testid="file-mode-source"]').click();
+  await page.waitForSelector('[data-testid="workspace-file-pane"] .cm-content .cm-line', { timeout: 15_000 });
+  await sleep(800);
+  const cmBox = await page.evaluate(() => {
+    const lines = Array.from(document.querySelectorAll('[data-testid="workspace-file-pane"] .cm-content .cm-line')).filter((l) => (l.textContent ?? "").trim().length > 10) as HTMLElement[];
+    if (!lines.length) return null;
+    lines[0]!.scrollIntoView({ block: "center" });
+    const r1 = lines[0]!.getBoundingClientRect();
+    const r2 = (lines[1] ?? lines[0]!).getBoundingClientRect();
+    return { x1: r1.left + 8, y1: r1.top + r1.height / 2, x2: Math.min(r2.right - 8, r2.left + 120), y2: r2.top + r2.height / 2 };
+  });
+  if (cmBox) {
+    await page.mouse.move(cmBox.x1, cmBox.y1);
+    await page.mouse.down();
+    await page.mouse.move(cmBox.x2, cmBox.y2, { steps: 8 });
+    await page.mouse.up();
+  }
+  const cmBar = await page.waitForSelector(TOOLBAR, { timeout: 3000 }).then(() => true, () => false);
+  check("sidebar Source (CodeMirror): toolbar appears on drag selection", cmBar);
+  await page.screenshot({ path: path.join(shots, "sidebar-1-cm-toolbar.png") });
+  if (cmBar) {
+    await page.click('[data-testid="quote-reply-comment"]');
+    await sleep(250);
+    await page.keyboard.type("source comment kept focus");
+    await sleep(1300);
+    const cmState: {
+      items: number;
+      srcs: string[];
+      comments: string[];
+      activeTestId: string | null;
+      composerVal: string;
+    } = await page.evaluate(() => ({
+      items: document.querySelectorAll('[data-testid="quote-reply-item"]').length,
+      srcs: Array.from(document.querySelectorAll(".qr-src")).map((e) => e.textContent ?? ""),
+      comments: Array.from(document.querySelectorAll<HTMLInputElement>(".qr-comment")).map((e) => e.value),
+      activeTestId: document.activeElement?.getAttribute("data-testid") ?? null,
+      composerVal: (document.querySelector("textarea[data-composer-input]") as HTMLTextAreaElement)?.value ?? "",
+    }));
+    check(
+      "sidebar Source (CodeMirror): Comment focuses input, retains focus, and records architecture.md source",
+      cmState.items === 2 &&
+        cmState.srcs.length === 2 &&
+        cmState.srcs.every((s: string) => /architecture\.md/.test(s)) &&
+        cmState.comments[1] === "source comment kept focus" &&
+        cmState.activeTestId === "quote-reply-comment-input" &&
+        cmState.composerVal === "",
+      JSON.stringify(cmState),
+    );
+    await page.screenshot({ path: path.join(shots, "sidebar-2-cm-comment-tray.png") });
+    await page.click('[data-testid="quote-reply-clear"]');
+    await page.evaluate(({ TRAYS_KEY, RECEIPTS_KEY }: Record<string, string>) => {
+      localStorage.removeItem(TRAYS_KEY);
+      localStorage.removeItem(RECEIPTS_KEY);
+    }, { TRAYS_KEY, RECEIPTS_KEY });
+  }
+  check("sidebar: zero page errors", pageErrors.length === 0, JSON.stringify(pageErrors));
+}
+
 const setup = resolveHarnessSetup();
 if (!setup) process.exit(3);
-if (!AGENT) {
-  console.error("pass --agent <fixture agent id> (see --print-fixture)");
+if (!SIDEBAR_ONLY && !AGENT) {
+  console.error("pass --agent <fixture agent id> (see --print-fixture) or --sidebar-only");
   process.exit(3);
 }
 fs.mkdirSync(SHOTS, { recursive: true });
@@ -352,7 +558,12 @@ const harness = await ensureHarness(PORT);
 const { chromium } = createRequire(import.meta.url)(setup.playwrightCore);
 const browser = await chromium.launch({ executablePath: setup.chrome, headless: true });
 try {
-  await run(await browser.newPage({ viewport: { width: 1440, height: 900 } }), SHOTS);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  if (SIDEBAR_ONLY) {
+    await runSidebarMarkdownOnly(page, SHOTS);
+  } else {
+    await run(page, SHOTS);
+  }
 } catch (error) {
   check("run without exception", false, String(error).slice(0, 300));
 } finally {

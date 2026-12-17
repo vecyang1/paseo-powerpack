@@ -4,7 +4,11 @@
  * "will this session nest under its parent, and if not, why?" without opening the app.
  *
  *   node --experimental-strip-types --no-warnings --import ./test/register-ts.mjs \
- *     scripts/sidebar-child-sessions-plan.mts [--agent <id or prefix>] [--json]
+ *     scripts/sidebar-child-sessions-plan.mts [--agent <id or prefix>] [--json] [--no-colleagues] [--no-race]
+ *
+ * `via` is the signal that linked a child: `parent-label` (native), `colleague-of` (peers
+ * review/spawn), `race-parent` (Multi-Model Race contender). `compactModel` is the sidebar
+ * capsule text (`formatCompactSidebarModelBadge`).
  *
  * Reads `~/.paseo/agents/<bucket>/*.json` and `~/.paseo/projects/workspaces.json` (PASEO_HOME
  * overrides `~/.paseo`). Read-only. The app reads the live session store instead, which can be
@@ -19,12 +23,16 @@ import {
   compareSessionBrands,
   type BrandComparisonResult,
 } from "../shared/model-brand-icons.ts";
-import { planChildSessions, readParentAgentId, type ChildSessionAgent } from "../shared/sidebar-child-sessions.ts";
+import { initiatingAgent, planChildSessions, type ChildSessionAgent } from "../shared/sidebar-child-sessions.ts";
 
 const args = process.argv.slice(2);
 const argValue = (flag: string) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
 const AGENT = argValue("--agent")?.replace(/^#/, "");
 const JSON_OUT = args.includes("--json");
+/** Same switch as Settings "Also list reviewers a session started" (T-156). */
+const INCLUDE_COLLEAGUES = !args.includes("--no-colleagues");
+/** Same switch as `planChildSessions({ includeRaceContenders })`. */
+const INCLUDE_RACE = !args.includes("--no-race");
 const HOME = process.env.PASEO_HOME ?? path.join(os.homedir(), ".paseo");
 
 function readJson(file: string): any {
@@ -59,9 +67,10 @@ for (const bucket of fs.existsSync(agentsDir) ? fs.readdirSync(agentsDir) : []) 
       title: rec.title ?? null,
       status: rec.lastStatus ?? null,
       requiresAttention: Boolean(rec.requiresAttention),
-      attentionReason: typeof rec.attentionReason === "string" ? rec.attentionReason : null,
       createdAt: rec.createdAt ?? null,
       lastActivityAt: rec.lastActivityAt ?? rec.updatedAt ?? null,
+      updatedAt: rec.updatedAt ?? null,
+      attentionReason: rec.attentionReason ?? null,
       provider: typeof rec.provider === "string" ? rec.provider : null,
       model: recModel,
     });
@@ -80,7 +89,11 @@ for (const ws of Array.isArray(workspaces) ? workspaces : []) {
 
 // The files carry no server id of their own; a parent-server label is compared only when the
 // whole store agrees on one, which is the single-host case this script is for.
-const plan = planChildSessions(agents, { archivedWorkspaceIds: archivedWs });
+const plan = planChildSessions(agents, {
+  archivedWorkspaceIds: archivedWs,
+  includeColleagues: INCLUDE_COLLEAGUES,
+  includeRaceContenders: INCLUDE_RACE,
+});
 const byId = new Map(agents.map((a) => [a.id, a]));
 const titleOf = (id: string) => byId.get(id)?.title || id.slice(0, 8);
 const wsName = (id: string) => wsTitle.get(id) ?? id;
@@ -101,17 +114,22 @@ const nested = [...plan.childWorkspaces.values()].map((l) => ({
   workspace: wsName(l.workspaceId),
   parentWorkspaceId: l.parentWorkspaceId,
   parentWorkspace: wsName(l.parentWorkspaceId),
-  sessions: (l.linkRows ?? []).map((x) => {
+  sessions: l.linkRows.map((x) => {
     const cmp = brandInfo(x.provider, x.model, x.parentProvider, x.parentModel);
     return {
       agentId: x.agentId,
       title: titleOf(x.agentId),
       parentAgentId: x.parentAgentId,
+      via: x.via,
       provider: x.provider ?? null,
       model: x.model ?? null,
       brand: cmp.child.brand,
       modelSummary: cmp.child.summary,
+      compactModel: cmp.child.compactModel,
+      differsModel: cmp.differsModel,
       differsFromParent: cmp.differsBrand || cmp.differsCompany,
+      isTeamMember: Boolean(x.isTeamMember),
+      raceId: x.raceId ?? null,
     };
   }),
 }));
@@ -125,11 +143,16 @@ const tabs = [...plan.tabChildren.entries()].map(([ws, rows]) => ({
       title: r.title,
       depth: r.depth,
       parentAgentId: r.parentAgentId,
+      via: r.via,
       provider: r.provider ?? null,
       model: r.model ?? null,
       brand: cmp.child.brand,
       modelSummary: cmp.child.summary,
+      compactModel: cmp.child.compactModel,
+      differsModel: cmp.differsModel,
       differsFromParent: cmp.differsBrand || cmp.differsCompany,
+      isTeamMember: Boolean(r.isTeamMember),
+      raceId: r.raceId ?? null,
     };
   }),
 }));
@@ -141,7 +164,8 @@ if (AGENT) {
     console.error(`no agent matches ${AGENT}`);
     process.exit(2);
   }
-  const parentId = readParentAgentId(match);
+  const initiator = initiatingAgent(match);
+  const parentId = initiator?.id ?? "";
   const asNested = nested.find((n) => n.sessions.some((s) => s.agentId === match.id));
   const asTab = tabs.find((t) => t.rows.some((r) => r.agentId === match.id));
   const skip = skipped.find((s) => s.agentId === match.id);
@@ -151,8 +175,17 @@ if (AGENT) {
       ? { placement: "tab-row", under: asTab.workspace, workspaceId: asTab.workspaceId }
       : skip
         ? { placement: "top-level", reason: skip.reason }
-        : { placement: "top-level", reason: parentId ? "archived or hidden" : "no parent label (started by a person)" };
-  const out = { agentId: match.id, title: match.title, workspaceId: match.workspaceId, parentAgentId: parentId || null, ...verdict };
+        : match.archivedAt
+          ? { placement: "hidden", reason: "archived (cleared)" }
+          : { placement: "top-level", reason: parentId ? "parent row hidden" : "not started by a session (no parent label or colleague-of)" };
+  const out = {
+    agentId: match.id,
+    title: match.title,
+    workspaceId: match.workspaceId,
+    parentAgentId: parentId || null,
+    via: initiator?.via ?? null,
+    ...verdict,
+  };
   console.log(JSON_OUT ? JSON.stringify(out, null, 2) : Object.entries(out).map(([k, v]) => `${k}: ${v}`).join("\n"));
   process.exit(0);
 }
@@ -160,17 +193,17 @@ if (AGENT) {
 if (JSON_OUT) {
   console.log(JSON.stringify({ nested, tabs, skipped }, null, 2));
 } else {
-  console.log(`Nested workspaces (${nested.length})`);
+  console.log(`Nested workspaces (${nested.length})  [* = model differs from parent]`);
   for (const n of nested) {
     const tags = n.sessions
-      .map((s) => `${s.agentId.slice(0, 8)}:${s.modelSummary}${s.differsFromParent ? " *" : ""}`)
+      .map((s) => `${s.agentId.slice(0, 8)}:${s.compactModel || s.modelSummary}${s.differsModel ? " *" : ""} via ${s.via}`)
       .join(", ");
     console.log(`  ${n.workspace}  <-  ${n.parentWorkspace}  [${tags}]`);
   }
   console.log(`Tab sub-sessions (${tabs.reduce((a, t) => a + t.rows.length, 0)} in ${tabs.length} workspaces)`);
   for (const t of tabs) {
     for (const r of t.rows) {
-      console.log(`  ${t.workspace}  ${"  ".repeat(r.depth - 1)}└ [${r.modelSummary}${r.differsFromParent ? " *" : ""}] ${r.title} #${r.agentId.slice(0, 8)}`);
+      console.log(`  ${t.workspace}  ${"  ".repeat(r.depth - 1)}└ [${r.compactModel || r.modelSummary}${r.differsModel ? " *" : ""}] ${r.title} #${r.agentId.slice(0, 8)} via ${r.via}`);
     }
   }
   console.log(`Started by a session but kept at top level (${skipped.length})`);
