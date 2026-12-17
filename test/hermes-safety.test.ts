@@ -29,6 +29,10 @@ const HERMES_CRITICAL_FILES = [
   "client/compaction-context-web.ts",
   "client/metro-registry.ts",
   "client/move-thread-web.ts",
+  "client/workspace-labels-popover.tsx",
+  "client/workspace-labels-bridge.ts",
+  "client/workspace-finder.tsx",
+  "shared/workspace-labels.ts",
 ];
 
 function collectBindingNames(nameNode: ts.BindingName, out: Set<string>): void {

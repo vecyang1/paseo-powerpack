@@ -64,9 +64,18 @@ export function oldFooterSource(): { rev: string; code: string } | null {
   try {
     const git = (...a: string[]) => execFileSync("git", ["-C", PLUGIN_ROOT, ...a], { stdio: ["ignore", "pipe", "ignore"] }).toString();
     const source = git("show", "origin/main:client/session-time-web.ts")
-      .replace(/^import [^\n]*;$/gm, "")
+      .replace(/^import(?:\s+type)?\s[\s\S]*?\sfrom\s+["'][^"']+["'];?\s*$/gm, "")
+      .replace(/^import\s+["'][^"']+["'];?\s*$/gm, "")
       .replace(/^export /gm, "");
-    const js = stripTypeScriptTypes(`const isChineseLocale = () => false;\n${source}`);
+    const stubs = [
+      "const isChineseLocale = () => false;",
+      "const getFlapClockNowMs = () => Date.now();",
+      "const markOwned = () => {};",
+      "const recordFlap = () => {};",
+      "const subscribeDomMutations = () => () => {};",
+      "const createVisibilityAwareInterval = () => () => {};",
+    ].join("\n");
+    const js = stripTypeScriptTypes(`${stubs}\n${source}`);
     return { rev: git("rev-parse", "--short", "origin/main").trim(), code: `(() => {${js}\nreadSessionTimePreferences(); window.__t196oldFooter = () => decorateSessionTimestampsDom(document);})()` };
   } catch {
     return null;

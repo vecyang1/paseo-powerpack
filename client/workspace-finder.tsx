@@ -13,11 +13,8 @@ import { Pressable, Text, View } from "react-native";
 import {
   type FileMetadata,
   type OpenerTarget,
-  WORKSPACE_LABEL_COLORS,
-  type WorkspaceLabelColor,
   importFolderWorkspaceRpc,
   listWorkspaceMediaRpc,
-  manageWorkspaceLabelsRpc,
   openFileTargetRpc,
   pluginSettings,
   quickJumpWorkspaceRpc,
@@ -25,7 +22,6 @@ import {
 } from "../shared/contracts";
 import { pluginTranslations } from "./i18n";
 import {
-  LABEL_COLOR_HEX,
   focusWorkspaceInApp,
   openQuickWorkspaceSwitcherModal,
   syncInlineRenamePreferences,
@@ -34,6 +30,7 @@ import {
 } from "./web";
 import { classifyMediaExtension } from "../shared/media-player-contracts";
 import { openResolvedFileInPaseoWorkspace } from "./markdown-link-web";
+import { WorkspaceLabelsSection } from "./workspace-labels-popover";
 
 interface SharedFinderBrowserProps {
   workspaceId: string;
@@ -53,7 +50,6 @@ function FinderBrowserView({
   const listMedia = useRpc(listWorkspaceMediaRpc);
   const openTarget = useRpc(openFileTargetRpc);
   const renameThread = useRpc(renameWorkspaceOrAgentRpc);
-  const manageLabels = useRpc(manageWorkspaceLabelsRpc);
   const importFolder = useRpc(importFolderWorkspaceRpc);
   const quickJump = useRpc(quickJumpWorkspaceRpc);
   const settingsState = useSettings(pluginSettings);
@@ -103,6 +99,7 @@ function FinderBrowserView({
 
   const workspace = useWorkspace(workspaceId, (w) => ({
     name: w.name,
+    title: w.title,
     directory: w.directory,
   }));
 
@@ -114,8 +111,6 @@ function FinderBrowserView({
   const [manualPath, setManualPath] = useState("");
   const [folderImportPath, setFolderImportPath] = useState("");
   const [titleDraft, setTitleDraft] = useState("");
-  const [newLabelName, setNewLabelName] = useState("");
-  const [newLabelColor, setNewLabelColor] = useState<WorkspaceLabelColor>("amber");
 
   const importFolderMutation = useMutation({
     mutationFn: (rawFolder: string) =>
@@ -141,16 +136,6 @@ function FinderBrowserView({
     },
   });
 
-  const labelsQuery = useQuery({
-    queryKey: ["finder.manageWorkspaceLabels", workspaceId],
-    queryFn: () =>
-      manageLabels({
-        action: "inspect",
-        workspaceId,
-      }),
-    staleTime: 3000,
-  });
-
   const renameMutation = useMutation({
     mutationFn: (nextTitle: string | null) =>
       renameThread({
@@ -159,30 +144,6 @@ function FinderBrowserView({
         source: "ui",
       }),
     onSuccess: (res) => {
-      void labelsQuery.refetch();
-      void mediaQuery.refetch();
-      if (res.ok) {
-        toast.show(res.message, { variant: "success" });
-      } else {
-        toast.error(res.message);
-      }
-    },
-  });
-
-  const labelMutation = useMutation({
-    mutationFn: (vars: {
-      action: "toggle" | "assign" | "unassign" | "update" | "delete";
-      labelName: string;
-      color?: WorkspaceLabelColor;
-    }) =>
-      manageLabels({
-        action: vars.action,
-        workspaceId,
-        labelName: vars.labelName,
-        color: vars.color,
-      }),
-    onSuccess: (res) => {
-      void labelsQuery.refetch();
       void mediaQuery.refetch();
       if (res.ok) {
         toast.show(res.message, { variant: "success" });
@@ -241,7 +202,7 @@ function FinderBrowserView({
         backgroundColor: theme.colors.surface0,
         padding: compact ? 10 : 14,
         gap: 10,
-        minWidth: onClosePopover ? 420 : undefined,
+        minWidth: onClosePopover && !compact ? 420 : undefined,
         maxHeight: onClosePopover ? 560 : undefined,
       },
       headerRow: {
@@ -489,7 +450,7 @@ function FinderBrowserView({
         <Text style={styles.auditTitle}>{t("browser.threadMetaTitle")}</Text>
         <View style={styles.row}>
           <TextInput
-            value={titleDraft || workspace?.name || labelsQuery.data?.workspaceTitle || ""}
+            value={titleDraft || workspace?.title || workspace?.name || ""}
             onChangeText={setTitleDraft}
             placeholder={t("browser.threadNamePlaceholder")}
             placeholderTextColor={theme.colors.foregroundMuted}
@@ -501,8 +462,8 @@ function FinderBrowserView({
             onPress={() => {
               const next = (
                 titleDraft ||
+                workspace?.title ||
                 workspace?.name ||
-                labelsQuery.data?.workspaceTitle ||
                 ""
               ).trim();
               renameMutation.mutate(next || null);
@@ -513,124 +474,12 @@ function FinderBrowserView({
           </Pressable>
         </View>
 
-        <View style={styles.row}>
-          {(labelsQuery.data?.catalog ?? []).length === 0 ? (
-            <Text style={styles.mutedText}>{t("browser.noLabelsYet")}</Text>
-          ) : (
-            (labelsQuery.data?.catalog ?? []).map((entry) => {
-              const isAssigned = (labelsQuery.data?.assignedLabels ?? []).includes(entry.name);
-              const dotHex = LABEL_COLOR_HEX[entry.color] ?? LABEL_COLOR_HEX.violet;
-              return (
-                <View
-                  key={entry.name}
-                  style={isAssigned ? styles.activeChip : styles.inactiveChip}
-                >
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={entry.name}
-                    onPress={() =>
-                      labelMutation.mutate({
-                        action: "toggle",
-                        labelName: entry.name,
-                        color: entry.color,
-                      })
-                    }
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 5,
-                    }}
-                  >
-                    <View
-                      style={{
-                        width: 8,
-                        height: 8,
-                        borderRadius: 99,
-                        backgroundColor: dotHex,
-                      }}
-                    />
-                    <Text style={styles.btnText}>
-                      {isAssigned ? `${entry.name} ✓` : entry.name}
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`${t("actions.deleteLabel")}: ${entry.name}`}
-                    hitSlop={6}
-                    onPress={() => {
-                      labelMutation.mutate({
-                        action: "delete",
-                        labelName: entry.name,
-                      });
-                    }}
-                    style={(state: any) => ({
-                      marginLeft: 3,
-                      paddingHorizontal: 2,
-                      paddingVertical: 1,
-                      borderRadius: 3,
-                      backgroundColor:
-                        state?.hovered || state?.pressed ? `${theme.colors.foreground}1f` : "transparent",
-                      opacity: state?.hovered || state?.pressed ? 1 : 0.7,
-                    })}
-                  >
-                    <Text
-                      style={{
-                        fontSize: 11,
-                        color: theme.colors.foregroundMuted,
-                        lineHeight: 12,
-                      }}
-                    >
-                      ×
-                    </Text>
-                  </Pressable>
-                </View>
-              );
-            })
-          )}
-        </View>
-
-        <View style={styles.row}>
-          <TextInput
-            value={newLabelName}
-            onChangeText={setNewLabelName}
-            placeholder={t("browser.newLabelPlaceholder")}
-            placeholderTextColor={theme.colors.foregroundMuted}
-            style={styles.inputBox}
-          />
-          {WORKSPACE_LABEL_COLORS.slice(0, 6).map((c) => (
-            <Pressable
-              key={c}
-              accessibilityRole="button"
-              accessibilityLabel={`Color ${c}`}
-              onPress={() => setNewLabelColor(c)}
-              style={{
-                width: 16,
-                height: 16,
-                borderRadius: 99,
-                backgroundColor: LABEL_COLOR_HEX[c],
-                borderWidth: newLabelColor === c ? 2 : 0,
-                borderColor: theme.colors.foreground,
-              }}
-            />
-          ))}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("actions.addLabel")}
-            onPress={() => {
-              const trimmed = newLabelName.trim();
-              if (!trimmed) return;
-              setNewLabelName("");
-              labelMutation.mutate({
-                action: "assign",
-                labelName: trimmed,
-                color: newLabelColor,
-              });
-            }}
-            style={styles.secondaryBtn}
-          >
-            <Text style={styles.btnText}>{t("actions.addLabel")}</Text>
-          </Pressable>
-        </View>
+        <WorkspaceLabelsSection
+          workspaceId={workspaceId}
+          theme={theme}
+          compact={compact}
+          variant="embedded"
+        />
       </View>
 
       <View style={styles.fileCard}>
