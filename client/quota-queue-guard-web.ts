@@ -8,8 +8,30 @@ import {
   evaluateQuotaQueueDrainGate,
   extractLatestTurnQuotaSignal,
 } from "../shared/quota-queue-contracts";
-import { getMetroModuleMap, requireMetroExport, type MetroWindow } from "./metro-registry";
+import {
+  createVisibilityAwareInterval,
+  recordFlap,
+  subscribeDomMutations,
+  type DomMutationSubscription,
+  type VisibilityAwareIntervalHandle,
+} from "./dom-observer-bus";
+import {
+  getMetroModuleMap,
+  requireMetroExport,
+  resolveExplicitWebWindow,
+  type MetroWindow,
+} from "./metro-registry";
 import { syncPaseoThemeCssVariables } from "./theme-web";
+import {
+  LEGACY_COEXISTENCE_FOREIGN_REMOVE_DETAIL,
+  LEGACY_QUOTA_QUEUE_BANNER_ID,
+  QUOTA_QUEUE_BANNER_FLAP_SURFACE,
+  QUOTA_QUEUE_BANNER_ID,
+  QUOTA_QUEUE_COEXISTENCE_STYLE_ID,
+  QUOTA_QUEUE_FLAP_MODULE,
+  buildQuotaQueueCoexistenceCss,
+  isStoppedPreWave5QuotaQueueBanner,
+} from "../shared/legacy-coexistence-dom";
 
 export interface QuotaQueueGuardPrefs {
   enabled: boolean;
@@ -68,6 +90,7 @@ export interface QuotaQueueRpcResult {
   quotaRefreshed: boolean | null;
   previousTurnCompleted: boolean | null;
   resumeAtIso: string | null;
+  reasonCode?: string;
   holdReason: string;
   entries?: Array<{
     agentId: string;
@@ -244,7 +267,7 @@ function recordLocalReceipt(
 }
 
 export function findQuotaSessionStore(win?: MetroWindow | null): QuotaSessionStoreLike | null {
-  const target = (win ?? (typeof window !== "undefined" ? window : null)) as MetroWindow | null;
+  const target = resolveExplicitWebWindow<MetroWindow>(win);
   if (!target) return null;
   const map = getMetroModuleMap(target);
   if (map) {
@@ -267,7 +290,7 @@ export function findHostRuntimeModule(win?: MetroWindow | null): {
   HostRuntimeStore?: { prototype?: HostRuntimeStoreLike };
   getHostRuntimeStore?: () => HostRuntimeStoreLike;
 } | null {
-  const target = (win ?? (typeof window !== "undefined" ? window : null)) as MetroWindow | null;
+  const target = resolveExplicitWebWindow<MetroWindow>(win);
   if (!target) return null;
   const hit =
     requireMetroExport("HostRuntimeStore", target) ??
@@ -366,15 +389,92 @@ function formatRemainingWait(resumeAtMs: number | null, nowMs: number, isZh: boo
   return isZh ? `约 ${hrs}h${remMins > 0 ? `${remMins}m` : ""}后刷新` : `~${hrs}h${remMins > 0 ? `${remMins}m` : ""}`;
 }
 
-const BANNER_ID = "paseo-finder-quota-queue-banner";
+const BANNER_ID = QUOTA_QUEUE_BANNER_ID;
+
+const mountedBannerByDoc = new WeakMap<
+  object,
+  { node: HTMLElement; anchorParent: HTMLElement }
+>();
+
+function syncQuotaQueueCoexistenceStyle(
+  doc: Document | null | undefined,
+  hasMountedBanner: boolean,
+): void {
+  if (!doc) return;
+  try {
+    const css = buildQuotaQueueCoexistenceCss(hasMountedBanner);
+    const existing = doc.getElementById(QUOTA_QUEUE_COEXISTENCE_STYLE_ID);
+    if (!css) {
+      existing?.remove?.();
+      return;
+    }
+    const styleEl = existing ?? doc.createElement("style");
+    if (!existing) {
+      styleEl.id = QUOTA_QUEUE_COEXISTENCE_STYLE_ID;
+      styleEl.setAttribute("data-paseo-finder-injected", "true");
+      (doc.head ?? doc.documentElement ?? doc.body)?.appendChild?.(styleEl);
+    }
+    if (styleEl.textContent !== css) {
+      styleEl.textContent = css;
+    }
+  } catch {
+    // Ignore synthetic DOM limitations
+  }
+}
 
 function removeHoldBanner(doc: Document | null | undefined): void {
   if (!doc) return;
+  mountedBannerByDoc.delete(doc as unknown as object);
   try {
     doc.getElementById(BANNER_ID)?.remove();
   } catch {
     // Ignore DOM errors
   }
+  syncQuotaQueueCoexistenceStyle(doc, false);
+}
+
+export function formatHoldBannerStatusText(
+  hold: AgentHoldState,
+  queuedCount: number,
+  nowMs: number,
+  isZh: boolean,
+): string {
+  const code = String(hold.reasonCode ?? "").trim();
+  const rawReason = String(hold.reason ?? "").trim();
+
+  if (code === "waiting_on_subagent" || /waiting on \d+ active subagent/i.test(rawReason)) {
+    return isZh
+      ? `已暂缓 · 等待子代理完成 · ${queuedCount} 条排队`
+      : `Paused · waiting on active subagent · ${queuedCount} queued`;
+  }
+  if (code === "probe_unavailable" || /unable to query antigravity-ops/i.test(rawReason)) {
+    return isZh
+      ? `已暂缓 · 恢复状态探测超时 · ${queuedCount} 条排队`
+      : `Paused · recovery check unavailable · ${queuedCount} queued`;
+  }
+  if (code === "dispatch_failed" || code === "send_failed") {
+    return isZh
+      ? `已暂缓 · 排队消息发送失败 · ${queuedCount} 条排队`
+      : `Paused · queued send failed · ${queuedCount} queued`;
+  }
+  if (code === "previous_turn_incomplete") {
+    return isZh
+      ? `已暂缓 · 前序回合未完成 · ${queuedCount} 条排队`
+      : `Paused · previous turn incomplete · ${queuedCount} queued`;
+  }
+
+  const quotaAlreadyHealthy =
+    hold.quotaRefreshed === true ||
+    code === "agent_running" ||
+    code === "drain_cooldown";
+  const etaTxt = quotaAlreadyHealthy ? "" : formatRemainingWait(hold.resumeAtMs, nowMs, isZh);
+  return quotaAlreadyHealthy
+    ? isZh
+      ? `配额正常 · 当前回合运行中，完成后逐条发送 · ${queuedCount} 条排队`
+      : `Quota healthy · waiting for current turn before draining 1 by 1 · ${queuedCount} queued`
+    : isZh
+      ? `等待配额刷新并完成当前回合后再逐条发送 · ${queuedCount} 条排队${etaTxt ? ` · ${etaTxt}` : ""}`
+      : `Waiting for quota refresh & current turn before draining one by one · ${queuedCount} queued${etaTxt ? ` · ${etaTxt}` : ""}`;
 }
 
 function renderHoldBanner(options: {
@@ -382,10 +482,12 @@ function renderHoldBanner(options: {
   win: Window;
   hold: AgentHoldState | null;
   queuedCount: number;
+  agentRunning: boolean;
   isZh: boolean;
   onCheckNow: (agentId: string) => void;
+  onSendOneNow: (agentId: string) => void;
 }): void {
-  const { doc, win, hold, queuedCount, isZh, onCheckNow } = options;
+  const { doc, win, hold, queuedCount, agentRunning, isZh, onCheckNow, onSendOneNow } = options;
   if (!hold || !hold.held || queuedCount <= 0) {
     removeHoldBanner(doc);
     return;
@@ -407,11 +509,54 @@ function renderHoldBanner(options: {
 
   syncPaseoThemeCssVariables(doc, win);
 
+  const statusText = formatHoldBannerStatusText(hold, queuedCount, Date.now(), isZh);
+  const canForceSend = !agentRunning;
+  const sig = `${hold.agentId}|${hold.reasonCode}|${queuedCount}|${canForceSend ? "1" : "0"}|${statusText}|${hold.reason}`;
+
   let banner = doc.getElementById(BANNER_ID) as HTMLElement | null;
+
+  // E4: Detect unexpected external removal while the same anchorParent stays connected
+  const prevMounted = mountedBannerByDoc.get(doc as unknown as object);
+  if (
+    prevMounted &&
+    prevMounted.anchorParent === anchorRoot.parentElement &&
+    anchorRoot.parentElement.isConnected !== false &&
+    (!banner ||
+      banner !== prevMounted.node ||
+      prevMounted.node.isConnected === false ||
+      prevMounted.node.parentElement !== anchorRoot.parentElement)
+  ) {
+    recordFlap(
+      {
+        module: QUOTA_QUEUE_FLAP_MODULE,
+        surface: QUOTA_QUEUE_BANNER_FLAP_SURFACE,
+        kind: "remove",
+        writer: "foreign",
+        detail: LEGACY_COEXISTENCE_FOREIGN_REMOVE_DETAIL,
+      },
+      win,
+    );
+    mountedBannerByDoc.delete(doc as unknown as object);
+  }
+
+  if (
+    banner &&
+    banner.parentElement === anchorRoot.parentElement &&
+    banner.getAttribute("data-paseo-banner-sig") === sig
+  ) {
+    mountedBannerByDoc.set(doc as unknown as object, {
+      node: banner,
+      anchorParent: anchorRoot.parentElement,
+    });
+    syncQuotaQueueCoexistenceStyle(doc, true);
+    return;
+  }
+
   if (!banner) {
     banner = doc.createElement("div");
     banner.id = BANNER_ID;
     banner.setAttribute("data-testid", BANNER_ID);
+    banner.setAttribute("data-paseo-finder-injected", "true");
     banner.style.cssText = [
       "display:flex",
       "align-items:center",
@@ -432,44 +577,44 @@ function renderHoldBanner(options: {
     anchorRoot.parentElement.insertBefore(banner, anchorRoot);
   }
 
-  const quotaAlreadyHealthy =
-    hold.quotaRefreshed === true ||
-    hold.reasonCode === "agent_running" ||
-    hold.reasonCode === "previous_turn_incomplete" ||
-    hold.reasonCode === "drain_cooldown";
-  const etaTxt = quotaAlreadyHealthy ? "" : formatRemainingWait(hold.resumeAtMs, Date.now(), isZh);
-  const statusText = quotaAlreadyHealthy
-    ? isZh
-      ? `配额正常 · 当前回合运行中，完成后逐条发送 · ${queuedCount} 条排队`
-      : `Quota healthy · waiting for current turn before draining 1 by 1 · ${queuedCount} queued`
-    : isZh
-      ? `等待配额刷新并完成当前回合后再逐条发送 · ${queuedCount} 条排队${etaTxt ? ` · ${etaTxt}` : ""}`
-      : `Waiting for quota refresh & current turn before draining one by one · ${queuedCount} queued${etaTxt ? ` · ${etaTxt}` : ""}`;
+  const btnCss = [
+    "flex-shrink:0",
+    "padding:2px 8px",
+    "border-radius:6px",
+    "font-size:11px",
+    "font-weight:500",
+    "cursor:pointer",
+    "background:var(--paseo-finder-surface-2, #f4f4f5)",
+    "border:1px solid var(--paseo-finder-border-accent, #e4e4e7)",
+    "color:var(--paseo-finder-fg, #1a1a1e)",
+  ].join(";");
 
   let textSpan = banner.querySelector<HTMLSpanElement>('[data-role="status"]');
+  let actionsWrap = banner.querySelector<HTMLDivElement>('[data-role="actions"]');
   let checkBtn = banner.querySelector<HTMLButtonElement>('[data-role="check"]');
-  if (!textSpan || !checkBtn) {
+  let sendOneBtn = banner.querySelector<HTMLButtonElement>('[data-role="send-one"]');
+  if (!textSpan || !actionsWrap || !checkBtn || !sendOneBtn) {
     banner.replaceChildren();
     textSpan = doc.createElement("span");
     textSpan.setAttribute("data-role", "status");
     textSpan.style.cssText = "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
 
+    actionsWrap = doc.createElement("div");
+    actionsWrap.setAttribute("data-role", "actions");
+    actionsWrap.style.cssText = "display:flex;align-items:center;gap:6px;flex-shrink:0;";
+
     checkBtn = doc.createElement("button");
     checkBtn.setAttribute("data-role", "check");
     checkBtn.type = "button";
-    checkBtn.style.cssText = [
-      "flex-shrink:0",
-      "padding:2px 8px",
-      "border-radius:6px",
-      "font-size:11px",
-      "font-weight:500",
-      "cursor:pointer",
-      "background:var(--paseo-finder-surface-2, #f4f4f5)",
-      "border:1px solid var(--paseo-finder-border-accent, #e4e4e7)",
-      "color:var(--paseo-finder-fg, #1a1a1e)",
-    ].join(";");
+    checkBtn.style.cssText = btnCss;
 
-    banner.append(textSpan, checkBtn);
+    sendOneBtn = doc.createElement("button");
+    sendOneBtn.setAttribute("data-role", "send-one");
+    sendOneBtn.type = "button";
+    sendOneBtn.style.cssText = btnCss;
+
+    actionsWrap.append(checkBtn, sendOneBtn);
+    banner.append(textSpan, actionsWrap);
   }
 
   textSpan.textContent = statusText;
@@ -480,6 +625,22 @@ function renderHoldBanner(options: {
     ev.stopPropagation();
     onCheckNow(hold.agentId);
   };
+  sendOneBtn.textContent = isZh ? "立即发 1 条" : "Send 1 now";
+  sendOneBtn.style.display = canForceSend ? "" : "none";
+  sendOneBtn.title = isZh
+    ? "解除暂缓并立即按顺序发送队首 1 条消息"
+    : "Release hold and send the next queued message now";
+  sendOneBtn.onclick = (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    onSendOneNow(hold.agentId);
+  };
+  banner.setAttribute("data-paseo-banner-sig", sig);
+  mountedBannerByDoc.set(doc as unknown as object, {
+    node: banner,
+    anchorParent: anchorRoot.parentElement,
+  });
+  syncQuotaQueueCoexistenceStyle(doc, true);
 }
 
 export function installQuotaQueueGuard(options: {
@@ -491,8 +652,18 @@ export function installQuotaQueueGuard(options: {
   retryDelaysMs?: number[];
   heartbeatMs?: number;
 }): () => void {
-  const win = options.win ?? (typeof window !== "undefined" ? window : null);
+  const win = resolveExplicitWebWindow<Window>(options.win);
   if (!win) return () => {};
+  // E8: One-time startup sweep of any crashed pre-Wave-5 (`51dd19be`) banner.
+  // Strictly gated by `isStoppedPreWave5QuotaQueueBanner` so live `900c50c` banners are never touched.
+  try {
+    const legacyBanner = win.document?.getElementById?.(LEGACY_QUOTA_QUEUE_BANNER_ID);
+    if (isStoppedPreWave5QuotaQueueBanner(legacyBanner)) {
+      legacyBanner?.remove?.();
+    }
+  } catch {
+    // Ignore DOM errors during startup sweep
+  }
   const storage = getSafeStorage(options.storage ?? win.localStorage ?? null);
   const nowFn = options.nowFn ?? (() => Date.now());
   const getLocale = options.getLocale ?? (() => "en");
@@ -504,7 +675,7 @@ export function installQuotaQueueGuard(options: {
   let disposed = false;
   let boundStore: QuotaSessionStoreLike | null = null;
   let unsubscribeStore: (() => void) | null = null;
-  let bindPollTimer: ReturnType<typeof setInterval> | null = null;
+  let bindPollTimer: VisibilityAwareIntervalHandle | null = null;
   let fetchedPersistedEntries = false;
   let pendingRestoreEntries: NonNullable<QuotaQueueRpcResult["entries"]> = [];
   const restoredAgentIds = new Set<string>();
@@ -521,8 +692,9 @@ export function installQuotaQueueGuard(options: {
   const dispatchFailuresByAgent = new Map<string, number>();
   const retryTimerByAgent = new Map<string, ReturnType<typeof setTimeout>>();
   const pendingDispatchedIdsByAgent = new Map<string, string[]>();
-  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let heartbeatTimer: VisibilityAwareIntervalHandle | null = null;
   let firstSweepTimer: ReturnType<typeof setTimeout> | null = null;
+  let domSub: DomMutationSubscription | null = null;
 
   const getRuntimeProto = (): HostRuntimeStoreLike | null => {
     const mod = findHostRuntimeModule(win as unknown as MetroWindow);
@@ -827,14 +999,22 @@ export function installQuotaQueueGuard(options: {
       }
     }
 
+    const activeAgentSnap = activeHold
+      ? (sessions[activeHold.serverId]?.agents?.get(activeHold.agentId) ??
+        sessions[activeHold.serverId]?.agentDetails?.get(activeHold.agentId))
+      : undefined;
     renderHoldBanner({
       doc: win.document,
       win,
       hold: activeHold,
       queuedCount: activeQueued,
+      agentRunning: isAgentRunningSnapshot(activeAgentSnap),
       isZh,
       onCheckNow: (aid) => {
         void checkAndMaybeDrain(aid, true);
+      },
+      onSendOneNow: (aid) => {
+        void releaseAgentHold(aid);
       },
     });
   };
@@ -979,9 +1159,11 @@ export function installQuotaQueueGuard(options: {
           const prev = heldStateByAgent.get(agentId);
           const nextReasonCode = rpcRes.readyToDrain
             ? "ok"
-            : rpcRes.quotaRefreshed === true
-              ? "agent_running"
-              : "quota_wait";
+            : (rpcRes.reasonCode && rpcRes.reasonCode.trim())
+              ? rpcRes.reasonCode.trim()
+              : rpcRes.quotaRefreshed === true
+                ? "agent_running"
+                : "quota_wait";
           heldStateByAgent.set(agentId, {
             serverId,
             agentId,
@@ -1187,9 +1369,10 @@ export function installQuotaQueueGuard(options: {
     const stillPending: NonNullable<QuotaQueueRpcResult["entries"]> = [];
     let restoredAny = false;
 
-    for (const entry of pendingRestoreEntries) {
-      if (restoredAgentIds.has(entry.agentId)) continue;
-      if (!entry.queuedMessages || entry.queuedMessages.length === 0) continue;
+    // Use `.forEach` for fresh per-iteration scopes (Hermes `eval()` shares `for (const)` slots).
+    pendingRestoreEntries.forEach((entry) => {
+      if (restoredAgentIds.has(entry.agentId)) return;
+      if (!entry.queuedMessages || entry.queuedMessages.length === 0) return;
 
       const byExplicitServer =
         sessions[entry.serverId]?.agents?.has(entry.agentId) ? entry.serverId : undefined;
@@ -1199,7 +1382,7 @@ export function installQuotaQueueGuard(options: {
       const targetServerId = byExplicitServer ?? byAgentScan;
       if (!targetServerId) {
         stillPending.push(entry);
-        continue;
+        return;
       }
 
       restoredAgentIds.add(entry.agentId);
@@ -1255,7 +1438,7 @@ export function installQuotaQueueGuard(options: {
       } else if (entry.queuedMessages.length > 0) {
         serialPendingAgents.add(entry.agentId);
       }
-    }
+    });
 
     pendingRestoreEntries = stillPending;
     if (restoredAny) {
@@ -1300,13 +1483,13 @@ export function installQuotaQueueGuard(options: {
       ...entriesByAgent.keys(),
       ...(res.agentId ? [res.agentId] : []),
     ]);
-    for (const aid of targetAgents) {
+    Array.from(targetAgents).forEach((aid) => {
       const entry = entriesByAgent.get(aid);
       const serverId =
         entry?.serverId && sessions[entry.serverId]
           ? entry.serverId
           : (heldStateByAgent.get(aid)?.serverId ?? findServerIdForAgent(aid));
-      if (!serverId) continue;
+      if (!serverId) return;
 
       if (!entry) {
         heldStateByAgent.delete(aid);
@@ -1320,7 +1503,7 @@ export function installQuotaQueueGuard(options: {
             return next;
           });
         }
-        continue;
+        return;
       }
 
       if (typeof setQueued === "function") {
@@ -1360,8 +1543,14 @@ export function installQuotaQueueGuard(options: {
         if (entry.queuedMessages.length > 0) serialPendingAgents.add(aid);
         else serialPendingAgents.delete(aid);
       }
-    }
+    });
     updateBanner();
+  };
+
+  const scheduleDelayedDrainCheck = (agentId: string, serverId: string) => {
+    setTimeout(() => {
+      if (!disposed) void checkAndMaybeDrain(agentId, false, serverId);
+    }, 350);
   };
 
   const onStoreUpdate = () => {
@@ -1372,12 +1561,12 @@ export function installQuotaQueueGuard(options: {
     }
     const sessions = boundStore.getState()?.sessions ?? {};
 
-    for (const [serverId, slice] of Object.entries(sessions)) {
+    Object.entries(sessions).forEach(([serverId, slice]) => {
       const queuedMap = slice?.queuedMessages;
       const agentsMap = slice?.agents;
 
       if (queuedMap) {
-        for (const [agentId, items] of queuedMap.entries()) {
+        Array.from(queuedMap.entries()).forEach(([agentId, items]) => {
           const sig = `${items.length}:${items.map((x) => x.id).join(",")}`;
           if (prevQueueSigByAgent.get(agentId) !== sig) {
             prevQueueSigByAgent.set(agentId, sig);
@@ -1414,11 +1603,11 @@ export function installQuotaQueueGuard(options: {
               void syncAgentToServer(serverId, agentId, null, []);
             }
           }
-        }
+        });
       }
 
       if (agentsMap) {
-        for (const [agentId, agent] of agentsMap.entries()) {
+        Array.from(agentsMap.entries()).forEach(([agentId, agent]) => {
           const runningNow = isAgentRunningSnapshot(agent);
           const wasRunning = prevRunningByAgent.get(agentId) ?? false;
           prevRunningByAgent.set(agentId, runningNow);
@@ -1426,18 +1615,29 @@ export function installQuotaQueueGuard(options: {
           if (wasRunning && !runningNow && (heldStateByAgent.has(agentId) || serialPendingAgents.has(agentId))) {
             const qLen = queuedMap?.get(agentId)?.length ?? 0;
             if (qLen > 0) {
-              setTimeout(() => {
-                if (!disposed) void checkAndMaybeDrain(agentId, false, serverId);
-              }, 350);
+              scheduleDelayedDrainCheck(agentId, serverId);
             } else {
               serialPendingAgents.delete(agentId);
             }
           }
-        }
+        });
       }
-    }
+    });
 
     updateBanner();
+  };
+
+  const hasAnyQueuedMessages = (): boolean => {
+    if (disposed || !boundStore) return false;
+    const prefs = readQuotaQueuePrefs(storage);
+    if (!prefs.enabled) return false;
+    const sessions = boundStore.getState()?.sessions ?? {};
+    for (const slice of Object.values(sessions)) {
+      for (const items of slice?.queuedMessages?.values() ?? []) {
+        if (items && items.length > 0) return true;
+      }
+    }
+    return false;
   };
 
   const tryBind = () => {
@@ -1447,7 +1647,7 @@ export function installQuotaQueueGuard(options: {
     if (!store) return;
     boundStore = store;
     if (bindPollTimer !== null) {
-      clearInterval(bindPollTimer);
+      bindPollTimer.stop();
       bindPollTimer = null;
     }
     if (typeof store.subscribe === "function") {
@@ -1457,7 +1657,19 @@ export function installQuotaQueueGuard(options: {
     onStoreUpdate();
     if (heartbeatTimer === null) {
       const everyMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
-      heartbeatTimer = setInterval(heartbeatTick, everyMs);
+      // Pattern #16: stays active while hidden so queued sends still drain in background,
+      // but skips cleanly whenever in-memory session queues are empty.
+      heartbeatTimer = createVisibilityAwareInterval(
+        "quota-queue-guard:heartbeat",
+        heartbeatTick,
+        everyMs,
+        {
+          doc: win.document,
+          win,
+          runWhenHidden: true,
+          shouldRun: hasAnyQueuedMessages,
+        },
+      );
       // First sweep soon after bind, so a queue stranded before a reload does not wait a full period.
       firstSweepTimer = setTimeout(() => {
         firstSweepTimer = null;
@@ -1469,16 +1681,26 @@ export function installQuotaQueueGuard(options: {
   tryBind();
   if (!boundStore) {
     let attempts = 0;
-    bindPollTimer = setInterval(() => {
-      attempts += 1;
-      tryBind();
-      if (boundStore || attempts >= 40) {
-        if (bindPollTimer !== null) {
-          clearInterval(bindPollTimer);
-          bindPollTimer = null;
+    bindPollTimer = createVisibilityAwareInterval(
+      "quota-queue-guard:store-boot",
+      () => {
+        attempts += 1;
+        tryBind();
+        if (boundStore || attempts >= 40) {
+          if (bindPollTimer !== null) {
+            bindPollTimer.stop();
+            bindPollTimer = null;
+          }
         }
-      }
-    }, 250);
+      },
+      250,
+      {
+        doc: win.document,
+        win,
+        runWhenHidden: true,
+        shouldRun: () => !disposed && !boundStore,
+      },
+    );
   }
 
   const onRouteOrFocus = () => {
@@ -1486,6 +1708,43 @@ export function installQuotaQueueGuard(options: {
   };
   win.addEventListener("popstate", onRouteOrFocus);
   win.addEventListener("hashchange", onRouteOrFocus);
+  win.addEventListener("focus", onRouteOrFocus);
+
+  // Paseo navigates workspaces via `history.pushState` (no `popstate`), and React re-renders
+  // the composer container when switching tabs. Subscribe to the shared plugin DOM bus
+  // (zero extra root observers) and only reconcile when at least one agent is held or a
+  // banner is currently mounted.
+  if (win.document) {
+    domSub = subscribeDomMutations(
+      "quota-queue-guard:banner",
+      () => {
+        if (disposed) return;
+        if (heldStateByAgent.size === 0 && !win.document?.getElementById(BANNER_ID)) return;
+        updateBanner();
+      },
+      {
+        doc: win.document,
+        win,
+        childListOnly: true,
+        minIntervalMs: 120,
+      },
+    );
+  }
+
+  const releaseAgentHold = async (agentId: string) => {
+    const sid = heldStateByAgent.get(agentId)?.serverId ?? findServerIdForAgent(agentId);
+    heldStateByAgent.delete(agentId);
+    clearAgentPollTimer(agentId);
+    clearRetryTimer(agentId);
+    dispatchFailuresByAgent.delete(agentId);
+    if (options.rpcCall) {
+      await options.rpcCall({ action: "release", agentId, serverId: sid ?? undefined, source: "settings-ui" });
+    }
+    updateBanner();
+    if (sid && readQuotaQueuePrefs(storage).autoDrain) {
+      callOriginalDrain(sid, agentId);
+    }
+  };
 
   const getStatusSnapshot = () => {
     const prefs = readQuotaQueuePrefs(storage);
@@ -1505,8 +1764,12 @@ export function installQuotaQueueGuard(options: {
   const dispose = () => {
     disposed = true;
     if (bindPollTimer !== null) {
-      clearInterval(bindPollTimer);
+      bindPollTimer.stop();
       bindPollTimer = null;
+    }
+    if (domSub !== null) {
+      domSub.unsubscribe();
+      domSub = null;
     }
     if (unsubscribeStore) {
       unsubscribeStore();
@@ -1516,12 +1779,13 @@ export function installQuotaQueueGuard(options: {
     pollTimerByAgent.clear();
     for (const t of retryTimerByAgent.values()) clearTimeout(t);
     retryTimerByAgent.clear();
-    if (heartbeatTimer !== null) clearInterval(heartbeatTimer);
+    if (heartbeatTimer !== null) heartbeatTimer.stop();
     heartbeatTimer = null;
     if (firstSweepTimer !== null) clearTimeout(firstSweepTimer);
     firstSweepTimer = null;
     win.removeEventListener("popstate", onRouteOrFocus);
     win.removeEventListener("hashchange", onRouteOrFocus);
+    win.removeEventListener("focus", onRouteOrFocus);
     removeHoldBanner(win.document);
     if (activeController?.dispose === dispose) {
       activeController = null;
@@ -1544,18 +1808,7 @@ export function installQuotaQueueGuard(options: {
       };
     },
     checkNow: (agentId: string) => checkAndMaybeDrain(agentId, true),
-    release: async (agentId: string) => {
-      const sid = heldStateByAgent.get(agentId)?.serverId ?? findServerIdForAgent(agentId);
-      heldStateByAgent.delete(agentId);
-      clearAgentPollTimer(agentId);
-      if (options.rpcCall) {
-        await options.rpcCall({ action: "release", agentId, serverId: sid ?? undefined, source: "settings-ui" });
-      }
-      updateBanner();
-      if (sid && readQuotaQueuePrefs(storage).autoDrain) {
-        callOriginalDrain(sid, agentId);
-      }
-    },
+    release: releaseAgentHold,
     reconcileFromServer,
   };
 

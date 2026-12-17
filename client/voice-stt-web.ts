@@ -6,6 +6,7 @@ import {
   manageVoiceSttRpc,
 } from "../shared/contracts";
 import { installDictationSendGuard } from "./dictation-guard-web";
+import { subscribeDomMutations, type DomMutationSubscription } from "./dom-observer-bus";
 import { isChineseLocale } from "./i18n";
 import { syncPaseoThemeCssVariables } from "./theme-web";
 
@@ -441,11 +442,11 @@ export function installDesktopVoiceSttEnhancer(
   const cleanupDictationGuard = installDictationSendGuard(doc);
 
   let rafId: number | null = null;
-  let observer: MutationObserver | null = null;
+  let domSub: DomMutationSubscription | null = null;
   const runInjectPass = () => {
     const injected = injectVoiceSttEnhancersIntoDom(doc, client);
     if (injected > 0) {
-      observer?.takeRecords();
+      domSub?.takeRecords();
     }
   };
   const schedulePass = () => {
@@ -462,20 +463,25 @@ export function installDesktopVoiceSttEnhancer(
 
   runInjectPass();
 
-  observer =
-    typeof MutationObserver !== "undefined"
-      ? new MutationObserver(() => {
-          schedulePass();
-        })
-      : null;
-
-  observer?.observe(doc.body, { childList: true, subtree: true });
+  domSub = subscribeDomMutations(
+    "voice-stt",
+    () => {
+      schedulePass();
+    },
+    {
+      doc,
+      childListOnly: true,
+      ignoreSelectors: '[data-testid="agent-timeline"]',
+      minIntervalMs: 150,
+    },
+  );
 
   return () => {
     if (rafId !== null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(rafId);
     }
-    observer?.disconnect();
+    domSub?.unsubscribe();
+    domSub = null;
     cleanupDictationGuard();
     doc
       .querySelectorAll(

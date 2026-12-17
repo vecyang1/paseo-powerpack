@@ -1,4 +1,12 @@
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
+import { reportSidebarLightsRpc } from "./shared/sidebar-lights-report";
+import { recordSidebarLightsReport } from "./server/sidebar-lights-report";
+import { reportFlapLedgerRpc } from "./shared/flap-report";
+import { recordFlapReport } from "./server/flap-report";
+import { spawn } from "node:child_process";
+import * as fsSync from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { z } from "zod";
 import {
   OpenerTargetSchema,
@@ -13,6 +21,7 @@ import {
   openFileTargetRpc,
   pluginSettings,
   quickJumpWorkspaceRpc,
+  recordActionLogRpc,
   renameWorkspaceOrAgentRpc,
   archiveWorkspaceRpc,
   toggleWorkspacePinRpc,
@@ -25,20 +34,19 @@ import {
   managePeerAgentsRpc,
   manageRelayHealthRpc,
   manageSessionLineageRpc,
+  listSlashAutocompleteCatalogRpc,
   manageSlashSkillsRpc,
   manageSubagentsRpc,
   manageWritebackHookRpc,
   reconcilePaseoRecoveryRpc,
   forkSessionRpc,
+  readMarkdownSourceRpc,
+  reorderMarkdownTableRpc,
   inspectSystemPromptRpc,
 } from "./shared/contracts";
 import { handleForkSession } from "./server/fork-session-handlers";
+import { compactLineageForAgent, lineageToolTarget } from "./server/session-lineage-tool";
 import { handleInspectSystemPrompt } from "./server/system-prompt-handlers";
-import { inspectSwarmWorkflowRpc } from "./shared/swarm-workflow-contracts";
-import {
-  disposeSwarmBoardBridge,
-  handleInspectSwarmWorkflow,
-} from "./server/swarm-workflow-handlers";
 import {
   handleArchiveWorkspace,
   handleToggleWorkspacePin,
@@ -52,6 +60,7 @@ import {
   handleManagePeerAgents,
   handleManageRelayHealth,
   handleManageSessionLineage,
+  handleListSlashAutocompleteCatalog,
   handleManageSlashSkills,
   handleManageSubagents,
   handleManageVoiceStt,
@@ -60,7 +69,10 @@ import {
   handleOpenFileTarget,
   handleQuickJumpWorkspace,
   handleReconcilePaseoRecovery,
+  handleReadMarkdownSource,
+  handleRecordActionLog,
   handleRenameThread,
+  handleReorderMarkdownTable,
 } from "./server/handlers";
 import {
   buildSettingsPath,
@@ -97,15 +109,16 @@ import { inspectAntigravityContextRpc } from "./shared/compaction-context-contra
 import { handleInspectAntigravityContext } from "./server/compaction-context-handlers";
 import { manageIntakeDecisionsRpc } from "./shared/intake-decisions-contracts";
 import { handleManageIntakeDecisions } from "./server/intake-decisions-handlers";
+import { manageModelRoutingRpc } from "./shared/model-routing-contracts";
+import { handleManageModelRouting } from "./server/model-routing-handlers";
 import { manageQuotaQueueRpc } from "./shared/quota-queue-contracts";
+import { verifySendReceiptRpc } from "./shared/send-ack-guard-contracts";
+import { handleVerifySendReceipt } from "./server/send-ack-guard-handlers";
 import { handleManageQuotaQueue } from "./server/quota-queue-handlers";
-import { withRpcTiming } from "./server/rpc-timing";
-import {
-  RaceContenderSpecSchema,
-  RaceIsolationSchema,
-  manageMultiModelRaceRpc,
-} from "./shared/multi-model-race-contracts";
-import { handleManageMultiModelRace } from "./server/multi-model-race-handlers";
+import { manageLogRetentionRpc } from "./shared/log-retention-contracts";
+import { handleManageLogRetention } from "./server/log-retention-handlers";
+import { manageWorkspaceHygieneRpc } from "./shared/workspace-hygiene-contracts";
+import { handleManageWorkspaceHygiene } from "./server/workspace-hygiene-handlers";
 import { resolveMarkdownLinkRpc } from "./shared/markdown-link-contracts";
 import { handleResolveMarkdownLink } from "./server/markdown-link-handlers";
 import {
@@ -118,6 +131,55 @@ import {
   handleOpenEntityLink,
   handleResolveEntityRefs,
 } from "./server/entity-link-handlers";
+import {
+  inspectMediaRpc,
+  manageMediaPlayerRpc,
+  readMediaChunkRpc,
+} from "./shared/media-player-contracts";
+import {
+  disposeMediaStreamingServer,
+  handleInspectMedia,
+  handleManageMediaPlayer,
+  handleReadMediaChunk,
+} from "./server/media-player-handlers";
+import { inspectSwarmWorkflowRpc } from "./shared/swarm-workflow-contracts";
+import {
+  disposeSwarmBoardBridge,
+  handleInspectSwarmWorkflow,
+} from "./server/swarm-workflow-handlers";
+import { withRpcTiming } from "./server/rpc-timing";
+import { inspectClaudeWorkflowRpc } from "./shared/claude-workflow-contracts";
+import { handleInspectClaudeWorkflow } from "./server/claude-workflow-handlers";
+import { manageOrchestratorHarnessRpc } from "./shared/orchestrator-harness-contracts";
+import { handleManageOrchestratorHarness } from "./server/orchestrator-harness-handlers";
+import { manageProxyTrafficRpc } from "./shared/proxy-traffic-contracts";
+import { handleManageProxyTraffic } from "./server/proxy-traffic-handlers";
+import {
+  ALL_THREAD_SEARCH_SCOPES,
+  ThreadSearchScopeSchema,
+  openPastThreadRpc,
+  searchPastThreadsRpc,
+} from "./shared/thread-search-contracts";
+import {
+  disposeThreadSearchIndexes,
+  handleOpenPastThread,
+  handleSearchPastThreads,
+  warmupThreadSearchIndex,
+} from "./server/thread-search-handlers";
+import {
+  RaceContenderSpecSchema,
+  RaceIsolationSchema,
+  manageMultiModelRaceRpc,
+} from "./shared/multi-model-race-contracts";
+import { handleManageMultiModelRace } from "./server/multi-model-race-handlers";
+import { manageChildSessionsRpc } from "./shared/sidebar-child-sessions-contracts";
+import { handleManageChildSessions } from "./server/child-session-actions-handlers";
+import {
+  MoveThreadModeSchema,
+  MoveThreadShortcutPresetSchema,
+  manageMoveThreadRpc,
+} from "./shared/move-thread-contracts";
+import { handleManageMoveThread } from "./server/move-thread-handlers";
 
 export default function contribute(rawServer: PluginServerContext) {
   // Slow RPCs are logged with their method name (server/rpc-timing.ts).
@@ -127,17 +189,51 @@ export default function contribute(rawServer: PluginServerContext) {
   server.handle(inspectFileRpc, handleInspectFile);
   server.handle(inspectAntigravityContextRpc, (input) => handleInspectAntigravityContext(input));
   server.handle(manageIntakeDecisionsRpc, (input) => handleManageIntakeDecisions(input));
+  server.handle(manageModelRoutingRpc, (input) => handleManageModelRouting(input));
+  server.handle(manageOrchestratorHarnessRpc, (input) => handleManageOrchestratorHarness(input));
+  server.handle(manageProxyTrafficRpc, (input) => handleManageProxyTraffic(input));
   server.handle(manageQuotaQueueRpc, (input, context) => handleManageQuotaQueue(input, context));
+  server.handle(verifySendReceiptRpc, (input) => handleVerifySendReceipt(input));
+  server.handle(manageLogRetentionRpc, (input) => handleManageLogRetention(input));
+  server.handle(manageWorkspaceHygieneRpc, (input) => handleManageWorkspaceHygiene(input));
+  server.handle(searchPastThreadsRpc, (input) => handleSearchPastThreads(input));
+  server.handle(openPastThreadRpc, (input) => handleOpenPastThread(input));
   server.handle(manageMultiModelRaceRpc, (input, context) =>
     handleManageMultiModelRace(input, { paseo: context.paseo }),
+  );
+  server.handle(manageChildSessionsRpc, (input, context) =>
+    handleManageChildSessions(input, { paseo: context.paseo }),
+  );
+  server.handle(manageMoveThreadRpc, (input, context) =>
+    handleManageMoveThread(input, context),
+  );
+  server.handle(resolveMarkdownLinkRpc, handleResolveMarkdownLink);
+  server.handle(resolveEntityRefsRpc, (input, context) =>
+    handleResolveEntityRefs(input, undefined, context),
+  );
+  server.handle(openEntityLinkRpc, (input) => handleOpenEntityLink(input));
+  server.handle(manageEntityLinksRpc, (input, context) =>
+    handleManageEntityLinks(input, undefined, context),
   );
   server.handle(previewDocumentRpc, handlePreviewDocument);
   server.handle(listSiblingDocumentsRpc, handleListSiblingDocuments);
   server.handle(diagnoseDocPreviewRpc, handleDiagnoseDocPreview);
+  server.handle(inspectMediaRpc, handleInspectMedia);
+  server.handle(readMediaChunkRpc, handleReadMediaChunk);
+  server.handle(manageMediaPlayerRpc, handleManageMediaPlayer);
+  server.handle(inspectSwarmWorkflowRpc, (input, context) =>
+    handleInspectSwarmWorkflow(input, context),
+  );
+  server.handle(inspectClaudeWorkflowRpc, (input) => handleInspectClaudeWorkflow(input));
   server.handle(openFileTargetRpc, handleOpenFileTarget);
   server.handle(listWorkspaceMediaRpc, handleListWorkspaceMedia);
   server.handle(diagnosePathRpc, handleDiagnosePath);
+  server.handle(reportSidebarLightsRpc, (input) => recordSidebarLightsReport(input));
+  server.handle(reportFlapLedgerRpc, (input) => recordFlapReport(input));
   server.handle(renameWorkspaceOrAgentRpc, handleRenameThread);
+  server.handle(recordActionLogRpc, handleRecordActionLog);
+  server.handle(readMarkdownSourceRpc, handleReadMarkdownSource);
+  server.handle(reorderMarkdownTableRpc, handleReorderMarkdownTable);
   server.handle(archiveWorkspaceRpc, handleArchiveWorkspace);
   server.handle(toggleWorkspacePinRpc, handleToggleWorkspacePin);
   server.handle(managePinPrefixRpc, (input, context) =>
@@ -161,6 +257,7 @@ export default function contribute(rawServer: PluginServerContext) {
   server.handle(manageVoiceSttRpc, handleManageVoiceStt);
   server.handle(manageAgentHistoryRpc, handleManageAgentHistory);
   server.handle(manageSessionLineageRpc, handleManageSessionLineage);
+  server.handle(listSlashAutocompleteCatalogRpc, handleListSlashAutocompleteCatalog);
   server.handle(manageSlashSkillsRpc, handleManageSlashSkills);
   server.handle(manageSubagentsRpc, handleManageSubagents);
   server.handle(manageWritebackHookRpc, handleManageWritebackHook);
@@ -169,19 +266,8 @@ export default function contribute(rawServer: PluginServerContext) {
   server.handle(manageRelayHealthRpc, handleManageRelayHealth);
   server.handle(manageHarnessCatalogsRpc, handleManageHarnessCatalogs);
   server.handle(forkSessionRpc, handleForkSession);
-  server.handle(inspectSwarmWorkflowRpc, (input, context) =>
-    handleInspectSwarmWorkflow(input, context),
-  );
   server.handle(resolveCommitOriginRpc, (input) => handleResolveCommitOrigin(input));
   server.handle(inspectSystemPromptRpc, handleInspectSystemPrompt);
-  server.handle(resolveMarkdownLinkRpc, handleResolveMarkdownLink);
-  server.handle(resolveEntityRefsRpc, (input, context) =>
-    handleResolveEntityRefs(input, undefined, context),
-  );
-  server.handle(openEntityLinkRpc, (input) => handleOpenEntityLink(input));
-  server.handle(manageEntityLinksRpc, (input, context) =>
-    handleManageEntityLinks(input, undefined, context),
-  );
 
   // Same resolver as the inline commit pill (client/commit-origin-web.ts).
   const commitOriginTool = defineAgentTool({
@@ -534,26 +620,62 @@ export default function contribute(rawServer: PluginServerContext) {
 
   const paseoRecoveryTool = defineAgentTool({
     name: "reconcile_paseo_recovery",
-    title: "Inspect, Simulate, or Auto-Pull-Up Interrupted Paseo Agents",
+    title: "Inspect, Pull Up, or Unstick Paseo Agents",
     description:
-      "Inspect Paseo's startup auto-pull-up state & tool replay trajectory (能读), simulate interrupted agent detection (能试), or automatically pull up interrupted/startup-failed Paseo agents via antigravity-ops paseo-recovery (能调).",
+      "Inspect Paseo's startup auto-pull-up state, deferred-tool stuck threads, and tool replay trajectory, simulate detection, pull up interrupted agents, unstick threads held in Working by orphaned background tools, or tune deferred-tool guard thresholds via antigravity-ops paseo-recovery.",
     input: z.object({
       action: z
-        .enum(["status", "simulate", "heal", "reset"])
+        .enum(["status", "simulate", "heal", "unstick", "config", "reset"])
         .optional()
-        .describe("status (default), simulate, heal, or reset"),
+        .describe("status (default), simulate, heal, unstick, config, or reset"),
       agentId: z
         .string()
         .optional()
-        .describe("Optional specific agent ID or prefix to inspect/pull up"),
+        .describe("Optional specific agent ID or prefix to inspect/pull up/unstick"),
       maxAgeHours: z
         .number()
         .optional()
-        .describe("Transcript activity window in hours (default 12)"),
+        .describe("Transcript activity window in hours (default 24)"),
       prompt: z
         .string()
         .optional()
         .describe("Optional custom resume prompt when action is heal"),
+      deferredGuardMode: z
+        .enum(["on", "notice", "off"])
+        .optional()
+        .describe("Deferred-tool guard mode when action is config"),
+      deferredNoticeSecs: z
+        .number()
+        .optional()
+        .describe("Silence seconds before warning on an orphaned background tool"),
+      deferredSettleSecs: z
+        .number()
+        .optional()
+        .describe("Silence seconds before auto-settling an orphaned background tool"),
+      executorGuardMode: z
+        .enum(["on", "fail", "notice", "off"])
+        .optional()
+        .describe("Silent executor-error guard mode when action is config"),
+      executorMaxRetries: z
+        .number()
+        .optional()
+        .describe("Max auto-resume attempts per turn on silent agent executor error"),
+      acpStartupTimeoutMs: z
+        .number()
+        .optional()
+        .describe("Antigravity ACP initialize timeout in milliseconds (10000..120000)"),
+      acpInitRetries: z
+        .number()
+        .optional()
+        .describe("Automatic retries on transient ACP provider did not initialize (0..2)"),
+      acpStatusCacheMs: z
+        .number()
+        .optional()
+        .describe("Coalesced status() probe TTL cache in milliseconds (0..300000)"),
+      resetDeferredGuard: z
+        .boolean()
+        .optional()
+        .describe("Reset deferred-tool, executor-error, and ACP startup resilience config to defaults"),
     }),
     async execute(input, { paseo }) {
       const result = await handleReconcilePaseoRecovery(
@@ -562,6 +684,15 @@ export default function contribute(rawServer: PluginServerContext) {
           agentId: input.agentId,
           maxAgeHours: input.maxAgeHours,
           prompt: input.prompt,
+          deferredGuardMode: input.deferredGuardMode,
+          deferredNoticeSecs: input.deferredNoticeSecs,
+          deferredSettleSecs: input.deferredSettleSecs,
+          executorGuardMode: input.executorGuardMode,
+          executorMaxRetries: input.executorMaxRetries,
+          acpStartupTimeoutMs: input.acpStartupTimeoutMs,
+          acpInitRetries: input.acpInitRetries,
+          acpStatusCacheMs: input.acpStatusCacheMs,
+          resetDeferredGuard: input.resetDeferredGuard,
           source: "agent-tool",
         },
         { paseo } as never,
@@ -697,16 +828,16 @@ export default function contribute(rawServer: PluginServerContext) {
       const result = await handleManageSessionLineage(
         {
           action: input.action ?? "inspect",
-          workspaceId: input.workspaceId ?? agent.workspaceId ?? undefined,
-          agentId: input.agentId ?? agent.id,
+          ...lineageToolTarget(input, { id: agent.id, workspaceId: agent.workspaceId }),
           autoFixTitles: true,
           source: "agent-tool",
         },
         { paseo } as never,
       );
+      const compact = compactLineageForAgent(result as unknown as Record<string, unknown>);
       return {
-        text: JSON.stringify(result, null, 2),
-        structuredContent: result,
+        text: JSON.stringify(compact, null, 2),
+        structuredContent: compact,
         isError: !result.ok,
       };
     },
@@ -999,13 +1130,17 @@ export default function contribute(rawServer: PluginServerContext) {
 
   const finderManagePinPrefixTool = defineAgentTool({
     name: "finder_manage_pin_prefix",
-    title: "Inspect or Sync [pin] Title Prefix on Pinned Workspaces",
+    title: "Inspect, Audit, Repair, or Sync [pin] Title Prefix on Workspaces",
     description:
-      "Inspect pinned Paseo workspaces to see which titles carry the [pin] prefix (status/inspect) or sync missing [pin] prefixes onto pinned workspace titles (sync).",
+      "Inspect pinned Paseo workspaces (status/inspect), sync missing [pin] prefixes onto pinned titles with base-title invariant protection (sync), audit active workspaces for duplicate or cross-workspace clobbered titles (audit_mismatches), or repair a corrupted workspace title back to its primary agent title (repair_mismatch).",
     input: z.object({
-      action: z.enum(["status", "inspect", "sync"]).optional().default("status"),
+      action: z
+        .enum(["status", "inspect", "sync", "audit_mismatches", "repair_mismatch"])
+        .optional()
+        .default("status"),
       workspaceId: z.string().optional(),
       prefix: z.string().optional(),
+      targetTitle: z.string().nullable().optional(),
       dryRun: z.boolean().optional(),
     }),
     async execute(input, { paseo }) {
@@ -1014,6 +1149,7 @@ export default function contribute(rawServer: PluginServerContext) {
           action: input.action ?? "status",
           workspaceId: input.workspaceId,
           prefix: input.prefix,
+          targetTitle: input.targetTitle,
           dryRun: input.dryRun,
         },
         { paseo } as never,
@@ -1050,64 +1186,29 @@ export default function contribute(rawServer: PluginServerContext) {
     },
   });
 
-  const finderSwarmWorkflowTool = defineAgentTool({
-    name: "finder_inspect_swarm_workflow",
-    title: "Inspect Antigravity Native Swarm Board & Run-Workflow Runs",
+  const finderManageLogRetentionTool = defineAgentTool({
+    name: "finder_manage_log_retention",
+    title: "Inspect or Tune Paseo Daemon Log Retention",
     description:
-      "Inspect local Antigravity native Swarms (members, live status, board messages, live Swarm Board bridge URL) and `/run-workflow` multi-agent runs (phases, logs, child conversations). " +
-      "action=inspect_swarm_snapshot reads the active workspace/agent swarm cleanly in <5ms; action=list_swarms lists all local swarms; action=list_workflows lists `/run-workflow` runs; action=probe verifies the official swarm_board bridge. Read-only.",
+      "Inspect Paseo daemon.log 48-hour retention status (status), dry-run archive and pruning actions (dry_run), sync non-destructive archive copies now (sync), tune retentionHours/maxBackupMb/nativeMaxFiles (config), or reset to defaults (reset).",
     input: z.object({
       action: z
-        .enum([
-          "status",
-          "ensure_board_server",
-          "list_swarms",
-          "list_workflows",
-          "inspect_swarm_snapshot",
-          "probe",
-        ])
+        .enum(["status", "dry_run", "sync", "config", "reset"])
         .optional()
-        .default("inspect_swarm_snapshot"),
-      workspaceId: z.string().optional(),
-      agentId: z.string().optional(),
-      conversationId: z.string().optional(),
-      limit: z.number().int().min(1).max(100).optional(),
+        .default("status"),
+      enabled: z.boolean().optional(),
+      retentionHours: z.number().min(1).max(720).optional(),
+      maxBackupMb: z.number().min(32).max(8192).optional(),
+      nativeMaxFiles: z.number().int().min(3).max(100).optional(),
     }),
-    async execute(input, { agent }) {
-      const res = await handleInspectSwarmWorkflow({
-        ...input,
-        workspaceId: input.workspaceId ?? agent.workspaceId ?? undefined,
-        agentId: input.agentId ?? (input.conversationId ? undefined : agent.id),
+    async execute(input) {
+      const res = await handleManageLogRetention({
+        action: input.action ?? "status",
+        enabled: input.enabled,
+        retentionHours: input.retentionHours,
+        maxBackupMb: input.maxBackupMb,
+        nativeMaxFiles: input.nativeMaxFiles,
       });
-      return { text: JSON.stringify(res, null, 2), structuredContent: res, isError: !res.ok };
-    },
-  });
-
-  const finderMultiModelRaceTool = defineAgentTool({
-    name: "finder_multi_model_race",
-    description:
-      "Inspect, dry-run, launch, or archive Multi-Model Parallel Worktree Races (1 prompt dispatched across 2+ models/profiles in isolated worktrees).",
-    input: z.object({
-      action: z.enum(["status", "dry_run", "launch", "inspect", "archive_losers", "configure", "reset"]),
-      cwd: z.string().optional(),
-      prompt: z.string().optional(),
-      title: z.string().optional(),
-      isolation: RaceIsolationSchema.optional(),
-      baseRef: z.string().optional(),
-      branchPrefix: z.string().optional(),
-      contenders: z.array(RaceContenderSpecSchema).optional(),
-      raceId: z.string().optional(),
-      winnerWorkspaceId: z.string().optional(),
-      archiveAll: z.boolean().optional(),
-    }),
-    async execute(input, context) {
-      const res = await handleManageMultiModelRace(
-        {
-          ...input,
-          createdBy: "agent",
-        },
-        { paseo: context.paseo },
-      );
       return { text: JSON.stringify(res, null, 2), structuredContent: res, isError: !res.ok };
     },
   });
@@ -1116,7 +1217,7 @@ export default function contribute(rawServer: PluginServerContext) {
     name: "finder_resolve_markdown_link",
     title: "Resolve Markdown Link or Obsidian WikiLink Target",
     description:
-      "Resolve a Markdown link destination (`[[path|alias]]`, space-bearing path, extensionless note, `file:///...`, `~/...`, `#heading`, or `:line`) against the active Paseo workspace and configured vault roots. When no local file matches a site-relative path like `/p/<code>/`, returns `kind: \"web\"` with `webUrl` (from `contextUrls`, then known platform routes).",
+      "Resolve any Markdown link destination (`[[path|alias]]`, space-bearing vault path, extensionless note, `file:///...`, `~/...`, `#heading`, or `:line`) against the active Paseo workspace and sibling knowledge vault / Memory Vault. When no local file matches a site-relative path like `/p/<code>/`, returns `kind: \"web\"` with `webUrl` (from `contextUrls`, then known platform routes).",
     input: z.object({
       rawLink: z.string().describe("Markdown link URL or [[WikiLink]] to resolve"),
       workspaceId: z.string().optional(),
@@ -1176,6 +1277,245 @@ export default function contribute(rawServer: PluginServerContext) {
     },
   });
 
+  const finderMediaPlayerTool = defineAgentTool({
+    name: "finder_play_media",
+    title: "Inspect or Prepare Audio / Video Media Playback",
+    description:
+      "Inspect an audio or video file (duration, codecs, resolution, sample rate, waveform peaks, companion subtitles), " +
+      "prepare HTTP Range streaming / ffmpeg transcode if needed, or inspect media player readiness.",
+    input: z.object({
+      action: z
+        .enum(["inspect", "status", "clear_cache", "self_test"])
+        .optional()
+        .default("inspect"),
+      path: z.string().optional().describe("Relative or absolute path to audio or video file"),
+      includeWaveform: z.boolean().optional(),
+      preparePlayable: z.boolean().optional(),
+    }),
+    async execute(input, { agent, paseo }) {
+      if (input.action === "inspect" && input.path?.trim()) {
+        const res = await handleInspectMedia(
+          {
+            workspaceId: agent.workspaceId ?? undefined,
+            workspaceRoot: agent.cwd ?? undefined,
+            path: input.path.trim(),
+            includeWaveform: input.includeWaveform,
+            preparePlayable: input.preparePlayable,
+          },
+          { paseo },
+        );
+        return { text: JSON.stringify(res, null, 2), structuredContent: res, isError: !res.ok };
+      }
+      const res = await handleManageMediaPlayer(
+        {
+          action: input.action === "clear_cache" || input.action === "self_test" ? input.action : input.path ? "probe" : "status",
+          path: input.path,
+          workspaceId: agent.workspaceId ?? undefined,
+          workspaceRoot: agent.cwd ?? undefined,
+        },
+        { paseo },
+      );
+      return { text: JSON.stringify(res, null, 2), structuredContent: res, isError: !res.ok };
+    },
+  });
+
+  // Same reader as the Workflow progress card in the timeline (client/claude-workflow-card.tsx).
+  const finderClaudeWorkflowTool = defineAgentTool({
+    name: "finder_inspect_claude_workflow",
+    title: "Inspect a Claude Workflow Run",
+    description:
+      "Live progress of a Claude Code Workflow run, read from the run files Claude writes: status (running, stalled, completed, killed, failed), " +
+      "phases with planned detail, each agent's state, model, tokens, tool calls and latest step, totals, logs and result. " +
+      "action=list_runs lists the runs of a session; action=inspect needs runId or callId (the Workflow tool_use id); " +
+      "action=agent_steps returns one agent's recent steps (workflowAgentId). Defaults to the calling agent's own Claude session. Read-only.",
+    input: z.object({
+      action: z.enum(["inspect", "list_runs", "agent_steps"]).optional().default("inspect"),
+      agentId: z.string().optional().describe("Paseo agent id of the Claude session that ran the workflow; default: the caller"),
+      sessionId: z.string().optional().describe("Claude session id, instead of agentId"),
+      runId: z.string().optional().describe("Run id, e.g. wf_93c71136-606"),
+      callId: z.string().optional().describe("Workflow tool_use id"),
+      workflowAgentId: z.string().optional().describe("For agent_steps: the workflow agent's id"),
+      limit: z.number().int().min(1).max(200).optional(),
+    }),
+    async execute(input, { agent }) {
+      const res = handleInspectClaudeWorkflow({
+        ...input,
+        agentId: input.agentId ?? (input.sessionId ? undefined : agent.id),
+      });
+      return { text: JSON.stringify(res, null, 2), structuredContent: res, isError: !res.ok };
+    },
+  });
+
+  const finderSwarmWorkflowTool = defineAgentTool({
+    name: "finder_inspect_swarm_workflow",
+    title: "Inspect Antigravity Native Swarm Board & Run-Workflow Runs",
+    description:
+      "Inspect local Antigravity native Swarms (members, live status, board messages, live Swarm Board bridge URL) and `/run-workflow` multi-agent runs (phases, logs, child conversations). " +
+      "action=inspect_swarm_snapshot reads the active workspace/agent swarm cleanly in <5ms; action=list_swarms lists all local swarms; action=list_workflows lists `/run-workflow` runs; action=probe verifies the official swarm_board bridge. Read-only.",
+    input: z.object({
+      action: z
+        .enum([
+          "status",
+          "ensure_board_server",
+          "list_swarms",
+          "list_workflows",
+          "inspect_swarm_snapshot",
+          "probe",
+        ])
+        .optional()
+        .default("inspect_swarm_snapshot"),
+      workspaceId: z.string().optional(),
+      agentId: z.string().optional(),
+      conversationId: z.string().optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+    }),
+    async execute(input, { agent }) {
+      const res = await handleInspectSwarmWorkflow({
+        ...input,
+        workspaceId: input.workspaceId ?? agent.workspaceId ?? undefined,
+        agentId: input.agentId ?? (input.conversationId ? undefined : agent.id),
+      });
+      return { text: JSON.stringify(res, null, 2), structuredContent: res, isError: !res.ok };
+    },
+  });
+
+  const finderOrchestratorHarnessTool = defineAgentTool({
+    name: "finder_manage_orchestrator_harness",
+    title: "Inspect, Probe, or Configure Native Antigravity Orchestrator Harness",
+    description:
+      "Inspect Paseo's native Antigravity Orchestrator pass-through (plan_mode_gate / exit_plan_mode / Planner -> Hydrogen M669 worker), verify native OAuth & launcher routing (probe / live_probe), audit recent Orchestrator sessions for BYOM degradation, or switch route (native | proxy | reset).",
+    input: z.object({
+      action: z
+        .enum(["status", "probe", "live_probe", "set_route", "reset"])
+        .optional()
+        .default("status"),
+      route: z.enum(["native", "proxy"]).optional(),
+      model: z.string().optional(),
+    }),
+    async execute(input) {
+      const res = await handleManageOrchestratorHarness({
+        action: input.action ?? "status",
+        route: input.route,
+        model: input.model,
+      });
+      return { text: JSON.stringify(res, null, 2), structuredContent: res, isError: !res.ok };
+    },
+  });
+
+  const finderSearchPastThreadsTool = defineAgentTool({
+    name: "finder_search_past_threads",
+    title: "Search Past, Archived & Cloud Threads",
+    description:
+      "Full-text search across active Paseo workspaces, archived Paseo workspaces, Antigravity CLI/IDE summaries and transcripts, Claude Code archive, Codex sessions, and Google Drive cloud vault manifests. Returns matched snippets, workspace/agent/conversation IDs, storage states, and restore commands.",
+    input: z.object({
+      query: z.string().min(1),
+      scopes: z.array(ThreadSearchScopeSchema).optional(),
+      limit: z.number().int().min(1).max(40).optional().default(15),
+    }),
+    async execute(input) {
+      const res = await handleSearchPastThreads({
+        query: input.query,
+        scopes: input.scopes ?? [...ALL_THREAD_SEARCH_SCOPES],
+        limit: input.limit ?? 15,
+        includeSnippets: true,
+        source: "agent-tool",
+      });
+      return { text: JSON.stringify(res, null, 2), structuredContent: res, isError: !res.ok };
+    },
+  });
+
+  const finderMultiModelRaceTool = defineAgentTool({
+    name: "finder_multi_model_race",
+    description:
+      "Inspect, dry-run, launch, or archive Multi-Model Parallel Worktree Races (1 prompt dispatched across 2+ models/profiles in isolated worktrees, sharing the ~/.paseo/vec-races/races.json SSOT ledger with antigravity-ops peers race).",
+    input: z.object({
+      action: z.enum(["status", "dry_run", "launch", "inspect", "archive_losers", "configure", "reset"]),
+      cwd: z.string().optional(),
+      prompt: z.string().optional(),
+      title: z.string().optional(),
+      isolation: RaceIsolationSchema.optional(),
+      baseRef: z.string().optional(),
+      branchPrefix: z.string().optional(),
+      contenders: z.array(RaceContenderSpecSchema).optional(),
+      raceId: z.string().optional(),
+      winnerWorkspaceId: z.string().optional(),
+      archiveAll: z.boolean().optional(),
+      parentAgentId: z
+        .string()
+        .optional()
+        .describe("Session the contenders mount under in the sidebar (defaults to the caller)"),
+      parentWorkspaceId: z.string().optional(),
+      attachToParent: z
+        .boolean()
+        .optional()
+        .describe("false = launch detached contenders (not nested under the caller)"),
+    }),
+    async execute(input, context) {
+      const caller = context.agent;
+      const res = await handleManageMultiModelRace(
+        {
+          ...input,
+          parentAgentId: input.parentAgentId ?? caller?.id ?? undefined,
+          parentWorkspaceId: input.parentWorkspaceId ?? caller?.workspaceId ?? undefined,
+          createdBy: "agent",
+        },
+        { paseo: context.paseo },
+      );
+      return { text: JSON.stringify(res, null, 2), structuredContent: res, isError: !res.ok };
+    },
+  });
+
+  const finderMoveThreadTool = defineAgentTool({
+    name: "finder_move_thread_to_project",
+    title: "Move Paseo Workspace / Thread to Another Project Folder",
+    description:
+      "Inspect daemon bridge readiness, dry-run compatibility (worktree/running/provider checks), move any Paseo workspace/thread to another existing Paseo project folder (project_only or move_cwd), undo the latest move, or configure Move Thread defaults via the authenticated daemon loopback bridge.",
+    input: z.object({
+      action: z
+        .enum(["status", "dry_run", "move", "undo", "config", "reset"])
+        .optional()
+        .default("status"),
+      workspaceId: z
+        .string()
+        .optional()
+        .describe("Workspace ID to move (defaults to the caller's workspaceId)"),
+      targetProjectId: z.string().optional().describe("Target Paseo projectId (prj_...)"),
+      mode: MoveThreadModeSchema.optional().describe(
+        "project_only (keep working folder, works live) or move_cwd (switch folder & idle agents)",
+      ),
+      includeChildWorkspaces: z
+        .boolean()
+        .optional()
+        .describe("Whether to also move child workspaces linked via parentWorkspaceId"),
+      entryId: z.string().optional().describe("Optional specific ledger entry ID when action is undo"),
+      enabled: z.boolean().optional(),
+      shortcutPreset: MoveThreadShortcutPresetSchema.optional(),
+      customShortcut: z.string().optional(),
+      defaultMode: MoveThreadModeSchema.optional(),
+      includeChildWorkspacesByDefault: z.boolean().optional(),
+    }),
+    async execute(input, { agent, paseo }) {
+      const res = await handleManageMoveThread(
+        {
+          action: input.action ?? "status",
+          workspaceId: input.workspaceId ?? agent.workspaceId ?? undefined,
+          targetProjectId: input.targetProjectId,
+          mode: input.mode,
+          includeChildWorkspaces: input.includeChildWorkspaces,
+          entryId: input.entryId,
+          enabled: input.enabled,
+          shortcutPreset: input.shortcutPreset,
+          customShortcut: input.customShortcut,
+          defaultMode: input.defaultMode,
+          includeChildWorkspacesByDefault: input.includeChildWorkspacesByDefault,
+          source: "agent-tool",
+        },
+        { paseo },
+      );
+      return { text: JSON.stringify(res, null, 2), structuredContent: res, isError: !res.ok };
+    },
+  });
+
   // No `archive_workspace` agent tool here on purpose. Paseo ships a built-in
   // tool of that name, and Paseo 0.15.3 throws in registerPluginTools when a
   // plugin tool reuses a built-in name, which fails every agent create and
@@ -1211,15 +1551,122 @@ export default function contribute(rawServer: PluginServerContext) {
         finderHarnessCatalogsTool,
         finderManagePinPrefixTool,
         finderManageQuotaQueueTool,
-        finderSwarmWorkflowTool,
-        finderMultiModelRaceTool,
+        finderManageLogRetentionTool,
         finderResolveMarkdownLinkTool,
         finderResolveEntityLinksTool,
+        finderMediaPlayerTool,
+        finderClaudeWorkflowTool,
+        finderSwarmWorkflowTool,
+        finderOrchestratorHarnessTool,
+        finderSearchPastThreadsTool,
+        finderMultiModelRaceTool,
+        finderMoveThreadTool,
       ],
     };
   });
 
+  const subagentWarmupTimer =
+    !process.env.NODE_TEST_CONTEXT
+      ? setTimeout(() => {
+          void handleManageSubagents(
+            {
+              action: "tree",
+              includeTimeline: false,
+              limit: 20,
+              source: "timeline-inline",
+            },
+            {} as never,
+          ).catch(() => {});
+        }, 1_000)
+      : null;
+  subagentWarmupTimer?.unref?.();
+
+  const scheduleRunsWarmupTimer =
+    !process.env.NODE_TEST_CONTEXT
+      ? setTimeout(() => {
+          void handleInspectScheduleRuns(
+            {
+              onlyWithRuns: false,
+              includeWorkspaceNames: false,
+              maxRunsPerSchedule: 2,
+              compactSummary: true,
+            },
+            {} as never,
+          ).catch(() => {});
+        }, 1_500)
+      : null;
+  scheduleRunsWarmupTimer?.unref?.();
+
+  const overlayHealTimer =
+    !process.env.NODE_TEST_CONTEXT
+      ? setTimeout(() => {
+          try {
+            const home = os.homedir();
+            const overlayBase =
+              process.env.VEC_PASEO_OVERLAY_DIR ||
+              path.join(home, ".paseo", "vec-builtin-plugins");
+            if (fsSync.existsSync(path.join(overlayBase, "overlay.disabled"))) return;
+            const receiptPath = path.join(overlayBase, "runtime-active.json");
+            const liveWorkerPid = process.ppid > 1 ? process.ppid : null;
+            const liveIsElectron = process.execPath.includes("Paseo Helper");
+            let redirected = false;
+            try {
+              const parsed = JSON.parse(fsSync.readFileSync(receiptPath, "utf8")) as {
+                redirected?: unknown;
+                workerPid?: unknown;
+              };
+              const receiptMatchesWorker =
+                !liveWorkerPid ||
+                (typeof parsed.workerPid === "number" && parsed.workerPid === liveWorkerPid);
+              redirected = !liveIsElectron && parsed.redirected === true && receiptMatchesWorker;
+            } catch {
+              redirected = false;
+            }
+            if (redirected) return;
+            const cooldownStamp = path.join(
+              home,
+              ".paseo",
+              "vec-patches",
+              ".plugin_overlay_heal_stamp",
+            );
+            try {
+              const st = fsSync.statSync(cooldownStamp);
+              if (Date.now() - st.mtimeMs < 10 * 60_000) return;
+            } catch {
+              // no cooldown stamp yet
+            }
+            const opsBin = path.join(home, ".local", "bin", "antigravity-ops");
+            if (!fsSync.existsSync(opsBin)) return;
+            fsSync.mkdirSync(path.dirname(cooldownStamp), { recursive: true });
+            fsSync.writeFileSync(cooldownStamp, String(Date.now()), "utf8");
+            const child = spawn(opsBin, ["doctor", "--fix"], {
+              detached: true,
+              stdio: "ignore",
+              env: { ...process.env, VEC_IN_DOCTOR: "1" },
+            });
+            child.unref();
+          } catch {
+            // fail-open
+          }
+        }, 4_000)
+      : null;
+  overlayHealTimer?.unref?.();
+
+  const threadSearchWarmupTimer =
+    !process.env.NODE_TEST_CONTEXT
+      ? setTimeout(() => {
+          warmupThreadSearchIndex();
+        }, 2_500)
+      : null;
+  threadSearchWarmupTimer?.unref?.();
+
   return () => {
+    if (subagentWarmupTimer) clearTimeout(subagentWarmupTimer);
+    if (scheduleRunsWarmupTimer) clearTimeout(scheduleRunsWarmupTimer);
+    if (overlayHealTimer) clearTimeout(overlayHealTimer);
+    if (threadSearchWarmupTimer) clearTimeout(threadSearchWarmupTimer);
+    disposeThreadSearchIndexes();
+    void disposeMediaStreamingServer();
     void disposeSwarmBoardBridge();
   };
 }

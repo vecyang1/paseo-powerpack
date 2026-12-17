@@ -11,13 +11,19 @@ import {
   type LocalSwarmSummary,
   type LocalWorkflowRun,
   inspectSwarmWorkflowRpc,
+  normalizeSwarmWorkspaceKey,
+  resolveScopedSwarmSelection,
+  swarmBelongsToScope,
+  swarmMatchesConversation,
 } from "../shared/swarm-workflow-contracts";
 import { isChineseLocale, pluginTranslations } from "./i18n";
-import { extractCurrentRouteAgentId } from "./subagents-tree-web";
+import { extractCurrentWorkspaceAndAgent } from "./session-lineage-web";
 import {
   consumePendingSwarmOpenRequest,
   mountSwarmBoardIframe,
+  notifyWorkspaceSwarmPresence,
   openSwarmMemberConversationInPaseo,
+  recordSwarmScopeGuardEvent,
   subscribeSwarmOpenRequests,
 } from "./swarm-workflow-web";
 
@@ -42,33 +48,53 @@ export function SwarmWorkflowWorkspacePanel({
   const [iframeReady, setIframeReady] = useState(false);
   const [expandedWorkflowId, setExpandedWorkflowId] = useState<string | null>(null);
 
-  const routeAgentId = useMemo(
-    () => extractCurrentRouteAgentId() ?? undefined,
+  const normalizedWorkspaceKey = useMemo(
+    () => normalizeSwarmWorkspaceKey(workspaceId),
     [workspaceId],
   );
+
+  // Extract the active agent tab belonging to THIS workspace (never call 0-arg route parser).
+  const routeAgentId = useMemo(() => {
+    if (Platform.OS !== "web" || typeof document === "undefined" || typeof window === "undefined") {
+      return undefined;
+    }
+    const ctx = extractCurrentWorkspaceAndAgent(document, window);
+    if (!ctx.agentId) return undefined;
+    const ctxWsKey = normalizeSwarmWorkspaceKey(ctx.workspaceId);
+    if (ctxWsKey && normalizedWorkspaceKey && ctxWsKey !== normalizedWorkspaceKey) {
+      return undefined;
+    }
+    return ctx.agentId;
+  }, [normalizedWorkspaceKey]);
 
   // Follow the active workspace's own swarm when switching workspaces unless an explicit
   // swarm open request selects another conversation.
   useEffect(() => {
     setSelectedConversationId(null);
+    setPreferredSwarmTab(undefined);
     setSwitcherOpen(false);
   }, [workspaceId]);
 
   useEffect(() => {
-    const initial = consumePendingSwarmOpenRequest();
-    if (initial && (!initial.workspaceId || initial.workspaceId === workspaceId)) {
+    const matchesThisWorkspace = (reqWorkspaceId?: string) => {
+      const reqKey = normalizeSwarmWorkspaceKey(reqWorkspaceId);
+      if (!reqKey || !normalizedWorkspaceKey) return true;
+      return reqKey === normalizedWorkspaceKey;
+    };
+    const initial = consumePendingSwarmOpenRequest(workspaceId);
+    if (initial && matchesThisWorkspace(initial.workspaceId)) {
       if (initial.tab) setMode(initial.tab);
       if (initial.conversationId) setSelectedConversationId(initial.conversationId);
       if (initial.swarmTab) setPreferredSwarmTab(initial.swarmTab);
     }
     return subscribeSwarmOpenRequests((req) => {
-      if (req.workspaceId && req.workspaceId !== workspaceId) return;
+      if (!matchesThisWorkspace(req.workspaceId)) return;
       if (req.tab) setMode(req.tab);
       if (req.conversationId) setSelectedConversationId(req.conversationId);
       if (req.swarmTab) setPreferredSwarmTab(req.swarmTab);
       setSwitcherOpen(false);
     });
-  }, [workspaceId]);
+  }, [normalizedWorkspaceKey, workspaceId]);
 
   const dataQuery = useQuery({
     queryKey: [
@@ -85,7 +111,14 @@ export function SwarmWorkflowWorkspacePanel({
         conversationId: selectedConversationId ?? undefined,
         limit: 30,
       }),
-    refetchInterval: mode === "workflows" ? 5000 : 12000,
+    refetchInterval: (query) => {
+      if (mode === "workflows") return 5000;
+      const d = query.state.data;
+      if (!selectedConversationId && d && !d.activeSwarmSnapshot) {
+        return 3000;
+      }
+      return 12000;
+    },
     staleTime: 2500,
   });
 
@@ -111,27 +144,68 @@ export function SwarmWorkflowWorkspacePanel({
   const swarms: LocalSwarmSummary[] = data?.swarms ?? [];
   const workflows: LocalWorkflowRun[] = data?.workflows ?? [];
 
-  const effectiveConversationId = useMemo(() => {
-    if (selectedConversationId) return selectedConversationId;
-    const resolved = data?.resolvedConversationId ?? null;
-    if (resolved && swarms.some((s) => s.swarmId === resolved || s.members.some((m) => m.conversationId === resolved))) {
-      return resolved;
-    }
-    return swarms[0]?.swarmId ?? resolved ?? "";
-  }, [data?.resolvedConversationId, selectedConversationId, swarms]);
-
-  const activeSwarm = useMemo(
+  const selection = useMemo(
     () =>
-      swarms.find(
-        (s) =>
-          s.swarmId === effectiveConversationId ||
-          s.members.some((m) => m.conversationId === effectiveConversationId),
-      ) ?? null,
-    [effectiveConversationId, swarms],
+      resolveScopedSwarmSelection({
+        workspaceId,
+        resolvedConversationId: data?.resolvedConversationId ?? null,
+        manualConversationId: selectedConversationId,
+        swarms,
+      }),
+    [data?.resolvedConversationId, selectedConversationId, swarms, workspaceId],
   );
 
+  // Self-heal stale manual selection: if an explicitly chosen foreign swarm disappeared and
+  // does not match this session's own conversation, automatically return to current session scope.
+  useEffect(() => {
+    if (!selectedConversationId || !data) return;
+    if (
+      selection.mode === "awaiting-current" &&
+      selection.isForeignSwarm &&
+      !swarms.some((s) => swarmMatchesConversation(s, selectedConversationId))
+    ) {
+      recordSwarmScopeGuardEvent(
+        "autoHealedScope",
+        `Cleared stale manual swarm ${selectedConversationId.slice(0, 8)} on ${normalizedWorkspaceKey || "workspace"}`,
+      );
+      setSelectedConversationId(null);
+    }
+  }, [data, normalizedWorkspaceKey, selectedConversationId, selection.isForeignSwarm, selection.mode, swarms]);
+
+  const effectiveConversationId = selection.effectiveConversationId;
+  const activeSwarm = selection.activeSwarm;
+
+  // Keep the workspace header's `Swarm · Live` button synchronized whenever this panel
+  // loads or refreshes the current workspace's own swarm.
+  useEffect(() => {
+    if (!activeSwarm || selection.isForeignSwarm) return;
+    const targetWsId = activeSwarm.paseoWorkspaceId ?? workspaceId;
+    if (!targetWsId) return;
+    notifyWorkspaceSwarmPresence({
+      workspaceId: targetWsId,
+      swarmId: activeSwarm.swarmId,
+      title: activeSwarm.title,
+      activeCount: activeSwarm.activeCount,
+      memberCount: activeSwarm.memberCount,
+      postCount: activeSwarm.postCount,
+    });
+  }, [
+    activeSwarm?.activeCount,
+    activeSwarm?.memberCount,
+    activeSwarm?.paseoWorkspaceId,
+    activeSwarm?.postCount,
+    activeSwarm?.swarmId,
+    activeSwarm?.title,
+    selection.isForeignSwarm,
+    workspaceId,
+  ]);
+
   const proxyUrl = data?.bridge.running ? data.bridge.proxyUrl : null;
-  const useWebIframe = Platform.OS === "web" && mode === "swarm" && Boolean(proxyUrl);
+  const useWebIframe =
+    Platform.OS === "web" &&
+    mode === "swarm" &&
+    Boolean(proxyUrl) &&
+    Boolean(effectiveConversationId);
 
   useEffect(() => {
     if (!useWebIframe || !proxyUrl) {
@@ -348,7 +422,7 @@ export function SwarmWorkflowWorkspacePanel({
               </Text>
             </Pressable>
           </View>
-          {mode === "swarm" && swarms.length > 1 ? (
+          {mode === "swarm" && (swarms.length > 1 || (swarms.length > 0 && (!activeSwarm || selection.isForeignSwarm))) ? (
             <Pressable
               accessibilityRole="button"
               onPress={() => setSwitcherOpen((v) => !v)}
@@ -361,6 +435,21 @@ export function SwarmWorkflowWorkspacePanel({
                   : isZh
                     ? `切换 Swarm (${swarms.length}) ▾`
                     : `Switch Swarm (${swarms.length}) ▾`}
+              </Text>
+            </Pressable>
+          ) : null}
+          {mode === "swarm" && selection.isForeignSwarm ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                setSelectedConversationId(null);
+                setSwitcherOpen(false);
+              }}
+              style={styles.chipBtn(true)}
+              testID="paseo-swarm-back-to-current"
+            >
+              <Text style={styles.chipText(true)} numberOfLines={1}>
+                {isZh ? "其他会话 · 返回本会话" : "Other session · Back to current"}
               </Text>
             </Pressable>
           ) : null}
@@ -389,16 +478,41 @@ export function SwarmWorkflowWorkspacePanel({
         </View>
       </View>
 
+      {mode === "swarm" && selection.isForeignSwarm ? (
+        <View style={styles.pickerRow} testID="paseo-swarm-foreign-banner">
+          <Text style={[styles.muted, { flex: 1 }]} numberOfLines={1}>
+            {isZh
+              ? `当前正在查看其他会话的 Swarm（${activeSwarm?.title ?? effectiveConversationId.slice(0, 8)}），非本工作区线程。`
+              : `Viewing another session's Swarm (${activeSwarm?.title ?? effectiveConversationId.slice(0, 8)}), not this workspace's thread.`}
+          </Text>
+        </View>
+      ) : null}
+
       {mode === "swarm" && switcherOpen && swarms.length > 0 ? (
         <View style={styles.pickerRow} testID="paseo-swarm-switcher-tray">
           <ScrollView horizontal showsHorizontalScrollIndicator={false}>
             <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
+              {selection.isManualSelection ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    setSelectedConversationId(null);
+                    setSwitcherOpen(false);
+                  }}
+                  style={styles.chipBtn(false)}
+                  testID="paseo-swarm-pick-current-reset"
+                >
+                  <Text style={styles.chipText(false)} numberOfLines={1}>
+                    {isZh ? "↩ 仅看本会话" : "↩ This session"}
+                  </Text>
+                </Pressable>
+              ) : null}
               {swarms.slice(0, 16).map((sw) => {
                 const selected = activeSwarm?.swarmId === sw.swarmId;
-                const isThisWs =
-                  Boolean(data?.resolvedConversationId) &&
-                  (sw.swarmId === data?.resolvedConversationId ||
-                    sw.members.some((m) => m.conversationId === data?.resolvedConversationId));
+                const isThisWs = swarmBelongsToScope(sw, {
+                  workspaceId,
+                  resolvedConversationId: data?.resolvedConversationId ?? null,
+                });
                 return (
                   <Pressable
                     key={sw.swarmId}
@@ -429,7 +543,32 @@ export function SwarmWorkflowWorkspacePanel({
           </Text>
         </View>
       ) : mode === "swarm" ? (
-        useWebIframe ? (
+        selection.mode === "empty-workspace" ? (
+          <View style={styles.emptyWrap} testID="paseo-swarm-workspace-empty">
+            <Text style={styles.cardTitle}>
+              {isZh ? "当前会话尚未启动 Swarm" : "No Swarm in this workspace yet"}
+            </Text>
+            <Text style={[styles.muted, { textAlign: "center", maxWidth: 420 }]}>
+              {isZh
+                ? "在当前会话中运行 /swarm <任务> 并添加成员后，此处会自动显示本会话的 Board / Members / Graph，不会串台显示其他线程的历史蜂群。"
+                : "Start a swarm in this conversation with /swarm <task> to see its live Board, Members, and Graph here automatically."}
+            </Text>
+            {swarms.length > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setSwitcherOpen(true)}
+                style={styles.chipBtn(false)}
+                testID="paseo-swarm-empty-browse-btn"
+              >
+                <Text style={styles.chipText(false)}>
+                  {isZh
+                    ? `查看其他会话的 Swarm (${swarms.length})`
+                    : `Browse other sessions' Swarms (${swarms.length})`}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : useWebIframe ? (
           <View style={styles.stageHost} testID={stageHostTestId}>
             {!iframeReady ? (
               <View style={styles.loadingOverlay}>

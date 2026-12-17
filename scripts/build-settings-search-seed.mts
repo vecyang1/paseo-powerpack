@@ -68,6 +68,10 @@ const PAGE_ONLY = new Set(["host:projects"]);
 const PLUGIN_SCREENS = ["file-inspector-finder/finder-settings"];
 const LOAD_MS = 9000;
 const SETTLE_MS = 1800;
+const SETTLE_POLL_MS = 500;
+/** The plugin page grows 556 -> 577 leaves over ~5 s with a 2.4 s plateau (measured 2026-11-18). */
+const SETTLE_STABLE_MS = 3000;
+const SETTLE_MAX_MS = 20_000;
 
 function readTree(dir: string, test: (file: string) => boolean): string {
   if (!fs.existsSync(dir)) return "";
@@ -168,7 +172,20 @@ async function main(): Promise<number> {
         dispatchEvent(new PopStateEvent("popstate"));
       }, target.url);
       await sleep(SETTLE_MS);
-      const harvested: HarvestedSettingsPage | null = await page.evaluate(harvestSettingsDetailPane, await page.$('[data-testid="settings-detail-pane"]'));
+      // Heavy pages (the plugin's own) keep mounting sections after SETTLE_MS: harvest until the
+      // leaf count has held for SETTLE_STABLE_MS, so a half-rendered page is never seeded and two
+      // runs agree (a plateau shorter than the window does not end the wait).
+      const harvestPane = async (): Promise<HarvestedSettingsPage | null> =>
+        page.evaluate(harvestSettingsDetailPane, await page.$('[data-testid="settings-detail-pane"]'));
+      let harvested: HarvestedSettingsPage | null = await harvestPane();
+      let stableSince = Date.now();
+      for (let waited = 0; waited < SETTLE_MAX_MS; waited += SETTLE_POLL_MS) {
+        await sleep(SETTLE_POLL_MS);
+        const again = await harvestPane();
+        if (again?.leaves !== harvested?.leaves) stableSince = Date.now();
+        harvested = again;
+        if (harvested && Date.now() - stableSince >= SETTLE_STABLE_MS) break;
+      }
       if (!harvested) {
         console.log(`  ${target.key.padEnd(44)} no page title rendered, skipped`);
         continue;
@@ -196,7 +213,7 @@ async function main(): Promise<number> {
       dropped += harvested.entries.length - kept.length;
       pages.push({ key: target.key, label, entries, source: "seed" });
       console.log(
-        `  ${target.key.padEnd(44)} ${String(entries.length).padStart(3)} rows  (${harvested.entries.length - kept.length} non-UI strings dropped)`,
+        `  ${target.key.padEnd(44)} ${String(entries.length).padStart(3)} rows  (${harvested.entries.length - kept.length} non-UI strings dropped, ${harvested.leaves} leaves read)`,
       );
     }
   } finally {

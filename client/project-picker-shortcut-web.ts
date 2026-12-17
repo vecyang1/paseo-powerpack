@@ -1,6 +1,6 @@
 /// <reference lib="dom" />
 /**
- * Choose the Project Shortcut — configurable keyboard shortcut (default `⌥P` / `Alt+P`)
+ * Choose the Project Shortcut — configurable keyboard shortcut (default `⇧⌘/` / `Mod+Shift+/`)
  * that opens Paseo's native "Choose the project" selector (`new-workspace-project-picker-trigger`)
  * directly while typing in the composer (`textarea[data-composer-input]`) or anywhere on the
  * New Workspace screen.
@@ -15,11 +15,23 @@
  */
 
 import type { ProjectPickerShortcutPreset } from "../shared/contracts";
+import { subscribeDomMutations, type DomMutationSubscription } from "./dom-observer-bus";
+import {
+  MAX_NUMBERED_ROWS,
+  type ModelQuickSwitchDigitMode,
+  digitFromKeyEvent,
+  hintLabelFor,
+  resolveDigitAction,
+} from "./model-quick-switch-web";
+
+export type ProjectPickerDigitMode = ModelQuickSwitchDigitMode;
 
 export interface ProjectPickerShortcutPrefs {
   enabled: boolean;
   preset: ProjectPickerShortcutPreset;
   customShortcut: string;
+  enableDigits: boolean;
+  digitMode: ProjectPickerDigitMode;
 }
 
 export interface ParsedShortcutChord {
@@ -35,7 +47,14 @@ export interface ParsedShortcutChord {
   label: string;
 }
 
-export type ProjectPickerShortcutTrigger = "open" | "close" | "no-trigger" | "self-test";
+export type ProjectPickerShortcutTrigger = "open" | "close" | "pick" | "no-trigger" | "self-test";
+
+export interface ProjectPickerRowInfo {
+  index: number;
+  id: string;
+  label: string;
+  selected: boolean;
+}
 
 export interface ProjectPickerShortcutReceipt {
   at: string;
@@ -58,6 +77,7 @@ export interface ProjectPickerShortcutStatus {
   triggersVisible: number;
   currentProject: string | null;
   pickerOpen: boolean;
+  rows: ProjectPickerRowInfo[];
   receipts: ProjectPickerShortcutReceipt[];
 }
 
@@ -66,30 +86,44 @@ export const PROJECT_PICKER_OPTION_PREFIX = "new-workspace-project-picker-option
 export const PROJECT_PICKER_ADD_TESTID = "new-workspace-project-picker-add-project";
 export const PROJECT_PICKER_SEARCH_PLACEHOLDER = "Search projects";
 export const PROJECT_PICKER_SHORTCUT_EVENT = "paseo-finder:project-picker-shortcut";
+export const PROJECT_PICKER_INDEX_ATTR = "data-paseo-finder-project-index";
+export const PROJECT_PICKER_CHECKED_ATTR = "data-paseo-finder-project-checked";
 
 const PREFS_STORAGE_KEY = "paseo:finder-plugin:project-picker-shortcut";
 const RECEIPTS_STORAGE_KEY = "paseo:finder-plugin:project-picker-shortcut-receipts";
+const STYLE_ID = "paseo-finder-project-picker-shortcut-style";
 const MAX_RECEIPTS = 15;
 /** Code editors and terminals own their keybindings; composer inputs are explicitly allowed. */
 const FOREIGN_OWNERS = [".cm-editor", ".monaco-editor", ".xterm"];
 const OPEN_CHECK_DELAY_MS = 200;
+const READ_BACK_DELAY_MS = 300;
 const FOCUS_CHECK_DELAYS_MS = [35, 110, 210, 320];
 const RESTORE_DELAY_MS = 35;
 
 export const DEFAULT_PROJECT_PICKER_SHORTCUT_PREFS: ProjectPickerShortcutPrefs = {
   enabled: true,
-  preset: "alt_p",
-  customShortcut: "Alt+P",
+  preset: "cmd_shift_slash",
+  customShortcut: "Mod+Shift+/",
+  enableDigits: true,
+  digitMode: "empty-search",
 };
 
 const PRESET_TO_SPEC: Record<Exclude<ProjectPickerShortcutPreset, "custom">, string> = {
+  cmd_shift_slash: "Mod+Shift+/",
   alt_p: "Alt+P",
   cmd_shift_j: "Mod+Shift+J",
   cmd_alt_o: "Mod+Alt+O",
   cmd_p: "Mod+P",
 };
 
-const VALID_PRESETS = new Set<string>(["alt_p", "cmd_shift_j", "cmd_alt_o", "cmd_p", "custom"]);
+const VALID_PRESETS = new Set<string>([
+  "cmd_shift_slash",
+  "alt_p",
+  "cmd_shift_j",
+  "cmd_alt_o",
+  "cmd_p",
+  "custom",
+]);
 const GLOBAL_PROJECT_PICKER_BRIDGE_KEY = "__paseoFinderProjectPickerShortcut";
 
 let installedOwner: object | null = null;
@@ -113,6 +147,8 @@ export function normalizeProjectPickerShortcutPrefs(raw: unknown): ProjectPicker
     enabled: value.enabled !== false,
     preset,
     customShortcut,
+    enableDigits: value.enableDigits !== false,
+    digitMode: value.digitMode === "modifier-only" ? "modifier-only" : "empty-search",
   };
 }
 
@@ -220,6 +256,8 @@ export function isMacPlatform(nav?: { platform?: string; userAgent?: string } | 
 
 const SPECIAL_KEY_MAP: Record<string, { code: string; key: string; keyCode?: number; label: string }> = {
   "/": { code: "Slash", key: "/", keyCode: 191, label: "/" },
+  "?": { code: "Slash", key: "/", keyCode: 191, label: "/" },
+  question: { code: "Slash", key: "/", keyCode: 191, label: "/" },
   slash: { code: "Slash", key: "/", keyCode: 191, label: "/" },
   ".": { code: "Period", key: ".", keyCode: 190, label: "." },
   period: { code: "Period", key: ".", keyCode: 190, label: "." },
@@ -384,6 +422,9 @@ export function parseProjectPickerShortcutChord(raw: string): ParsedShortcutChor
     key = mapped.key;
     keyCode = mapped.keyCode;
     label = mapped.label;
+    if (lowerKey === "?" || lowerKey === "question") {
+      shift = true;
+    }
   } else {
     return null;
   }
@@ -397,7 +438,7 @@ export function parseProjectPickerShortcutChord(raw: string): ParsedShortcutChor
 
 export function resolveShortcutSpecForPrefs(prefs: ProjectPickerShortcutPrefs): string {
   if (prefs.preset !== "custom") {
-    return PRESET_TO_SPEC[prefs.preset] ?? PRESET_TO_SPEC.alt_p;
+    return PRESET_TO_SPEC[prefs.preset] ?? PRESET_TO_SPEC.cmd_shift_slash;
   }
   return prefs.customShortcut;
 }
@@ -440,6 +481,20 @@ export function formatAriaKeyShortcut(chord: ParsedShortcutChord | null, isMac: 
   return parts.join("+");
 }
 
+const SHIFTED_KEY_TO_UNSHIFTED: Record<string, string> = {
+  "?": "/",
+  ">": ".",
+  "<": ",",
+  ":": ";",
+  '"': "'",
+  "~": "`",
+  "{": "[",
+  "}": "]",
+  "|": "\\",
+  "_": "-",
+  "+": "=",
+};
+
 export function matchesParsedShortcutChord(
   event: KeyLike,
   chord: ParsedShortcutChord,
@@ -455,12 +510,14 @@ export function matchesParsedShortcutChord(
 
   if (event.code) {
     if (event.code === chord.code) return true;
+    if (chord.code === "Slash" && event.code === "NumpadDivide") return true;
     if (chord.isNumpadDigit && event.code === `Numpad${chord.label}`) return true;
     return false;
   }
 
   const rawKey = (event.key ?? "").toLowerCase();
   if (rawKey === chord.key) return true;
+  if (chord.shift && SHIFTED_KEY_TO_UNSHIFTED[rawKey] === chord.key) return true;
   if (chord.alt && MAC_OPTION_KEY_TO_ASCII[rawKey] === chord.key) return true;
   if (typeof chord.keyCode === "number" && event.keyCode === chord.keyCode) return true;
   return false;
@@ -581,6 +638,7 @@ interface ElementLike {
   textContent?: string | null;
   value?: string;
   isConnected?: boolean;
+  children?: ArrayLike<ElementLike>;
   querySelector?(selector: string): ElementLike | null;
   querySelectorAll?(selector: string): ArrayLike<ElementLike>;
 }
@@ -786,6 +844,128 @@ function findComposerInPane(
 }
 
 // ---------------------------------------------------------------------------
+// Numbered 1-9 quick selection + native keycap hints
+// ---------------------------------------------------------------------------
+
+export function listProjectPickerRows(picker: OpenProjectPicker): ElementLike[] {
+  return all(picker.container, `[data-testid^="${PROJECT_PICKER_OPTION_PREFIX}"]`).filter(
+    (el) => isVisible(el) && !isDisabled(el),
+  );
+}
+
+function isProjectOptionSelected(row: ElementLike): boolean {
+  if (row.getAttribute("aria-selected") === "true") return true;
+  const children = row.children ? Array.from(row.children) : [];
+  if (children.length >= 3) {
+    const trailing = children[children.length - 1];
+    if (trailing && (trailing.querySelector?.("svg") || trailing.getAttribute("data-selected") === "true")) {
+      return true;
+    }
+  }
+  return Boolean(row.querySelector?.("svg"));
+}
+
+export function describeProjectPickerRow(row: ElementLike, index: number): ProjectPickerRowInfo {
+  const testId = row.getAttribute("data-testid") ?? "";
+  const id = testId.startsWith(PROJECT_PICKER_OPTION_PREFIX)
+    ? testId.slice(PROJECT_PICKER_OPTION_PREFIX.length)
+    : testId;
+  const dirTexts = all(row, '[dir="auto"]')
+    .map((el) => (el.textContent ?? "").trim())
+    .filter((text) => text.length > 0);
+  const label =
+    dirTexts.length >= 2 && dirTexts[0]!.length <= 2
+      ? dirTexts[1]!
+      : (dirTexts[0] ?? (row.textContent ?? "").trim());
+  return {
+    index,
+    id,
+    label,
+    selected: isProjectOptionSelected(row),
+  };
+}
+
+function ensureProjectPickerHintStyle(doc: Document): void {
+  if (typeof doc.createElement !== "function" || doc.getElementById?.(STYLE_ID) || !doc.head) return;
+  const style = doc.createElement("style");
+  style.id = STYLE_ID;
+  style.textContent = `
+[${PROJECT_PICKER_INDEX_ATTR}] {
+  position: relative !important;
+  padding-right: 40px !important;
+}
+[${PROJECT_PICKER_INDEX_ATTR}][${PROJECT_PICKER_CHECKED_ATTR}="true"] {
+  padding-right: 60px !important;
+}
+[${PROJECT_PICKER_INDEX_ATTR}]::after {
+  content: attr(${PROJECT_PICKER_INDEX_ATTR});
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--paseo-finder-fg-muted, currentColor);
+  border: 1px solid var(--paseo-finder-border, rgba(127, 127, 127, 0.35));
+  border-radius: 5px;
+  pointer-events: none;
+}
+[${PROJECT_PICKER_INDEX_ATTR}][${PROJECT_PICKER_CHECKED_ATTR}="true"]::after {
+  right: 34px;
+}`;
+  doc.head.appendChild(style);
+}
+
+export function applyProjectRowHints(
+  doc: DocLike,
+  picker: OpenProjectPicker | null,
+  prefs: ProjectPickerShortcutPrefs,
+  isMac: boolean,
+): number {
+  const rows =
+    picker && prefs.enabled && prefs.enableDigits
+      ? listProjectPickerRows(picker).slice(0, MAX_NUMBERED_ROWS)
+      : [];
+  const wanted = new Map<ElementLike, { label: string; checked: boolean }>();
+  const searchValue = picker?.searchInput?.value ?? "";
+  rows.forEach((row, i) => {
+    wanted.set(row, {
+      label: hintLabelFor(i + 1, searchValue, { enabled: prefs.enableDigits, digitMode: prefs.digitMode }, isMac),
+      checked: isProjectOptionSelected(row),
+    });
+  });
+
+  for (const el of all(doc, `[${PROJECT_PICKER_INDEX_ATTR}]`)) {
+    if (!wanted.has(el)) {
+      el.removeAttribute?.(PROJECT_PICKER_INDEX_ATTR);
+      el.removeAttribute?.(PROJECT_PICKER_CHECKED_ATTR);
+    }
+  }
+  for (const [row, info] of wanted) {
+    if (row.getAttribute(PROJECT_PICKER_INDEX_ATTR) !== info.label) {
+      row.setAttribute?.(PROJECT_PICKER_INDEX_ATTR, info.label);
+    }
+    if (info.checked) {
+      if (row.getAttribute(PROJECT_PICKER_CHECKED_ATTR) !== "true") {
+        row.setAttribute?.(PROJECT_PICKER_CHECKED_ATTR, "true");
+      }
+    } else if (row.getAttribute(PROJECT_PICKER_CHECKED_ATTR) !== null) {
+      row.removeAttribute?.(PROJECT_PICKER_CHECKED_ATTR);
+    }
+  }
+  return wanted.size;
+}
+
+// ---------------------------------------------------------------------------
 // Status + self-test (能读 / 能试)
 // ---------------------------------------------------------------------------
 
@@ -801,6 +981,7 @@ export function getProjectPickerShortcutStatus(
   const displayShortcut = formatProjectPickerShortcutDisplay(activeChord, isMac);
   const picker = doc ? findOpenProjectPicker(doc) : null;
   const trigger = doc ? pickProjectPickerTrigger(doc) : null;
+  const rows = picker ? listProjectPickerRows(picker).slice(0, MAX_NUMBERED_ROWS) : [];
   return {
     prefs,
     activeSpec,
@@ -810,6 +991,7 @@ export function getProjectPickerShortcutStatus(
     triggersVisible: doc ? findProjectPickerTriggers(doc).length : 0,
     currentProject: triggerLabel(trigger),
     pickerOpen: Boolean(picker),
+    rows: rows.map((row, i) => describeProjectPickerRow(row, i + 1)),
     receipts: readProjectPickerShortcutReceipts(),
   };
 }
@@ -822,6 +1004,7 @@ export function runProjectPickerShortcutSelfTest(
   const parts = [
     `enabled=${status.prefs.enabled}`,
     `shortcut=${shortcutLabel}`,
+    `digits=${status.prefs.enableDigits ? status.prefs.digitMode : "off"}`,
     `installed=${status.installed}`,
     `triggers on screen=${status.triggersVisible}`,
   ];
@@ -862,7 +1045,7 @@ export function installProjectPickerShortcut(
   let userClickedOutsideWhileOpen = false;
   let wasPickerOpen = false;
   let focusEpoch = 0;
-  let observer: MutationObserver | null = null;
+  let domSub: DomMutationSubscription | null = null;
   let frame = 0;
 
   const timers = new Set<number>();
@@ -926,9 +1109,16 @@ export function installProjectPickerShortcut(
     const picker = findOpenProjectPicker(dom);
     if (picker) {
       wasPickerOpen = true;
-    } else if (wasPickerOpen) {
-      wasPickerOpen = false;
-      later(maybeRestoreComposerFocus, RESTORE_DELAY_MS);
+      if (prefs.enabled && prefs.enableDigits) {
+        ensureProjectPickerHintStyle(doc);
+      }
+      applyProjectRowHints(dom, picker, prefs, isMac);
+    } else {
+      applyProjectRowHints(dom, null, prefs, isMac);
+      if (wasPickerOpen) {
+        wasPickerOpen = false;
+        later(maybeRestoreComposerFocus, RESTORE_DELAY_MS);
+      }
     }
   };
 
@@ -1094,10 +1284,97 @@ export function installProjectPickerShortcut(
     return true;
   };
 
+  const pickRow = (picker: OpenProjectPicker, index: number, row: ElementLike): boolean => {
+    const info = describeProjectPickerRow(row, index);
+    const trigger =
+      lastTrigger && lastTrigger.isConnected !== false
+        ? lastTrigger
+        : pickProjectPickerTrigger(dom, lastFocused);
+    const before = triggerLabel(trigger);
+    row.click?.();
+    later(maybeRestoreComposerFocus, RESTORE_DELAY_MS);
+    later(() => {
+      const targetTrigger =
+        trigger && trigger.isConnected !== false
+          ? trigger
+          : pickProjectPickerTrigger(dom, lastFocused);
+      const after = triggerLabel(targetTrigger);
+      const changed = Boolean(after && after !== before);
+      const matchesExpected = Boolean(
+        after && info.label && (after === info.label || after.endsWith(info.label)),
+      );
+      const ok = !findOpenProjectPicker(dom) && (matchesExpected || changed || Boolean(after));
+      recordProjectPickerShortcutReceipt(
+        "pick",
+        ok,
+        `#${index} "${info.label}": "${before ?? "?"}" -> "${after ?? "?"}"`,
+      );
+    }, READ_BACK_DELAY_MS);
+    return true;
+  };
+
+  const isTargetInsideOrTransitioningToPicker = (
+    target: unknown,
+    picker: OpenProjectPicker,
+  ): boolean => {
+    const el = target as ElementLike | null;
+    const docEl = (dom as unknown as { documentElement?: ElementLike | null }).documentElement;
+    if (!el) return true;
+    if (picker.container.contains?.(el)) return true;
+    if (
+      el === dom.body ||
+      el === docEl ||
+      el === lastTrigger ||
+      Boolean(lastTrigger?.contains?.(el)) ||
+      el === pendingRestoreComposer
+    ) {
+      return true;
+    }
+    const active = dom.activeElement ?? null;
+    if (
+      active &&
+      (picker.container.contains?.(active) ||
+        active === dom.body ||
+        active === docEl ||
+        active === lastTrigger ||
+        Boolean(lastTrigger?.contains?.(active)))
+    ) {
+      return true;
+    }
+    return false;
+  };
+
   const onKeyDown = (event: KeyboardEvent) => {
     const prefs = readProjectPickerShortcutPrefs();
     if (!prefs.enabled) return;
-    if (!isProjectPickerShortcutEvent(event, prefs, isMac)) return;
+
+    const isToggleChord = isProjectPickerShortcutEvent(event, prefs, isMac);
+    if (!isToggleChord) {
+      if (!prefs.enableDigits || digitFromKeyEvent(event) === null) return;
+      const picker = findOpenProjectPicker(dom);
+      if (!picker) return;
+      if (insideForeignOwner(event.target) || otherModalOpen(dom, picker)) return;
+      if (!isTargetInsideOrTransitioningToPicker(event.target, picker)) return;
+      const index = resolveDigitAction({
+        event,
+        digitMode: prefs.digitMode,
+        searchValue: picker.searchInput?.value ?? "",
+        isMac,
+      });
+      if (index === null) return;
+      const rows = listProjectPickerRows(picker);
+      const row = rows[index - 1];
+      const withModifier = isMac ? Boolean(event.metaKey) : Boolean(event.ctrlKey);
+      if (!row && !withModifier) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation?.();
+      if (event.repeat) return;
+      if (row) {
+        pickRow(picker, index, row);
+      }
+      return;
+    }
 
     const wasOpenBefore = wasPickerOpen;
     const picker = findOpenProjectPicker(dom);
@@ -1174,21 +1451,35 @@ export function installProjectPickerShortcut(
     }
   };
 
+  const onInputSync = (event: Event) => {
+    const picker = findOpenProjectPicker(dom);
+    if (!picker) return;
+    const target = event.target as ElementLike | null;
+    if (!target || target === picker.searchInput || picker.container.contains?.(target)) {
+      schedule();
+    }
+  };
+
   win.addEventListener("keydown", onKeyDown, true);
   doc.addEventListener("pointerdown", onPointerDown, true);
   doc.addEventListener("focusin", onFocusIn, true);
+  doc.addEventListener("input", onInputSync, true);
   win.addEventListener(PROJECT_PICKER_SHORTCUT_EVENT, onPrefsSync);
   win.addEventListener("storage", onStorageSync);
 
-  if (typeof MutationObserver !== "undefined") {
-    observer = new MutationObserver(() => {
+  domSub = subscribeDomMutations(
+    "project-picker-shortcut",
+    () => {
       schedule();
-    });
-    observer.observe(doc.body, {
-      childList: true,
-      subtree: true,
-    });
-  }
+    },
+    {
+      doc,
+      win,
+      childListOnly: true,
+      ignoreSelectors: '[data-testid="agent-timeline"],[data-testid="agent-composer"]',
+      minIntervalMs: 100,
+    },
+  );
 
   const owner = {};
   const openFn = (options?: { silentNoTrigger?: boolean }) => open(null, options);
@@ -1214,10 +1505,14 @@ export function installProjectPickerShortcut(
     win.removeEventListener("keydown", onKeyDown, true);
     doc.removeEventListener("pointerdown", onPointerDown, true);
     doc.removeEventListener("focusin", onFocusIn, true);
+    doc.removeEventListener("input", onInputSync, true);
     win.removeEventListener(PROJECT_PICKER_SHORTCUT_EVENT, onPrefsSync);
     win.removeEventListener("storage", onStorageSync);
-    observer?.disconnect();
+    domSub?.unsubscribe();
+    domSub = null;
     if (frame && typeof win.cancelAnimationFrame === "function") win.cancelAnimationFrame(frame);
+    applyProjectRowHints(dom, null, readProjectPickerShortcutPrefs(), isMac);
+    doc.getElementById?.(STYLE_ID)?.remove();
   }) as ProjectPickerShortcutHandle;
 
   cleanup.reconcileNow = reconcile;

@@ -11,6 +11,84 @@ export const ScheduleRunStatusSchema = z.enum([
 
 export type ScheduleRunStatus = z.infer<typeof ScheduleRunStatusSchema>;
 
+export const ScheduleRunSourceKindSchema = z.enum([
+  "active-workspace",
+  "archived-workspace",
+  "sidecar-run",
+  "state-snapshot",
+  "receipt",
+  "no-workspace",
+]);
+
+export const ScheduleRunOutputQualitySchema = z.enum([
+  "rich",
+  "writeback-only",
+  "stub",
+  "error-only",
+  "empty",
+]);
+
+export const ScheduleRunResolutionSourceSchema = z.enum([
+  "daemon-timeline",
+  "disk-transcript",
+  "vault-restore",
+  "semantic-db",
+  "summaries-db",
+  "cadence-artifact",
+  "run-output",
+  "hollow-stub",
+]);
+
+export type ScheduleRunResolutionSource = z.infer<
+  typeof ScheduleRunResolutionSourceSchema
+>;
+
+export const ScheduleRunArtifactMetricSchema = z.object({
+  label: z.string(),
+  value: z.string(),
+});
+
+export type ScheduleRunArtifactMetric = z.infer<
+  typeof ScheduleRunArtifactMetricSchema
+>;
+
+export const ScheduleRunArtifactFileSchema = z.object({
+  label: z.string(),
+  path: z.string(),
+  kind: z.enum(["report", "receipt", "state", "flight-log", "ledger", "other"]),
+});
+
+export type ScheduleRunArtifactFile = z.infer<
+  typeof ScheduleRunArtifactFileSchema
+>;
+
+export const ScheduleRunFoldedMarkerSchema = z.object({
+  id: z.string(),
+  kind: ScheduleRunSourceKindSchema,
+  status: ScheduleRunStatusSchema,
+  timestamp: z.string().nullable(),
+  summary: z.string(),
+});
+
+export type ScheduleRunFoldedMarker = z.infer<
+  typeof ScheduleRunFoldedMarkerSchema
+>;
+
+export const ScheduleRunCoverageLedgerSchema = z.object({
+  totalRuns: z.number(),
+  realSessionRuns: z.number(),
+  syntheticRuns: z.number(),
+  foldedDuplicateRuns: z.number(),
+  enrichedArtifactRuns: z.number(),
+  writebackMaskedRuns: z.number(),
+  rotatedTranscriptRuns: z.number(),
+  hollowStubRuns: z.number(),
+});
+
+export type ScheduleRunCoverageLedger = z.infer<
+  typeof ScheduleRunCoverageLedgerSchema
+>;
+
 export const ScheduleRunEntrySchema = z.object({
   id: z.string(),
   scheduleId: z.string(),
@@ -28,6 +106,16 @@ export const ScheduleRunEntrySchema = z.object({
   output: z.string(),
   outputPreview: z.string(),
   error: z.string().nullable(),
+  sourceKind: ScheduleRunSourceKindSchema.optional(),
+  outputQuality: ScheduleRunOutputQualitySchema.optional(),
+  foldedIntoRunId: z.string().nullable().optional(),
+  foldedMarkers: z.array(ScheduleRunFoldedMarkerSchema).optional(),
+  artifactSummary: z.string().nullable().optional(),
+  artifactMetrics: z.array(ScheduleRunArtifactMetricSchema).optional(),
+  artifactFiles: z.array(ScheduleRunArtifactFileSchema).optional(),
+  linkedConversationId: z.string().nullable().optional(),
+  linkedWorkspaceId: z.string().nullable().optional(),
+  linkedAgentId: z.string().nullable().optional(),
 });
 
 export type ScheduleRunEntry = z.infer<typeof ScheduleRunEntrySchema>;
@@ -79,6 +167,8 @@ export const inspectScheduleRunsRpc = defineRpc({
     includeWorkspaceNames: z.boolean().default(false),
     maxRunsPerSchedule: z.number().int().min(1).max(200).default(50),
     compactSummary: z.boolean().optional(),
+    collapseDuplicateMarkers: z.boolean().optional(),
+    enrichCadenceArtifacts: z.boolean().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
@@ -103,6 +193,7 @@ export const inspectScheduleRunsRpc = defineRpc({
       )
       .default({}),
     projectLastActiveByKey: z.record(z.string(), z.string()).default({}),
+    coverage: ScheduleRunCoverageLedgerSchema.optional(),
     durationMs: z.number(),
     message: z.string(),
   }),
@@ -126,6 +217,7 @@ export const openScheduleRunSessionRpc = defineRpc({
     workspaceId: z.string().optional(),
     agentId: z.string().optional(),
     archiveOnFinish: z.boolean().optional(),
+    includeTimeline: z.boolean().optional(),
     dryRun: z.boolean().default(false),
   }),
   output: z.object({
@@ -149,6 +241,14 @@ export const openScheduleRunSessionRpc = defineRpc({
     timelineEntries: z.array(ScheduleRunTimelineMessageSchema),
     output: z.string(),
     error: z.string().nullable(),
+    resolutionSource: ScheduleRunResolutionSourceSchema.optional(),
+    artifactReport: z.string().nullable().optional(),
+    artifactMetrics: z.array(ScheduleRunArtifactMetricSchema).optional(),
+    artifactFiles: z.array(ScheduleRunArtifactFileSchema).optional(),
+    linkedConversationId: z.string().nullable().optional(),
+    linkedWorkspaceId: z.string().nullable().optional(),
+    linkedAgentId: z.string().nullable().optional(),
+    substantiveSummary: z.string().nullable().optional(),
     durationMs: z.number(),
     message: z.string(),
   }),

@@ -16,12 +16,23 @@ import {
   annotateNativeWorkspaceMenusWithShortcuts,
   syncInlineRenamePreferences,
   readInlineRenamePreferences,
+  installDesktopRevealHelpers,
   type MinimalElement,
   type MinimalDocument,
   type MinimalWindow,
   type MinimalKeyboardEvent,
   type MinimalStorage,
 } from "../client/web";
+import {
+  THREAD_VISIT_HISTORY_STORAGE_KEY,
+  clearThreadVisitHistory,
+  getThreadHistoryStatus,
+  navigateThreadHistory,
+  recordThreadVisitInState,
+  resetThreadHistoryStateForTests,
+  stepThreadHistoryInState,
+  syncThreadVisitFromHost,
+} from "../client/thread-history-web";
 import { pluginSettings } from "../shared/contracts";
 
 function fakeKe(init: Record<string, unknown>): MinimalKeyboardEvent {
@@ -668,6 +679,9 @@ test("Thread Shortcuts 7: Context menu annotation for Pin (sidebar-workspace-men
       enableInlineDoubleClickRename: true,
       autoJumpToFirstPlaceInput: true,
       inlineRenameCaretPosition: "start",
+      inlineRenameShortcutPreset: "alt_r",
+      inlineRenameCustomShortcut: "Alt+R",
+      inlineRenameKeepF2: true,
       enableThreadNavigationShortcuts: true,
       enableMarkDoneShortcut: true,
       markDonePrefix: "d ",
@@ -1399,4 +1413,400 @@ test("Thread Shortcuts 15: toggleActiveWorkspacePin handles hoveredRowEl direct 
   assert.equal(rpcResult.source, "rpc");
   assert.equal(callbackTargetId, "wks_gamma");
   assert.equal(callbackPinnedArg, true);
+});
+
+test("Thread Shortcuts 16: Visited history switches strictly between previous (3) and current (124), never adjacent sidebar (4) and never dispatches Cmd+[/]", () => {
+  resetThreadHistoryStateForTests();
+
+  const storeMap = new Map<string, string>();
+  const fakeStorage: MinimalStorage = {
+    get length() {
+      return storeMap.size;
+    },
+    key: (i: number) => Array.from(storeMap.keys())[i] ?? null,
+    getItem: (k: string) => storeMap.get(k) ?? null,
+    setItem: (k: string, v: string) => void storeMap.set(k, v),
+  };
+
+  let activePathname = "/h/local/workspace/wks_3";
+  const dispatchedNativeBrackets: string[] = [];
+  const clickedRows: string[] = [];
+
+  // Sidebar has 150 threads (wks_1..wks_150) where wks_4 sits right next to wks_3
+  const rows = Array.from({ length: 150 }, (_, idx) => {
+    const id = `wks_${idx + 1}`;
+    return {
+      getAttribute: (k: string) => {
+        if (k === "data-testid") return `sidebar-workspace-row-local:${id}`;
+        if (k === "aria-selected") {
+          return activePathname.endsWith(`/${id}`) ? "true" : null;
+        }
+        return null;
+      },
+      textContent: `Thread ${idx + 1}`,
+      click: () => {
+        clickedRows.push(id);
+        activePathname = `/h/local/workspace/${id}`;
+      },
+    };
+  });
+
+  const mockDoc = {
+    querySelectorAll: (sel: string) =>
+      sel.includes("sidebar-workspace-row-") ? (rows as unknown as MinimalElement[]) : [],
+    querySelector: () => null,
+    createElement: (tag: string) => ({ tagName: tag.toUpperCase() } as unknown as MinimalElement),
+  } as unknown as MinimalDocument;
+
+  const mockWin = {
+    navigator: { platform: "MacIntel", language: "en-US" },
+    localStorage: fakeStorage,
+    location: {
+      get pathname() {
+        return activePathname;
+      },
+      set pathname(val: string) {
+        activePathname = val;
+      },
+    },
+    history: {
+      pushState: (_s: unknown, _t: string, url: string) => {
+        activePathname = url;
+      },
+    },
+    dispatchEvent: (ev: unknown) => {
+      const k = (ev as { key?: string })?.key;
+      if (k === "[" || k === "]") dispatchedNativeBrackets.push(k);
+      return true;
+    },
+  } as unknown as MinimalWindow;
+
+  // 1. User starts on Thread 3, then jumps to Thread 124
+  syncThreadVisitFromHost(mockDoc as never, mockWin as never);
+  activePathname = "/h/local/workspace/wks_124";
+  syncThreadVisitFromHost(mockDoc as never, mockWin as never);
+
+  // 2. Press Cmd+; -> jumps back to Thread 3 (NOT 123)
+  const back1 = navigateThreadHistory({ direction: "back", doc: mockDoc as never, win: mockWin as never });
+  assert.equal(back1.ok, true);
+  assert.equal(back1.targetWorkspaceId, "wks_3");
+  assert.equal(activePathname, "/h/local/workspace/wks_3");
+
+  // 3. Press Cmd+' -> jumps forward to Thread 124 (NOT Thread 4!)
+  const fwd1 = navigateThreadHistory({ direction: "forward", doc: mockDoc as never, win: mockWin as never });
+  assert.equal(fwd1.ok, true);
+  assert.equal(fwd1.targetWorkspaceId, "wks_124");
+  assert.equal(activePathname, "/h/local/workspace/wks_124");
+
+  // 4. Repeat toggle 3 <-> 124 cleanly without touching wks_4 or wks_123
+  const back2 = navigateThreadHistory({ direction: "back", doc: mockDoc as never, win: mockWin as never });
+  assert.equal(back2.targetWorkspaceId, "wks_3");
+  const fwd2 = navigateThreadHistory({ direction: "forward", doc: mockDoc as never, win: mockWin as never });
+  assert.equal(fwd2.targetWorkspaceId, "wks_124");
+
+  assert.equal(clickedRows.includes("wks_4"), false);
+  assert.equal(clickedRows.includes("wks_123"), false);
+  assert.deepEqual(dispatchedNativeBrackets, []);
+});
+
+test("Thread Shortcuts 17: Multi-hop history stack (1 -> 3 -> 124) steps back/forward with clean boundaries", () => {
+  let state = { entries: [], cursor: -1 } as ReturnType<typeof recordThreadVisitInState>;
+  state = recordThreadVisitInState(state, { workspaceId: "wks_1", title: "One", visitedAtMs: 100 });
+  state = recordThreadVisitInState(state, { workspaceId: "wks_3", title: "Three", visitedAtMs: 200 });
+  state = recordThreadVisitInState(state, { workspaceId: "wks_124", title: "OneTwentyFour", visitedAtMs: 300 });
+  // Consecutive same-workspace visit does not duplicate
+  state = recordThreadVisitInState(state, { workspaceId: "local:wks_124", title: "OneTwentyFour", visitedAtMs: 350 });
+  assert.equal(state.entries.length, 3);
+  assert.equal(state.cursor, 2);
+
+  // Back 124 -> 3 -> 1
+  const s1 = stepThreadHistoryInState(state, "back", { currentWorkspaceId: "wks_124" });
+  assert.equal(s1.ok, true);
+  assert.equal(s1.target?.workspaceId, "wks_3");
+
+  const s2 = stepThreadHistoryInState(s1.nextState, "back", { currentWorkspaceId: "wks_3" });
+  assert.equal(s2.ok, true);
+  assert.equal(s2.target?.workspaceId, "wks_1");
+
+  const sOldest = stepThreadHistoryInState(s2.nextState, "back", { currentWorkspaceId: "wks_1" });
+  assert.equal(sOldest.ok, false);
+  assert.equal(sOldest.status, "at-oldest");
+
+  // Forward 1 -> 3 -> 124
+  const f1 = stepThreadHistoryInState(s2.nextState, "forward", { currentWorkspaceId: "wks_1" });
+  assert.equal(f1.ok, true);
+  assert.equal(f1.target?.workspaceId, "wks_3");
+
+  const f2 = stepThreadHistoryInState(f1.nextState, "forward", { currentWorkspaceId: "wks_3" });
+  assert.equal(f2.ok, true);
+  assert.equal(f2.target?.workspaceId, "wks_124");
+
+  const fNewest = stepThreadHistoryInState(f2.nextState, "forward", { currentWorkspaceId: "wks_124" });
+  assert.equal(fNewest.ok, false);
+  assert.equal(fNewest.status, "at-newest");
+});
+
+test("Thread Shortcuts 18: Programmatic history jump preserves forward stack during async React re-renders, while manual jump branches", () => {
+  resetThreadHistoryStateForTests();
+  const storeMap = new Map<string, string>();
+  const fakeStorage: MinimalStorage = {
+    get length() { return storeMap.size; },
+    key: (i: number) => Array.from(storeMap.keys())[i] ?? null,
+    getItem: (k: string) => storeMap.get(k) ?? null,
+    setItem: (k: string, v: string) => void storeMap.set(k, v),
+  };
+
+  let activePathname = "/h/local/workspace/wks_1";
+  const mockWin = {
+    localStorage: fakeStorage,
+    location: {
+      get pathname() { return activePathname; },
+      set pathname(v: string) { activePathname = v; },
+    },
+    history: {
+      pushState: (_s: unknown, _t: string, url: string) => {
+        activePathname = url;
+      },
+    },
+  } as unknown as MinimalWindow;
+
+  syncThreadVisitFromHost(null, mockWin as never, { nowMs: 1000 });
+  activePathname = "/h/local/workspace/wks_3";
+  syncThreadVisitFromHost(null, mockWin as never, { nowMs: 2000 });
+  activePathname = "/h/local/workspace/wks_124";
+  syncThreadVisitFromHost(null, mockWin as never, { nowMs: 3000 });
+
+  // Jump back to wks_3
+  const backRes = navigateThreadHistory({ direction: "back", win: mockWin as never, nowMs: 4000 });
+  assert.equal(backRes.targetWorkspaceId, "wks_3");
+
+  // Simulate async MutationObserver / route sync firing right after arrival at wks_3
+  syncThreadVisitFromHost(null, mockWin as never, { nowMs: 4100 });
+  const snapAfterArrive = getThreadHistoryStatus(mockWin as never);
+  assert.equal(snapAfterArrive.total, 3);
+  assert.equal(snapAfterArrive.cursor, 1);
+  assert.equal(snapAfterArrive.next?.workspaceId, "wks_124");
+
+  // Now manually switch to a 3rd workspace wks_77 -> truncates forward stack (wks_124) and branches
+  activePathname = "/h/local/workspace/wks_77";
+  syncThreadVisitFromHost(null, mockWin as never, { nowMs: 4200 });
+  const snapAfterBranch = getThreadHistoryStatus(mockWin as never);
+  assert.deepEqual(
+    snapAfterBranch.entries.map((e) => e.workspaceId),
+    ["wks_1", "wks_3", "wks_77"],
+  );
+  assert.equal(snapAfterBranch.cursor, 2);
+});
+
+test("Thread Shortcuts 19: Non-thread routes (/settings, /new) are never recorded and Back returns to prior visited thread", () => {
+  resetThreadHistoryStateForTests();
+  const storeMap = new Map<string, string>();
+  const fakeStorage: MinimalStorage = {
+    get length() { return storeMap.size; },
+    key: (i: number) => Array.from(storeMap.keys())[i] ?? null,
+    getItem: (k: string) => storeMap.get(k) ?? null,
+    setItem: (k: string, v: string) => void storeMap.set(k, v),
+  };
+
+  let activePathname = "/h/local/workspace/wks_3";
+  const mockWin = {
+    localStorage: fakeStorage,
+    location: {
+      get pathname() { return activePathname; },
+      set pathname(v: string) { activePathname = v; },
+    },
+    history: {
+      pushState: (_s: unknown, _t: string, url: string) => {
+        activePathname = url;
+      },
+    },
+  } as unknown as MinimalWindow;
+
+  syncThreadVisitFromHost(null, mockWin as never, { nowMs: 100 });
+  activePathname = "/h/local/workspace/wks_124";
+  syncThreadVisitFromHost(null, mockWin as never, { nowMs: 200 });
+
+  // Open /settings and /new -> must not pollute visit history
+  activePathname = "/settings";
+  syncThreadVisitFromHost(null, mockWin as never, { nowMs: 300 });
+  activePathname = "/new";
+  syncThreadVisitFromHost(null, mockWin as never, { nowMs: 400 });
+
+  const status = getThreadHistoryStatus(mockWin as never);
+  assert.deepEqual(
+    status.entries.map((e) => e.workspaceId),
+    ["wks_3", "wks_124"],
+  );
+
+  // Triggering Back from /settings jumps to prior visited wks_3
+  activePathname = "/settings";
+  const backFromSettings = navigateThreadHistory({ direction: "back", win: mockWin as never, nowMs: 500 });
+  assert.equal(backFromSettings.ok, true);
+  assert.equal(backFromSettings.targetWorkspaceId, "wks_3");
+  assert.equal(activePathname, "/h/local/workspace/wks_3");
+});
+
+test("Thread Shortcuts 20: Skips archived or deleted workspaces when stepping through history", () => {
+  let state = { entries: [], cursor: -1 } as ReturnType<typeof recordThreadVisitInState>;
+  state = recordThreadVisitInState(state, { workspaceId: "wks_1", visitedAtMs: 10 });
+  state = recordThreadVisitInState(state, { workspaceId: "wks_archived", visitedAtMs: 20 });
+  state = recordThreadVisitInState(state, { workspaceId: "wks_124", visitedAtMs: 30 });
+
+  const res = stepThreadHistoryInState(state, "back", {
+    currentWorkspaceId: "wks_124",
+    isAvailable: (entry) => entry.workspaceId !== "wks_archived",
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.target?.workspaceId, "wks_1");
+});
+
+test("Thread Shortcuts 21: installDesktopRevealHelpers wires Cmd+; / Cmd+' to visited history, blocks repeat-key overshoot, and prefers Metro navigateToWorkspace", () => {
+  resetThreadHistoryStateForTests();
+  const storeMap = new Map<string, string>();
+  const fakeStorage: MinimalStorage = {
+    get length() { return storeMap.size; },
+    key: (i: number) => Array.from(storeMap.keys())[i] ?? null,
+    getItem: (k: string) => storeMap.get(k) ?? null,
+    setItem: (k: string, v: string) => void storeMap.set(k, v),
+  };
+
+  let activePathname = "/h/local/workspace/wks_3";
+  const metroNavCalls: Array<{ serverId: string; workspaceId: string }> = [];
+  const keydownListeners: Array<(ev: unknown) => void> = [];
+
+  const mockWin = {
+    navigator: { platform: "MacIntel", language: "en-US" },
+    localStorage: fakeStorage,
+    location: {
+      get pathname() { return activePathname; },
+      set pathname(v: string) { activePathname = v; },
+    },
+    __r: {
+      getModules: () => ({
+        1: {
+          isInitialized: true,
+          publicModule: {
+            exports: {
+              navigateToWorkspace: (arg: { serverId: string; workspaceId: string }) => {
+                metroNavCalls.push(arg);
+                activePathname = `/h/${arg.serverId}/workspace/${arg.workspaceId}`;
+              },
+              useSessionStore: {
+                getState: () => ({
+                  sessions: {
+                    local: {
+                      workspaces: new Map([
+                        ["wks_1", { id: "wks_1", name: "First Thread" }],
+                        ["wks_3", { id: "wks_3", name: "Third Thread" }],
+                        ["wks_124", { id: "wks_124", name: "Current Thread 124" }],
+                      ]),
+                    },
+                  },
+                }),
+              },
+            },
+          },
+        },
+      }),
+    },
+    addEventListener: (type: string, fn: (ev: unknown) => void) => {
+      if (type === "keydown") keydownListeners.push(fn);
+    },
+    removeEventListener: () => {},
+    dispatchEvent: () => true,
+  } as unknown as MinimalWindow;
+
+  const mockDoc = {
+    body: null,
+    head: null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: () => ({ style: {}, setAttribute: () => {}, getAttribute: () => null }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  } as unknown as MinimalDocument;
+
+  const cleanup = installDesktopRevealHelpers(
+    {
+      isEnabled: () => true,
+      onOpenTarget: async () => {},
+      onCopyPath: async () => {},
+    },
+    mockDoc,
+    mockWin,
+  );
+
+  try {
+    // Visit 1 -> 3 -> 124 (3 was seeded on mount, now visit 124)
+    activePathname = "/h/local/workspace/wks_1";
+    syncThreadVisitFromHost(mockDoc as never, mockWin as never);
+    activePathname = "/h/local/workspace/wks_3";
+    syncThreadVisitFromHost(mockDoc as never, mockWin as never);
+    activePathname = "/h/local/workspace/wks_124";
+    syncThreadVisitFromHost(mockDoc as never, mockWin as never);
+
+    assert.equal(keydownListeners.length > 0, true);
+    const fireKey = (ev: Record<string, unknown>) => {
+      for (const fn of keydownListeners) fn(ev);
+    };
+
+    // 1) Press Cmd+; -> jumps to wks_3 via Metro navigateToWorkspace
+    let prevented = false;
+    fireKey({
+      key: ";",
+      code: "Semicolon",
+      keyCode: 186,
+      metaKey: true,
+      repeat: false,
+      preventDefault: () => { prevented = true; },
+      stopPropagation: () => {},
+      stopImmediatePropagation: () => {},
+    });
+    assert.equal(prevented, true);
+    assert.equal(activePathname, "/h/local/workspace/wks_3");
+    assert.deepEqual(metroNavCalls[metroNavCalls.length - 1], {
+      serverId: "local",
+      workspaceId: "wks_3",
+    });
+
+    // 2) Held key repeat (repeat: true) on Cmd+; MUST NOT overshoot to wks_1
+    let repeatPrevented = false;
+    fireKey({
+      key: ";",
+      code: "Semicolon",
+      keyCode: 186,
+      metaKey: true,
+      repeat: true,
+      preventDefault: () => { repeatPrevented = true; },
+      stopPropagation: () => {},
+      stopImmediatePropagation: () => {},
+    });
+    assert.equal(repeatPrevented, true);
+    assert.equal(activePathname, "/h/local/workspace/wks_3");
+
+    // 3) Press Cmd+' -> jumps forward right back to wks_124
+    fireKey({
+      key: "'",
+      code: "Quote",
+      keyCode: 222,
+      metaKey: true,
+      repeat: false,
+      preventDefault: () => {},
+      stopPropagation: () => {},
+      stopImmediatePropagation: () => {},
+    });
+    assert.equal(activePathname, "/h/local/workspace/wks_124");
+    assert.deepEqual(metroNavCalls[metroNavCalls.length - 1], {
+      serverId: "local",
+      workspaceId: "wks_124",
+    });
+
+    // 4) Persistence in localStorage
+    const rawSaved = storeMap.get(THREAD_VISIT_HISTORY_STORAGE_KEY);
+    assert.ok(rawSaved && rawSaved.includes("wks_124"));
+    clearThreadVisitHistory(mockWin as never);
+    assert.equal(getThreadHistoryStatus(mockWin as never).total, 0);
+  } finally {
+    cleanup();
+  }
 });

@@ -1,0 +1,17 @@
+id: ts-no-unscoped-swarm-open-consume
+language: typescript
+severity: error
+files:
+  - "client/**/*.ts"
+message: "Pass workspaceId into consumePendingSwarmOpenRequest(workspaceId) so background decks in Paseo's multi-workspace DOM never steal another workspace's Swarm open request."
+rule:
+  pattern: consumePendingSwarmOpenRequest()
+---
+id: tsx-no-unscoped-swarm-open-consume
+language: tsx
+severity: error
+files:
+  - "client/**/*.tsx"
+message: "Pass workspaceId into consumePendingSwarmOpenRequest(workspaceId) so background decks in Paseo's multi-workspace DOM never steal another workspace's Swarm open request."
+rule:
+  pattern: consumePendingSwarmOpenRequest()

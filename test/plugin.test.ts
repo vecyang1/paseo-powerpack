@@ -1,3 +1,5 @@
+// Default `npm test` runs hermetic unit/contract tests only and skips live host-state checks.
+// Set `PASEO_FINDER_LIVE_CHECKS=1` (via `npm run test:live`) to enable live host-state health checks.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs/promises";
@@ -5,6 +7,136 @@ import * as nodeFs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
+import {
+  SIDEBAR_WORKSPACE_CADENCE_BADGE_PREFIX,
+  WORKSPACE_HEADER_CADENCE_BADGE_PREFIX,
+} from "../shared/legacy-coexistence-dom";
+
+const LIVE_HOST_CHECKS_ENABLED = process.env.PASEO_FINDER_LIVE_CHECKS === "1";
+const LIVE_CHECK_SKIP_REASON =
+  "live host check disabled (run `npm run test:live` or set PASEO_FINDER_LIVE_CHECKS=1)";
+
+function liveCheckSkipReason(requiredPath?: string): string | false {
+  if (!LIVE_HOST_CHECKS_ENABLED) return LIVE_CHECK_SKIP_REASON;
+  if (requiredPath && !nodeFs.existsSync(requiredPath)) {
+    return `live host prerequisite missing: ${requiredPath}`;
+  }
+  return false;
+}
+
+function readRawWritebackHookStatus(hookScriptPath: string): Record<string, unknown> {
+  const stdout = execFileSync("python3", [hookScriptPath, "status", "--json"], {
+    encoding: "utf-8",
+    timeout: 15_000,
+  });
+  return JSON.parse(stdout || "{}") as Record<string, unknown>;
+}
+
+function assertRawWritebackHookStatusKeys(raw: Record<string, unknown>): void {
+  const hasOwn = (obj: Record<string, unknown>, key: string) =>
+    Object.prototype.hasOwnProperty.call(obj, key);
+  assert.equal(
+    hasOwn(raw, "ok") && raw.ok === true,
+    true,
+    "raw stop-hook `status --json` must explicitly include `ok: true`",
+  );
+  assert.equal(
+    hasOwn(raw, "hook_version") && typeof raw.hook_version === "string",
+    true,
+    "raw stop-hook `status --json` must explicitly include string `hook_version`",
+  );
+  assert.match(
+    String(raw.hook_version),
+    /^\d+\.\d+\.\d+$/,
+    "raw stop-hook `hook_version` must be valid semver (no minimum version floor is pinned because finishing-with-writeback/CHANGELOG.md does not document which version introduced require_fully_idle/transcript_tail_fallback)",
+  );
+  assert.ok(
+    hasOwn(raw, "config") && raw.config !== null && typeof raw.config === "object",
+    "raw stop-hook `status --json` must explicitly include `config` object",
+  );
+  const cfg = raw.config as Record<string, unknown>;
+  assert.equal(
+    hasOwn(cfg, "enabled") && cfg.enabled === true,
+    true,
+    "raw stop-hook `config` must explicitly include `enabled: true`",
+  );
+  assert.equal(
+    hasOwn(cfg, "require_fully_idle") && cfg.require_fully_idle === true,
+    true,
+    "raw stop-hook `config` must explicitly include `require_fully_idle: true`",
+  );
+  assert.equal(
+    hasOwn(cfg, "transcript_tail_fallback") && cfg.transcript_tail_fallback === true,
+    true,
+    "raw stop-hook `config` must explicitly include `transcript_tail_fallback: true`",
+  );
+}
+
+async function snapshotRealHomePaths(relPaths: string[]): Promise<Array<{ rel: string; exists: boolean; mtimeMs: number; size: number }>> {
+  const realHome = os.homedir();
+  return Promise.all(
+    relPaths.map(async (rel) => {
+      try {
+        const st = await fs.stat(path.join(realHome, rel));
+        return { rel, exists: true, mtimeMs: st.mtimeMs, size: st.size };
+      } catch {
+        return { rel, exists: false, mtimeMs: 0, size: 0 };
+      }
+    }),
+  );
+}
+
+async function runHandlerInHomeSandbox<T>(
+  fakeOpsScriptBody: string,
+  evalModuleCode: string,
+  extraEnv: Record<string, string> = {},
+): Promise<T> {
+  const watchedRealHomePaths = [
+    path.join(".config", "vec", "writeback-hook.json"),
+    path.join(".gemini", "config", "hooks.json"),
+    path.join(".paseo", "workspaces.json"),
+  ];
+  const beforeRealHome = await snapshotRealHomePaths(watchedRealHomePaths);
+  const sandboxHome = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-finder-home-sandbox-"));
+  try {
+    const binDir = path.join(sandboxHome, ".local", "bin");
+    await fs.mkdir(binDir, { recursive: true });
+    const fakeOpsPath = path.join(binDir, "antigravity-ops");
+    await fs.writeFile(fakeOpsPath, fakeOpsScriptBody, { encoding: "utf-8", mode: 0o755 });
+    await fs.chmod(fakeOpsPath, 0o755);
+
+    const stdout = execFileSync(
+      process.execPath,
+      [
+        "--experimental-strip-types",
+        "--import",
+        "./test/register-ts.mjs",
+        "--input-type=module",
+        "-e",
+        evalModuleCode,
+      ],
+      {
+        cwd: process.cwd(),
+        env: { ...process.env, HOME: sandboxHome, ...extraEnv },
+        encoding: "utf-8",
+        timeout: 20_000,
+      },
+    );
+    const lines = stdout
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    return JSON.parse(lines[lines.length - 1] ?? "{}") as T;
+  } finally {
+    await fs.rm(sandboxHome, { recursive: true, force: true });
+    const afterRealHome = await snapshotRealHomePaths(watchedRealHomePaths);
+    assert.deepEqual(
+      afterRealHome,
+      beforeRealHome,
+      "HOME-sandboxed handler test must not touch any files under the real HOME directory",
+    );
+  }
+}
 import {
   type OpenerTarget,
   SUPPORTED_IMAGE_EXTENSIONS,
@@ -70,6 +202,7 @@ import {
   resolveBestPath,
   resolveDaemonClientModuleHref,
 } from "../server/handlers";
+import { getAgentIndex } from "../server/agent-index-cache";
 import type { ScheduleRunsSummary } from "../shared/schedule-runs-contracts";
 import {
   type MinimalDocument,
@@ -110,6 +243,9 @@ import {
   recordExplicitTitleSync,
   resetExplicitTitleSyncForTesting,
   isMarkDoneKeyboardEvent,
+  isInlineRenameKeyboardEvent,
+  formatInlineRenameShortcutBadge,
+  resolveInlineRenameShortcutSpec,
   repairClobberedProjectIconsInDoc,
   synchronizeWorkspaceTitleDom,
   toggleCurrentSessionDone,
@@ -140,6 +276,7 @@ import {
   ensurePaseoSidebarTimestampSetting,
   findRunningCadenceElapsedSec,
   formatAntigravityRunTimestamp,
+  formatCadenceDisplayTitle,
   formatCompactSidebarAge,
   formatRunningCadenceElapsed,
   findCadenceScheduleForWorkspace,
@@ -400,6 +537,10 @@ test("6. Client DOM & localStorage helpers extract file paths from chat links, t
   assert.equal(
     decodeTabCloseTestId("workspace-file-close-reports%2Fmobile_ui_series%2F00_showcase.png"),
     "reports/mobile_ui_series/00_showcase.png",
+  );
+  assert.equal(
+    decodeTabCloseTestId("workspace-file-close-ZG9jcy9hcmNoaXRlY3R1cmUubWQ"),
+    "docs/architecture.md",
   );
 
   const mockDoc: MinimalDocument = {
@@ -1725,6 +1866,7 @@ test("14. Zero-popup inline rename input lifecycle: Enter commit, Escape cancel,
     workspaceId: "wks_inline_1",
     agentId: undefined,
     source: "inline-sidebar",
+    serverId: "srv_1",
   });
   assert.equal(titleEl.textContent, "cc changelog page");
   assert.equal(titleEl.getAttribute?.("data-paseo-inline-rename-hidden"), null);
@@ -3096,59 +3238,10 @@ test("25. Host-Native Chameleon Visual Language & Single-Surface Exclusive Voice
   );
 });
 
-test("26. Agent History & Session Patch Reconciler (manageAgentHistoryRpc: inspect / probe / heal & agent-timeline-sync-error auto-heal button)", async () => {
-  if (process.env.CI || !nodeFs.existsSync("/Applications/Paseo.app")) {
-    return;
-  }
+test("26. Agent History & Session Patch Reconciler (contract & client/web.ts heal-button wiring)", async () => {
   assert.equal(manageAgentHistoryRpc.name, "finder.manage_agent_history");
-  const mockCtx = createMockContext([]) as never;
 
-  // 1) Live inspect ("能读") returns session patch markers, guard status, and active Paseo workspace conversation armor
-  const inspected = await handleManageAgentHistory({ action: "inspect" }, mockCtx);
-  assert.equal(inspected.ok, true);
-  assert.equal(inspected.action, "inspect");
-  assert.equal(inspected.sessionPatches.ok, true);
-  assert.equal(inspected.sessionPatches.appPatched, true);
-  assert.equal(inspected.sessionPatches.cliPatched, true);
-  assert.ok(inspected.vaultStats.antigravityAgentsCount > 0);
-  assert.equal(
-    inspected.vaultStats.missingDbCount,
-    0,
-    "All active Paseo workspace Antigravity conversations must have restored live .db armor",
-  );
-  assert.equal(
-    inspected.vaultStats.missingTranscriptCount,
-    0,
-    "All active Paseo workspace Antigravity conversations must have transcript replay armor",
-  );
-
-  // 2) Live probe ("能试") on target workspace wks_19f1d13d283b942f / conversation 28403586-fc55-4a80-8dce-eba4f268e26a
-  const probed = await handleManageAgentHistory(
-    {
-      action: "probe",
-      conversationId: "28403586-fc55-4a80-8dce-eba4f268e26a",
-    },
-    mockCtx,
-  );
-  assert.equal(probed.ok, true);
-  assert.equal(probed.action, "probe");
-  assert.ok(probed.targetAgent);
-  assert.equal(
-    probed.targetAgent?.conversationId,
-    "28403586-fc55-4a80-8dce-eba4f268e26a",
-  );
-  assert.equal(probed.targetAgent?.dbExists, true);
-  assert.ok(
-    probed.targetAgent?.brainTranscriptExists ||
-      probed.targetAgent?.shelfTranscriptExists,
-    "Conversation must have a readable transcript fallback",
-  );
-  assert.ok(
-    (probed.targetAgent?.transcriptLines ?? 0) > 10,
-    "Transcript must contain populated history turns",
-  );
-
-  // 3) Verify client/web.ts wires the 1-click heal button into [data-testid='agent-timeline-sync-error'] using host-native theme tokens
+  // Verify client/web.ts wires the 1-click heal button into [data-testid='agent-timeline-sync-error'] using host-native theme tokens
   const webSrc = await fs.readFile(
     path.join(process.cwd(), "client", "web.ts"),
     "utf-8",
@@ -3165,22 +3258,190 @@ test("26. Agent History & Session Patch Reconciler (manageAgentHistoryRpc: inspe
   );
 });
 
-test("27. Startup Auto-Pull-Up & Interrupted Agent Reconciler (reconcilePaseoRecoveryRpc: status / simulate & /pull-up)", async () => {
-  if (process.env.CI || !nodeFs.existsSync("/Applications/Paseo.app")) {
-    return;
-  }
-  assert.equal(reconcilePaseoRecoveryRpc.name, "finder.reconcile_paseo_recovery");
-  const mockCtx = createMockContext([]) as never;
+test(
+  "26b. [live] Agent History & Session Patch Reconciler (manageAgentHistoryRpc: inspect / probe)",
+  { skip: liveCheckSkipReason("/Applications/Paseo.app") },
+  async (t) => {
+    const mockCtx = createMockContext([]) as never;
+    const inspected = await handleManageAgentHistory({ action: "inspect" }, mockCtx);
 
-  const statusRes = await handleReconcilePaseoRecovery({ action: "status" }, mockCtx);
-  assert.equal(statusRes.action, "status");
-  assert.equal(statusRes.resumeOnStartup, true);
-  assert.equal(statusRes.versionCacheOk, true);
-  assert.equal(statusRes.catalogSingleflightOk, true);
-  assert.ok(statusRes.totalScanned > 0);
-  assert.equal(statusRes.unhealedCount, statusRes.interruptedCount);
-  assert.equal(statusRes.ok, statusRes.unhealedCount === 0);
+    // 1) Live inspect ("能读") returns session patch markers, guard status, and active Paseo workspace conversation armor
+    await t.test("inspect live vault and session patches", () => {
+      assert.equal(inspected.ok, true);
+      assert.equal(inspected.action, "inspect");
+      assert.equal(inspected.sessionPatches.ok, true);
+      // Paseo 0.17+ (`agy acp`) has no session.ts to patch; history is agy session/load + vault restore.
+      if (!inspected.sessionPatches.details.includes("NATIVE-ACP")) {
+        assert.equal(inspected.sessionPatches.appPatched, true);
+        assert.equal(inspected.sessionPatches.cliPatched, true);
+      }
+      assert.ok(inspected.vaultStats.antigravityAgentsCount > 0);
+      assert.equal(
+        inspected.vaultStats.missingDbCount,
+        0,
+        "All active Paseo workspace Antigravity conversations must have restored live .db armor",
+      );
+      assert.equal(
+        inspected.vaultStats.missingTranscriptCount,
+        0,
+        "All active Paseo workspace Antigravity conversations must have transcript replay armor",
+      );
+    });
+
+    // 2) Live probe ("能试") runs in its own subtest so inspect failures do not mask probe execution.
+    //    Discovers a live Antigravity conversation from `inspect` or the live agent index (never hard-coded).
+    await t.test("probe dynamically-discovered live conversation", async (st) => {
+      const cliBase = path.join(os.homedir(), ".gemini", "antigravity-cli");
+      const hasLiveDbAndTranscript = (cid: string): boolean => {
+        const dbPath = path.join(cliBase, "conversations", `${cid}.db`);
+        const brainTp = path.join(cliBase, "brain", cid, ".system_generated", "logs", "transcript.jsonl");
+        const shelfTp = path.join(
+          cliBase,
+          "conversation_vault",
+          "transcript_shelf",
+          cid,
+          ".system_generated",
+          "logs",
+          "transcript.jsonl",
+        );
+        return nodeFs.existsSync(dbPath) && (nodeFs.existsSync(brainTp) || nodeFs.existsSync(shelfTp));
+      };
+
+      let targetConversationId = "";
+      if (
+        inspected.targetAgent?.conversationId &&
+        inspected.targetAgent.dbExists &&
+        (inspected.targetAgent.brainTranscriptExists || inspected.targetAgent.shelfTranscriptExists)
+      ) {
+        targetConversationId = inspected.targetAgent.conversationId.trim();
+      }
+      if (!targetConversationId) {
+        const index = await getAgentIndex();
+        for (const rec of index.activeRecords) {
+          const cid = rec.conversationId?.trim() ?? "";
+          if (cid && hasLiveDbAndTranscript(cid)) {
+            targetConversationId = cid;
+            break;
+          }
+        }
+      }
+      if (!targetConversationId) {
+        st.skip("No live Antigravity conversation with both .db and transcript found in inspect or agent index");
+        return;
+      }
+
+      const probed = await handleManageAgentHistory(
+        {
+          action: "probe",
+          conversationId: targetConversationId,
+        },
+        mockCtx,
+      );
+      assert.equal(probed.ok, true);
+      assert.equal(probed.action, "probe");
+      assert.ok(probed.targetAgent);
+      assert.equal(probed.targetAgent?.conversationId, targetConversationId);
+      assert.equal(probed.targetAgent?.dbExists, true);
+      assert.ok(
+        probed.targetAgent?.brainTranscriptExists ||
+          probed.targetAgent?.shelfTranscriptExists,
+        "Conversation must have a readable transcript fallback",
+      );
+      assert.ok(
+        (probed.targetAgent?.transcriptLines ?? 0) > 10,
+        "Transcript must contain populated history turns",
+      );
+    });
+  },
+);
+
+test("27. Startup Auto-Pull-Up & Interrupted Agent Reconciler (contract & HOME-sandboxed handler invariants)", async () => {
+  assert.equal(reconcilePaseoRecoveryRpc.name, "finder.reconcile_paseo_recovery");
+
+  const fakeOps = `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (process.env.SANDBOX_MODE === "error") {
+  process.stderr.write("boom\\n");
+  process.exit(1);
+}
+const interrupted = process.env.SANDBOX_MODE === "interrupted" ? 2 : 0;
+console.log(JSON.stringify({
+  ok: interrupted === 0,
+  resumeOnStartup: true,
+  versionCacheOk: true,
+  catalogSingleflightOk: true,
+  interruptedCount: interrupted,
+  healedCount: 0,
+  unhealedCount: interrupted,
+  totalScanned: 7,
+  actions: args,
+  agents: [],
+  interruptedAgents: [],
+  healedAgents: [],
+}));
+`;
+
+  const result = await runHandlerInHomeSandbox<{
+    clean: Awaited<ReturnType<typeof handleReconcilePaseoRecovery>>;
+    interrupted: Awaited<ReturnType<typeof handleReconcilePaseoRecovery>>;
+    errored: Awaited<ReturnType<typeof handleReconcilePaseoRecovery>>;
+  }>(
+    fakeOps,
+    `
+import { handleReconcilePaseoRecovery } from "./server/agent-history-handlers.ts";
+const ctx = { workspaceRoots: [], logger: { info(){}, warn(){}, error(){}, debug(){} } };
+process.env.SANDBOX_MODE = "clean";
+const clean = await handleReconcilePaseoRecovery({ action: "status", maxAgeHours: 12, agentId: "ag_demo" }, ctx);
+process.env.SANDBOX_MODE = "interrupted";
+const interrupted = await handleReconcilePaseoRecovery({ action: "status" }, ctx);
+process.env.SANDBOX_MODE = "error";
+const errored = await handleReconcilePaseoRecovery({ action: "status" }, ctx);
+console.log(JSON.stringify({ clean, interrupted, errored }));
+`,
+  );
+
+  assert.equal(result.clean.action, "status");
+  assert.equal(result.clean.resumeOnStartup, true);
+  assert.equal(result.clean.versionCacheOk, true);
+  assert.equal(result.clean.catalogSingleflightOk, true);
+  assert.equal(result.clean.totalScanned, 7);
+  assert.equal(result.clean.unhealedCount, result.clean.interruptedCount);
+  assert.equal(result.clean.ok, result.clean.unhealedCount === 0);
+  assert.deepEqual(result.clean.actions, [
+    "paseo-recovery",
+    "status",
+    "--json",
+    "--agent",
+    "ag_demo",
+    "--max-age-hours",
+    "12",
+  ]);
+
+  assert.equal(result.interrupted.unhealedCount, result.interrupted.interruptedCount);
+  assert.equal(result.interrupted.ok, result.interrupted.unhealedCount === 0);
+  assert.equal(result.interrupted.interruptedCount, 2);
+  assert.equal(result.interrupted.ok, false);
+
+  assert.equal(result.errored.ok, false);
+  assert.ok(result.errored.issues.length > 0);
 });
+
+test(
+  "27b. [live] Startup Auto-Pull-Up & Interrupted Agent Reconciler (reconcilePaseoRecoveryRpc: status)",
+  { skip: liveCheckSkipReason("/Applications/Paseo.app") },
+  async () => {
+    const mockCtx = createMockContext([]) as never;
+
+    const statusRes = await handleReconcilePaseoRecovery({ action: "status" }, mockCtx);
+    assert.equal(statusRes.action, "status");
+    assert.equal(statusRes.resumeOnStartup, true);
+    assert.equal(statusRes.versionCacheOk, true);
+    assert.equal(statusRes.catalogSingleflightOk, true);
+    assert.ok(statusRes.totalScanned > 0);
+    assert.equal(statusRes.unhealedCount, statusRes.interruptedCount);
+    assert.equal(statusRes.ok, statusRes.unhealedCount === 0);
+  },
+);
 
 test("28. Search (⌘F / ⌘K) & Route Navigation Left-Sidebar Auto-Reveal, Uncollapse & Scroll-Into-Vision (revealWorkspaceInSidebar)", async () => {
   const body = createInteractiveDomNode("div", { "data-testid": "body" });
@@ -3673,68 +3934,218 @@ test("32. Antigravity inline /skill autocomplete bridge upgrades [skill]-tagged 
   assert.equal(clientRes.commands[0].argumentHint, "");
 });
 
-test("33. Cursor-inspired Customize control plane RPC (handleManageSlashSkills) supports status, category/scope filtering, pin/unpin, disable/enable, and multi-skill dry-run resolution", async () => {
-  if (process.env.CI || !nodeFs.existsSync(path.join(os.homedir(), ".agents", "skills"))) {
-    return;
-  }
+test("33. Cursor-inspired Customize control plane RPC (contract & HOME-sandboxed handler invariants)", async () => {
   assert.equal(manageSlashSkillsRpc.name, "finder.manage_slash_skills");
-  const ctx = createMockContext(["/tmp/ws_0"]);
 
-  const statusRes = await handleManageSlashSkills(
-    {
-      action: "status",
-      category: "all",
-      scope: "all",
-      limit: 50,
+  const fakeOps = `#!/usr/bin/env node
+const args = process.argv.slice(2);
+const action = args[1];
+if (action === "test") {
+  const prompt = args[3] || "";
+  const slugs = [...prompt.matchAll(/\\/([a-z0-9-]+)/gi)].map((m) => m[1]);
+  console.log(JSON.stringify({
+    ok: true,
+    summary: { total_advertised: 120, inline_autocomplete_count: 100, pinned_count: 2 },
+    customize_counts: { all: 120, commands: 15, skills: 105 },
+    customize_items: [{ name: "wheel-check", category: "skills", kind: "skill", pinned: true, enabled: true }],
+    dry_run: {
+      sample_prompt: prompt,
+      detected_tokens: slugs.map((s) => "/" + s),
+      expanded_count: slugs.length,
+      resolutions: slugs.map((slug) => ({
+        token: "/" + slug,
+        slug,
+        status: "resolved",
+        mode: "skill",
+        path: null,
+        injected_chars: 128,
+      })),
     },
-    ctx,
-  );
-  assert.equal(statusRes.ok, true);
-  assert.ok(statusRes.totalAdvertised > 100);
-  assert.ok(statusRes.customizeCounts.commands > 10);
-  assert.ok(statusRes.customizeCounts.skills > 100);
-  assert.ok(statusRes.customizeItems.length > 0);
-  assert.equal(statusRes.customizeItems[0].pinned, true);
+    actions: args,
+  }));
+} else {
+  console.log(JSON.stringify({
+    ok: true,
+    summary: { total_advertised: 120, inline_autocomplete_count: 100, pinned_count: 2 },
+    customize_counts: { all: 120, commands: 15, skills: 105 },
+    customize_items: [{ name: "wheel-check", category: "skills", kind: "skill", pinned: true, enabled: true }],
+    actions: args,
+  }));
+}
+`;
 
-  const resolveRes = await handleManageSlashSkills(
-    {
-      action: "test",
-      samplePrompt: "please run /wheel-check and /1password before coding",
-      limit: 20,
-    },
-    ctx,
+  const result = await runHandlerInHomeSandbox<{
+    statusRes: Awaited<ReturnType<typeof handleManageSlashSkills>>;
+    resolveRes: Awaited<ReturnType<typeof handleManageSlashSkills>>;
+  }>(
+    fakeOps,
+    `
+import { handleManageSlashSkills } from "./server/agent-history-handlers.ts";
+const ctx = { workspaceRoots: ["/tmp/ws_0"], logger: { info(){}, warn(){}, error(){}, debug(){} } };
+const statusRes = await handleManageSlashSkills({ action: "status", category: "all", scope: "all", limit: 50 }, ctx);
+const resolveRes = await handleManageSlashSkills({ action: "test", samplePrompt: "please run /wheel-check and /1password before coding", limit: 20 }, ctx);
+console.log(JSON.stringify({ statusRes, resolveRes }));
+`,
   );
-  assert.equal(resolveRes.ok, true);
-  assert.ok(Array.isArray(resolveRes.dryRun.resolutions));
-  assert.equal(resolveRes.dryRun.resolutions.length, 2);
-  assert.equal(resolveRes.dryRun.resolutions[0]?.slug, "wheel-check");
-  assert.equal(resolveRes.dryRun.resolutions[1]?.slug, "1password");
+
+  assert.equal(result.statusRes.ok, true);
+  assert.equal(result.statusRes.totalAdvertised, 120);
+  assert.equal(result.statusRes.customizeCounts.commands, 15);
+  assert.equal(result.statusRes.customizeCounts.skills, 105);
+  assert.equal(result.statusRes.customizeItems.length, 1);
+  assert.equal(result.statusRes.customizeItems[0]?.pinned, true);
+  assert.deepEqual(result.statusRes.actions, ["slash", "status", "--json", "--limit", "50"]);
+
+  assert.equal(result.resolveRes.ok, true);
+  assert.equal(result.resolveRes.dryRun.resolutions.length, 2);
+  assert.equal(result.resolveRes.dryRun.resolutions[0]?.slug, "wheel-check");
+  assert.equal(result.resolveRes.dryRun.resolutions[1]?.slug, "1password");
 });
 
-test("34. Stop Hook & Writeback Gate Reconciler RPC (handleManageWritebackHook) supports status inspection and historical transcript replay (v1 vs v2)", async () => {
-  if (
-    process.env.CI ||
-    !nodeFs.existsSync(
-      path.join(os.homedir(), ".agents", "skills", "finishing-with-writeback"),
-    )
-  ) {
-    return;
-  }
+test(
+  "33b. [live] Cursor-inspired Customize control plane RPC (handleManageSlashSkills: live status & dry-run)",
+  { skip: liveCheckSkipReason(path.join(os.homedir(), ".agents", "skills")) },
+  async () => {
+    const ctx = createMockContext(["/tmp/ws_0"]);
+
+    const statusRes = await handleManageSlashSkills(
+      {
+        action: "status",
+        category: "all",
+        scope: "all",
+        limit: 50,
+      },
+      ctx,
+    );
+    assert.equal(statusRes.ok, true);
+    assert.ok(statusRes.totalAdvertised > 100);
+    assert.ok(statusRes.customizeCounts.commands > 10);
+    assert.ok(statusRes.customizeCounts.skills > 100);
+    assert.ok(statusRes.customizeItems.length > 0);
+    assert.equal(statusRes.customizeItems[0].pinned, true);
+
+    const resolveRes = await handleManageSlashSkills(
+      {
+        action: "test",
+        samplePrompt: "please run /wheel-check and /1password before coding",
+        limit: 20,
+      },
+      ctx,
+    );
+    assert.equal(resolveRes.ok, true);
+    assert.ok(Array.isArray(resolveRes.dryRun.resolutions));
+    assert.equal(resolveRes.dryRun.resolutions.length, 2);
+    assert.equal(resolveRes.dryRun.resolutions[0]?.slug, "wheel-check");
+    assert.equal(resolveRes.dryRun.resolutions[1]?.slug, "1password");
+  },
+);
+
+test("34. Stop Hook & Writeback Gate Reconciler RPC (contract & HOME-sandboxed handler invariants)", async () => {
   assert.equal(manageWritebackHookRpc.name, "finder.manage_writeback_hook");
-  const ctx = createMockContext(["/tmp/ws_0"]);
 
-  const statusRes = await handleManageWritebackHook(
-    {
-      action: "status",
-    },
-    ctx,
+  const fakeOps = `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (process.env.SANDBOX_MODE === "error") {
+  process.stderr.write("hook failure\\n");
+  process.exit(1);
+}
+const isTune = args[1] === "tune";
+console.log(JSON.stringify({
+  ok: true,
+  hook_version: "2.2.0",
+  config: {
+    source: isTune ? args.join(" ") : "sandbox",
+    enabled: !isTune,
+    max_blocks_per_turn: isTune ? 2 : 1,
+    require_fully_idle: true,
+    transcript_tail_fallback: true,
+  },
+  hooks_json: { stop_enabled: true, turn_marker_enabled: true },
+  active_markers: [],
+  stats: {
+    sample_size: 4,
+    allow_count: 3,
+    block_count: 1,
+    by_reason_code: { missing_writeback_blocked: 1 },
+  },
+}));
+`;
+
+  const result = await runHandlerInHomeSandbox<{
+    statusRes: Awaited<ReturnType<typeof handleManageWritebackHook>>;
+    tuneRes: Awaited<ReturnType<typeof handleManageWritebackHook>>;
+    errRes: Awaited<ReturnType<typeof handleManageWritebackHook>>;
+  }>(
+    fakeOps,
+    `
+import { handleManageWritebackHook } from "./server/agent-history-handlers.ts";
+const ctx = { workspaceRoots: ["/tmp/ws_0"], logger: { info(){}, warn(){}, error(){}, debug(){} } };
+const statusRes = await handleManageWritebackHook({ action: "status" }, ctx);
+const tuneRes = await handleManageWritebackHook({ action: "tune", enabled: false, maxBlocksPerTurn: 2, requireFullyIdle: true, transcriptTailFallback: true }, ctx);
+process.env.SANDBOX_MODE = "error";
+const errRes = await handleManageWritebackHook({ action: "status" }, ctx);
+console.log(JSON.stringify({ statusRes, tuneRes, errRes }));
+`,
   );
-  assert.equal(statusRes.ok, true);
-  assert.equal(statusRes.hookVersion, "2.0.0");
-  assert.equal(statusRes.enabled, true);
-  assert.equal(statusRes.requireFullyIdle, true);
-  assert.equal(statusRes.transcriptTailFallback, true);
+
+  assert.equal(result.statusRes.ok, true);
+  assert.equal(result.statusRes.hookVersion, "2.2.0");
+  assert.equal(result.statusRes.configSource, "sandbox");
+  assert.equal(result.statusRes.enabled, true);
+  assert.equal(result.statusRes.requireFullyIdle, true);
+  assert.equal(result.statusRes.transcriptTailFallback, true);
+  assert.equal(result.statusRes.auditBlockCount, 1);
+  assert.equal(result.statusRes.auditByReason.missing_writeback_blocked, 1);
+
+  assert.equal(result.tuneRes.ok, true);
+  assert.equal(result.tuneRes.enabled, false);
+  assert.equal(result.tuneRes.maxBlocksPerTurn, 2);
+  assert.equal(
+    result.tuneRes.configSource,
+    "writeback-hook tune --json --enabled false --max-blocks-per-turn 2 --require-fully-idle true --transcript-tail-fallback true",
+  );
+
+  assert.equal(result.errRes.ok, false);
+  assert.equal(result.errRes.configSource, "error");
 });
+
+test(
+  "34b. [live] Stop Hook & Writeback Gate Reconciler RPC (raw hook status & handleManageWritebackHook: live status)",
+  {
+    skip: liveCheckSkipReason(
+      path.join(
+        os.homedir(),
+        ".agents",
+        "skills",
+        "finishing-with-writeback",
+        "hooks",
+        "antigravity_stop_hook.py",
+      ),
+    ),
+  },
+  async () => {
+    // 1) Read raw stop-hook `status --json` directly so handler fallback defaults ("2.0.0"/true) cannot mask missing keys (P3-B)
+    const hookScript = path.join(
+      os.homedir(),
+      ".agents",
+      "skills",
+      "finishing-with-writeback",
+      "hooks",
+      "antigravity_stop_hook.py",
+    );
+    const rawStatus = readRawWritebackHookStatus(hookScript);
+    assertRawWritebackHookStatusKeys(rawStatus);
+
+    // 2) Verify handleManageWritebackHook mirrors the live hook's reported values
+    const ctx = createMockContext(["/tmp/ws_0"]);
+    const statusRes = await handleManageWritebackHook({ action: "status" }, ctx);
+    assert.equal(statusRes.ok, true);
+    assert.equal(statusRes.hookVersion, String(rawStatus.hook_version));
+    assert.equal(statusRes.enabled, true);
+    assert.equal(statusRes.requireFullyIdle, true);
+    assert.equal(statusRes.transcriptTailFallback, true);
+  },
+);
 
 test("35. Mark session as done shortcut (Option+D / ⌥D) & slash command: toggles 'd ' prefix, scrolls sidebar, and updates title", async () => {
   // 1. Pure function title toggle
@@ -4757,38 +5168,49 @@ test("45. Workspace Labels shortcut (Cmd+L / Cmd+Shift+L) & native menu shortcut
   const count = annotateNativeWorkspaceMenusWithShortcuts(mockDocForMenu, prefs, winMockMac);
   assert.equal(count, 2, "Annotated both labels and rename menu items");
 
-  // Check labels badge shows ⌘L with pill styling
+  // Check labels badge shows ⌘L with native-parity pill styling
   const labelsHintBadge = createdElements.find(
     (e) => e.getAttribute?.("data-testid") === "sidebar-workspace-menu-label-shortcut-hint",
   );
   assert.ok(labelsHintBadge, "Label shortcut badge must be created");
   assert.equal(labelsHintBadge.textContent, "⌘L");
-  assert.equal(labelsHintBadge.style?.borderRadius, "4px");
-  assert.equal(labelsHintBadge.style?.padding, "1px 5px");
+  assert.equal(labelsHintBadge.style?.borderRadius, "6px");
+  assert.equal(labelsHintBadge.style?.padding, "2px 5px");
 
-  // Check rename badge shows F2 with pill styling
+  // Check rename badge shows ⌥R on Mac by default (and updates dynamically for f2_only / cmd_ctrl_r / Win)
   const renameHintBadge = createdElements.find(
     (e) => e.getAttribute?.("data-testid") === "sidebar-workspace-menu-rename-shortcut-hint",
   );
   assert.ok(renameHintBadge, "Rename shortcut badge must be created");
-  assert.equal(renameHintBadge.textContent, "F2");
-  assert.equal(renameHintBadge.style?.borderRadius, "4px");
+  assert.equal(renameHintBadge.textContent, "⌥R");
+  assert.equal(renameHintBadge.style?.borderRadius, "6px");
 
   // Dynamic preference update: changing to cmd_shift_l updates existing badge text to ⇧⌘L without creating duplicate
-  const shiftOnlyPrefs = { ...prefs, labelShortcutCombo: "cmd_shift_l" as const };
+  const shiftOnlyPrefs = {
+    ...prefs,
+    labelShortcutCombo: "cmd_shift_l" as const,
+    inlineRenameShortcutPreset: "cmd_ctrl_r" as const,
+  };
   const prevCount = createdElements.length;
   annotateNativeWorkspaceMenusWithShortcuts(mockDocForMenu, shiftOnlyPrefs, winMockMac);
   assert.equal(labelsHintBadge.textContent, "⇧⌘L", "Existing badge must update text reactively");
+  assert.equal(renameHintBadge.textContent, "⌃⌘R", "Rename badge updates to ⌃⌘R");
   assert.equal(createdElements.length, prevCount, "Must not create duplicate badge elements");
 
-  // Non-macOS platform formatting: Windows/Linux shows Ctrl+L / Ctrl+Shift+L
+  const f2OnlyPrefs = { ...prefs, inlineRenameShortcutPreset: "f2_only" as const };
+  annotateNativeWorkspaceMenusWithShortcuts(mockDocForMenu, f2OnlyPrefs, winMockMac);
+  assert.equal(renameHintBadge.textContent, "F2", "Rename badge falls back to F2 for f2_only");
+
+  // Non-macOS platform formatting: Windows/Linux shows Ctrl+L / Ctrl+Shift+L / Alt+R
   const winMock = {
     navigator: { platform: "Win32", userAgent: "Windows NT 10.0" },
   } as unknown as Parameters<typeof annotateNativeWorkspaceMenusWithShortcuts>[2];
   annotateNativeWorkspaceMenusWithShortcuts(mockDocForMenu, prefs, winMock);
   assert.equal(labelsHintBadge.textContent, "Ctrl+L", "Non-Mac shows Ctrl+L for both/cmd_l");
+  assert.equal(renameHintBadge.textContent, "Alt+R", "Non-Mac shows Alt+R by default");
   annotateNativeWorkspaceMenusWithShortcuts(mockDocForMenu, shiftOnlyPrefs, winMock);
   assert.equal(labelsHintBadge.textContent, "Ctrl+Shift+L", "Non-Mac shows Ctrl+Shift+L");
+  assert.equal(renameHintBadge.textContent, "Ctrl+Meta+R", "Non-Mac shows Ctrl+Meta+R for cmd_ctrl_r");
 
   // 4. resolveCurrentActiveWorkspaceId extracts workspace from active context menu
   const menuDoc = {
@@ -4930,12 +5352,25 @@ test("45. Workspace Labels shortcut (Cmd+L / Cmd+Shift+L) & native menu shortcut
   );
 
   const keyListeners = winListeners.get("keydown") ?? [];
+  const dispatchKeydown = (ev: Record<string, unknown>) => {
+    let stopped = false;
+    const wrapped = {
+      ...ev,
+      stopImmediatePropagation: () => {
+        stopped = true;
+      },
+    };
+    for (const listener of keyListeners) {
+      if (stopped) break;
+      listener(wrapped);
+    }
+  };
 
   // A) Cmd+L in general chat view or on body with combo === "both" triggers labels bar universally!
   let prevented = false;
   fetchMetadataCalled = false;
   prevented = false;
-  keyListeners[0]?.({
+  dispatchKeydown({
     key: "l",
     metaKey: true,
     ctrlKey: false,
@@ -4961,7 +5396,7 @@ test("45. Workspace Labels shortcut (Cmd+L / Cmd+Shift+L) & native menu shortcut
       inputBlurred = true;
     },
   };
-  keyListeners[0]?.({
+  dispatchKeydown({
     key: "l",
     metaKey: true,
     ctrlKey: false,
@@ -4980,7 +5415,7 @@ test("45. Workspace Labels shortcut (Cmd+L / Cmd+Shift+L) & native menu shortcut
   // C) Cmd+L when targeting sidebar workspace row opens labels bar
   fetchMetadataCalled = false;
   prevented = false;
-  keyListeners[0]?.({
+  dispatchKeydown({
     key: "l",
     metaKey: true,
     ctrlKey: false,
@@ -5006,7 +5441,7 @@ test("45. Workspace Labels shortcut (Cmd+L / Cmd+Shift+L) & native menu shortcut
   };
   fetchMetadataCalled = false;
   prevented = false;
-  keyListeners[0]?.({
+  dispatchKeydown({
     key: "l",
     metaKey: true,
     ctrlKey: false,
@@ -5025,7 +5460,7 @@ test("45. Workspace Labels shortcut (Cmd+L / Cmd+Shift+L) & native menu shortcut
   // E) Cmd+Shift+L (⇧⌘L) is universal and triggers labels bar anywhere (even on body)
   fetchMetadataCalled = false;
   prevented = false;
-  keyListeners[0]?.({
+  dispatchKeydown({
     key: "l",
     metaKey: true,
     ctrlKey: false,
@@ -5044,7 +5479,7 @@ test("45. Workspace Labels shortcut (Cmd+L / Cmd+Shift+L) & native menu shortcut
   syncInlineRenamePreferences({ labelShortcutCombo: "cmd_l" }, mockStorage);
   fetchMetadataCalled = false;
   prevented = false;
-  keyListeners[0]?.({
+  dispatchKeydown({
     key: "l",
     metaKey: true,
     ctrlKey: false,
@@ -5560,7 +5995,7 @@ test("sidebar Delete key archives clicked session and annotates context menu wit
   );
   assert.ok(archiveBadge, "Archive shortcut badge must be created");
   assert.equal(archiveBadge.textContent, "⌫", "On Mac, archive badge shows ⌫");
-  assert.equal(archiveBadge.style?.borderRadius, "4px");
+  assert.equal(archiveBadge.style?.borderRadius, "6px");
 
   // On non-Mac platforms, badge shows Del
   const winMockDel = {
@@ -5804,7 +6239,7 @@ test("48. Session finished time in user local timezone (concise HH:mm / MM/DD HH
 
   // Regression: mid-turn `data-paseo-turn-base-duration="Worked for 44m 20s"` must be
   // overwritten when turn finishes at `53m 42s` (`3_222_000` ms) & `09:55`, and React Compiler
-  // `useMemoCache(29)` (`l[4]` and `l[6]`) must stay synced so mouse-out never shrinks.
+  // `useMemoCache` must NEVER be mutated (T-196 Invariant I6; hover stability is CSS-locked).
   const turnEnd0955 = new Date(2026, 10, 10, 9, 55, 33);
   const checkAt1855 = new Date(2026, 10, 10, 18, 55, 33).getTime();
   const sizerSpan = createInteractiveDomNode("div", { dir: "auto" }, "Worked for 44m 20s · 09:55 (8h ago)");
@@ -5870,13 +6305,18 @@ test("48. Session finished time in user local timezone (concise HH:mm / MM/DD HH
   );
   assert.equal(
     memoSlots[4],
-    "Worked for 53m 42s · 09:55 (9h ago)",
-    "React Compiler memoCache slot 4 (unhovered C) must be synced",
+    "Worked for 53m 42s",
+    "React Compiler memoCache slot 4 must NEVER be mutated by plugin code (T-196 I6)",
   );
   assert.equal(
     memoSlots[6],
-    "Worked for 53m 42s · 09:55 (9h ago)",
-    "React Compiler memoCache slot 6 (hovered k) must be synced so hover/mouse-out never shrinks",
+    "9:55 AM",
+    "React Compiler memoCache slot 6 must NEVER be mutated by plugin code (T-196 I6)",
+  );
+  assert.equal(
+    memoSlots[19],
+    "Worked for 53m 42s",
+    "React Compiler memoCache slot 19 must NEVER be mutated by plugin code (T-196 I6)",
   );
 
   // Simulate React overwriting overlaySpan on mouseleave and verify pointerleave listener restores it
@@ -6760,7 +7200,7 @@ test("51. Sidebar Cadence Timer Badge: mounts SVG stopwatch on cadence workspace
 
   // Verify badge exists on cadence workspace row
   const badge = cadRow.querySelector(
-    '[data-testid="sidebar-workspace-cadence-badge-wks_cadence_1"]',
+    `[data-testid="${SIDEBAR_WORKSPACE_CADENCE_BADGE_PREFIX}wks_cadence_1"]`,
   ) as TestNode | null;
   assert.ok(badge, "Cadence workspace row must have cadence badge");
   assert.equal(
@@ -6783,7 +7223,7 @@ test("51. Sidebar Cadence Timer Badge: mounts SVG stopwatch on cadence workspace
 
   // Verify non-cadence workspace row did NOT receive a badge
   const normBadge = normRow.querySelector(
-    '[data-testid="sidebar-workspace-cadence-badge-wks_normal_2"]',
+    `[data-testid="${SIDEBAR_WORKSPACE_CADENCE_BADGE_PREFIX}wks_normal_2"]`,
   );
   assert.equal(normBadge, null, "Non-cadence workspace row must not receive badge");
 
@@ -7494,6 +7934,9 @@ test("54. Thread Navigation (Cmd+; / Cmd+') and Pin Workspace (Cmd+Option+P) sho
       enableInlineDoubleClickRename: true,
       autoJumpToFirstPlaceInput: true,
       inlineRenameCaretPosition: "start",
+      inlineRenameShortcutPreset: "alt_r",
+      inlineRenameCustomShortcut: "Alt+R",
+      inlineRenameKeepF2: true,
       enableMarkDoneShortcut: true,
       markDonePrefix: "d ",
       enableDesktopContextMenuHelper: true,
@@ -8435,7 +8878,7 @@ test("57. Cadence Workspace Timer Badge & Header Resolution: title normalization
   );
 
   const headerBadge = headerContainer.querySelector(
-    '[data-testid="workspace-header-cadence-badge-0180dc31"]',
+    `[data-testid="${WORKSPACE_HEADER_CADENCE_BADGE_PREFIX}0180dc31"]`,
   );
   assert.ok(headerBadge, "Workspace header must receive cadence badge");
   assert.equal(headerBadge.getAttribute("data-running"), "true");
@@ -8494,7 +8937,7 @@ test("57. Cadence Workspace Timer Badge & Header Resolution: title normalization
   );
 
   const sidebarBadge = sidebarRowEl.querySelector(
-    '[data-testid="sidebar-workspace-cadence-badge-wks_working_sentinel"]',
+    `[data-testid="${SIDEBAR_WORKSPACE_CADENCE_BADGE_PREFIX}wks_working_sentinel"]`,
   );
   assert.ok(sidebarBadge, "Sidebar workspace row under working status group must mount cadence badge");
   assert.equal(sidebarBadge.getAttribute("data-running"), "true", "Badge must have data-running='true' when in working group");
@@ -8545,7 +8988,7 @@ test("57. Cadence Workspace Timer Badge & Header Resolution: title normalization
   );
 
   const liveBadge = liveSentinelRowEl.querySelector(
-    '[data-testid="sidebar-workspace-cadence-badge-wks_79b75c38e58c72fb"]',
+    `[data-testid="${SIDEBAR_WORKSPACE_CADENCE_BADGE_PREFIX}wks_79b75c38e58c72fb"]`,
   );
   assert.ok(liveBadge, "Must mount cadence badge on real Paseo 0.15.3 row with running group & leaf text");
   assert.equal(liveBadge.getAttribute("data-running"), "true");
@@ -8587,7 +9030,7 @@ test("57. Cadence Workspace Timer Badge & Header Resolution: title normalization
   );
 
   const rnwHeaderBadge = headerContainer.querySelector(
-    '[data-testid="workspace-header-cadence-badge-0180dc31"]',
+    `[data-testid="${WORKSPACE_HEADER_CADENCE_BADGE_PREFIX}0180dc31"]`,
   );
   assert.ok(rnwHeaderBadge, "Header cadence badge must mount with RNW Stop button");
   assert.equal(rnwHeaderBadge.getAttribute("data-running"), "true", "RNW stop button must detect active running turn");
@@ -8651,10 +9094,10 @@ test("57. Cadence Workspace Timer Badge & Header Resolution: title normalization
   );
 
   const activeBadge = activeWsRow.querySelector(
-    '[data-testid="sidebar-workspace-cadence-badge-wks_multi_active"]',
+    `[data-testid="${SIDEBAR_WORKSPACE_CADENCE_BADGE_PREFIX}wks_multi_active"]`,
   );
   const doneBadge = doneWsRow.querySelector(
-    '[data-testid="sidebar-workspace-cadence-badge-wks_multi_done"]',
+    `[data-testid="${SIDEBAR_WORKSPACE_CADENCE_BADGE_PREFIX}wks_multi_done"]`,
   );
   assert.ok(activeBadge, "Active workspace must have cadence badge");
   assert.ok(doneBadge, "Done workspace must have cadence badge");
@@ -9415,7 +9858,7 @@ test("60. Paseo 0.15.4 Cadence Stopwatch Badge in Sidebar & Header: role='button
   assert.ok(pass1.domWrites > 0, "Pass 1 must perform DOM writes");
 
   const sidebarBadge = paseoRowNode.querySelector(
-    '[data-testid="sidebar-workspace-cadence-badge-wks_ff8bac535100eda7"]',
+    `[data-testid="${SIDEBAR_WORKSPACE_CADENCE_BADGE_PREFIX}wks_ff8bac535100eda7"]`,
   );
   assert.ok(sidebarBadge, "Sidebar row must have cadence badge mounted");
   assert.equal(sidebarBadge.getAttribute("data-running"), "true");
@@ -9425,7 +9868,7 @@ test("60. Paseo 0.15.4 Cadence Stopwatch Badge in Sidebar & Header: role='button
   );
 
   const headerBadge = headerContainer.querySelector(
-    '[data-testid="workspace-header-cadence-badge-2a8a43f9"]',
+    `[data-testid="${WORKSPACE_HEADER_CADENCE_BADGE_PREFIX}2a8a43f9"]`,
   );
   assert.ok(headerBadge, "Visible workspace header must have cadence badge mounted");
   assert.equal(headerBadge.getAttribute("data-running"), "true");
@@ -9561,8 +10004,8 @@ test("60. Paseo 0.15.4 Cadence Stopwatch Badge in Sidebar & Header: role='button
       onOpenDrawer: () => {},
       findCadenceForWorkspace: () => provisionalSched,
     });
-    const initialBadge = upgradeRow.querySelector('[data-testid="sidebar-workspace-cadence-badge-wks_upgrade_name"]');
-    const initialHeaderBadge = upgradeHeaderWrap.querySelector('[data-testid="workspace-header-cadence-badge-0ebbb1c9"]');
+    const initialBadge = upgradeRow.querySelector(`[data-testid="${SIDEBAR_WORKSPACE_CADENCE_BADGE_PREFIX}wks_upgrade_name"]`);
+    const initialHeaderBadge = upgradeHeaderWrap.querySelector(`[data-testid="${WORKSPACE_HEADER_CADENCE_BADGE_PREFIX}0ebbb1c9"]`);
     assert.ok(initialBadge?.title?.includes("Cadence: 0ebbb1c9 "));
     assert.ok(initialHeaderBadge?.title?.includes("Cadence: 0ebbb1c9 "));
 
@@ -9703,12 +10146,12 @@ test("60. Paseo 0.15.4 Cadence Stopwatch Badge in Sidebar & Header: role='button
       (globalThis as any).window = prevWindow;
     }
 
-    const liveBadge = staleMapRow.querySelector('[data-testid="sidebar-workspace-cadence-badge-wks_date_test"]');
+    const liveBadge = staleMapRow.querySelector(`[data-testid="${SIDEBAR_WORKSPACE_CADENCE_BADGE_PREFIX}wks_date_test"]`);
     assert.ok(liveBadge, "Sidebar badge must be rendered");
     assert.equal(liveBadge.getAttribute("data-running"), "true", "Live store turn must keep badge running even with stale cache");
     assert.ok(liveBadge.title?.includes("40s"), `Badge tooltip must include live elapsed duration (40s). Actual: ${liveBadge.title}`);
 
-    const liveHeaderBadge = staleMapHeaderWrap.querySelector('[data-testid="workspace-header-cadence-badge-sched_date_1"]');
+    const liveHeaderBadge = staleMapHeaderWrap.querySelector(`[data-testid="${WORKSPACE_HEADER_CADENCE_BADGE_PREFIX}sched_date_1"]`);
     assert.ok(liveHeaderBadge, "Header badge must be rendered");
     assert.equal(liveHeaderBadge.getAttribute("data-running"), "true", "Live store turn must keep header badge running even with stale cache");
     assert.ok(liveHeaderBadge.title?.includes("40s"), `Header tooltip must include live elapsed duration (40s). Actual: ${liveHeaderBadge.title}`);
@@ -9970,6 +10413,423 @@ test("61. Option+D / Shift+Option+D Cross-Session Title Isolation: ignores hidde
     "Main pane header for wks_beta_002 must NEVER be overwritten when toggling Done via context menu on wks_delta_004",
   );
   resetExplicitTitleSyncForTesting();
+});
+
+test("Configurable inline rename shortcut: Option+R default, Ctrl+Cmd+R, F2 fallback, and composer/editor guards", () => {
+  const mkKey = (partial: Record<string, unknown>) =>
+    ({ preventDefault: () => {}, ...partial }) as unknown as Parameters<
+      typeof isInlineRenameKeyboardEvent
+    >[0];
+  const macWin = {
+    navigator: { platform: "MacIntel", userAgent: "Macintosh" },
+  } as unknown as MinimalWindow;
+  const winWin = {
+    navigator: { platform: "Win32", userAgent: "Windows NT 10.0" },
+  } as unknown as MinimalWindow;
+
+  const defaultPrefs = readInlineRenamePreferences(null);
+  assert.equal(defaultPrefs.inlineRenameShortcutPreset, "alt_r");
+  assert.equal(defaultPrefs.inlineRenameCustomShortcut, "Alt+R");
+  assert.equal(defaultPrefs.inlineRenameKeepF2, true);
+  assert.equal(resolveInlineRenameShortcutSpec(defaultPrefs), "Alt+R");
+  assert.equal(formatInlineRenameShortcutBadge(defaultPrefs, macWin), "⌥R");
+  assert.equal(formatInlineRenameShortcutBadge(defaultPrefs, winWin), "Alt+R");
+
+  const composerTextarea = createInteractiveDomNode("textarea");
+  const singleLineInput = createInteractiveDomNode("input");
+  const editorNode = createInteractiveDomNode("div");
+  editorNode.closest = (sel: string) => (sel.includes(".cm-editor") ? editorNode : null);
+  const terminalNode = createInteractiveDomNode("div");
+  terminalNode.closest = (sel: string) => (sel.includes(".xterm") ? terminalNode : null);
+
+  // 1. Default Option+R works anywhere including composer textarea (even with macOS '®' key)
+  assert.equal(
+    isInlineRenameKeyboardEvent(
+      mkKey({ key: "®", code: "KeyR", altKey: true, target: composerTextarea }),
+      defaultPrefs,
+      macWin,
+    ),
+    true,
+    "Option+R (producing ® on macOS) triggers inline rename even while composer textarea is focused",
+  );
+  assert.equal(
+    isInlineRenameKeyboardEvent(
+      mkKey({ key: "r", altKey: true, target: null }),
+      defaultPrefs,
+      macWin,
+    ),
+    true,
+  );
+
+  // 2. Old conflicting Cmd+Shift+E is NOT active under default preset (preserves Paseo native Files tab)
+  assert.equal(
+    isInlineRenameKeyboardEvent(
+      mkKey({ key: "e", code: "KeyE", metaKey: true, shiftKey: true, target: null }),
+      defaultPrefs,
+      macWin,
+    ),
+    false,
+    "Default alt_r must not steal Paseo native Cmd+Shift+E (Files tab)",
+  );
+
+  // 3. F2 still works outside editable inputs, and is blocked inside composer textarea
+  assert.equal(
+    isInlineRenameKeyboardEvent(mkKey({ key: "F2", code: "F2", target: null }), defaultPrefs, macWin),
+    true,
+  );
+  assert.equal(
+    isInlineRenameKeyboardEvent(
+      mkKey({ key: "F2", code: "F2", target: composerTextarea }),
+      defaultPrefs,
+      macWin,
+    ),
+    false,
+  );
+
+  // 4. Guards: single-line <input>, code editor, terminal, IME composing
+  assert.equal(
+    isInlineRenameKeyboardEvent(
+      mkKey({ key: "®", code: "KeyR", altKey: true, target: singleLineInput }),
+      defaultPrefs,
+      macWin,
+    ),
+    false,
+  );
+  assert.equal(
+    isInlineRenameKeyboardEvent(
+      mkKey({ key: "®", code: "KeyR", altKey: true, target: editorNode }),
+      defaultPrefs,
+      macWin,
+    ),
+    false,
+  );
+  assert.equal(
+    isInlineRenameKeyboardEvent(
+      mkKey({ key: "®", code: "KeyR", altKey: true, target: terminalNode }),
+      defaultPrefs,
+      macWin,
+    ),
+    false,
+  );
+  assert.equal(
+    isInlineRenameKeyboardEvent(
+      mkKey({ key: "r", code: "KeyR", altKey: true, isComposing: true }),
+      defaultPrefs,
+      macWin,
+    ),
+    false,
+  );
+
+  // 5. Preset switching: cmd_ctrl_r, f2_only, custom, and F2 disable
+  const cmdCtrlPrefs = { ...defaultPrefs, inlineRenameShortcutPreset: "cmd_ctrl_r" as const };
+  assert.equal(formatInlineRenameShortcutBadge(cmdCtrlPrefs, macWin), "⌃⌘R");
+  assert.equal(
+    isInlineRenameKeyboardEvent(
+      mkKey({ key: "r", code: "KeyR", metaKey: true, ctrlKey: true, target: composerTextarea }),
+      cmdCtrlPrefs,
+      macWin,
+    ),
+    true,
+  );
+  assert.equal(
+    isInlineRenameKeyboardEvent(
+      mkKey({ key: "®", code: "KeyR", altKey: true, target: composerTextarea }),
+      cmdCtrlPrefs,
+      macWin,
+    ),
+    false,
+  );
+
+  const f2OnlyNoF2 = {
+    ...defaultPrefs,
+    inlineRenameShortcutPreset: "f2_only" as const,
+    inlineRenameKeepF2: false,
+  };
+  assert.equal(formatInlineRenameShortcutBadge(f2OnlyNoF2, macWin), "");
+  assert.equal(isInlineRenameKeyboardEvent(mkKey({ key: "F2", code: "F2" }), f2OnlyNoF2, macWin), false);
+
+  const customPrefs = {
+    ...defaultPrefs,
+    inlineRenameShortcutPreset: "custom" as const,
+    inlineRenameCustomShortcut: "Mod+Alt+N",
+  };
+  assert.equal(formatInlineRenameShortcutBadge(customPrefs, macWin), "⌥⌘N");
+  assert.equal(
+    isInlineRenameKeyboardEvent(
+      mkKey({ key: "n", code: "KeyN", metaKey: true, altKey: true }),
+      customPrefs,
+      macWin,
+    ),
+    true,
+  );
+});
+
+test("63. Cadence readable sidebar & header titles replace raw [ag-standby slug=...] without mutating React text nodes", () => {
+  // 1. Pure formatter unit checks
+  assert.equal(
+    formatCadenceDisplayTitle(
+      "[ag-standby slug=siteground-quota-sentinel sha=7524cd89eda3]",
+      "AG · SiteGround Hosting Quota Sentinel & Thread Intake Triage",
+      "siteground-quota-sentinel",
+    ),
+    "SiteGround Hosting Quota Sentinel & Thread Intake Triage",
+  );
+  assert.equal(
+    formatCadenceDisplayTitle(
+      "[ag-standby slug=daily-meta-cadence sha=8bc30d71e9b8]",
+      "AG · 日常元节奏生态巡检、新节奏提议与防腐化哨兵",
+      "daily-meta-cadence",
+    ),
+    "日常元节奏生态巡检、新节奏提议与防腐化哨兵",
+  );
+  assert.equal(
+    formatCadenceDisplayTitle(
+      "[ag-standby slug=beeper-video-ideas-curator sha=252ebec48f46",
+      "6af15a05",
+      "beeper-video-ideas-curator",
+    ),
+    "beeper-video-ideas-curator",
+    "Must ignore bare 8-hex schedule IDs and fall back to readable standby slug",
+  );
+  assert.equal(
+    formatCadenceDisplayTitle(
+      "Run webhook hub sentinel cadence check",
+      "AG · Antigravity Webhook Hub — Sentinel",
+      "webhook-hub-sentinel",
+    ),
+    null,
+    "Must never rewrite non-[ag-standby] or human-chosen titles",
+  );
+  assert.equal(
+    formatCadenceDisplayTitle(
+      "[pin] Fix login race condition",
+      "AG · Something",
+      "something",
+    ),
+    null,
+  );
+
+  // 2. DOM decoration check: React-safe sibling display span, untouched raw textContent, idempotent pass 2, auto-clear on rename
+  const makeNode = (tag: string, attrs: Record<string, string> = {}) => {
+    const map = new Map<string, string>(Object.entries(attrs));
+    let rawText = "";
+    const childrenList: any[] = [];
+    const node: any = {
+      id: attrs.id,
+      tagName: tag.toUpperCase(),
+      style: {} as Record<string, string>,
+      parentElement: null as any,
+      get children() {
+        return childrenList;
+      },
+      get nextElementSibling() {
+        if (!node.parentElement) return null;
+        const sibs = node.parentElement.children;
+        const idx = sibs.indexOf(node);
+        return idx >= 0 ? sibs[idx + 1] ?? null : null;
+      },
+      get textContent(): string {
+        return childrenList.length > 0
+          ? childrenList.map((c) => c.textContent ?? "").join("")
+          : rawText;
+      },
+      set textContent(v: string) {
+        rawText = v;
+        childrenList.length = 0;
+      },
+      get title() {
+        return map.get("title") ?? "";
+      },
+      set title(v: string) {
+        map.set("title", v);
+      },
+      getAttribute: (k: string) => (k === "id" ? node.id ?? null : map.get(k) ?? null),
+      setAttribute: (k: string, v: string) => {
+        if (k === "id") node.id = v;
+        map.set(k, v);
+      },
+      removeAttribute: (k: string) => {
+        if (k === "id") node.id = undefined;
+        map.delete(k);
+      },
+      hasAttribute: (k: string) => (k === "id" ? Boolean(node.id) : map.has(k)),
+      appendChild: (c: any) => {
+        c.parentElement = node;
+        childrenList.push(c);
+      },
+      insertBefore: (newChild: any, refChild: any) => {
+        newChild.parentElement = node;
+        const idx = refChild ? childrenList.indexOf(refChild) : -1;
+        if (idx >= 0) childrenList.splice(idx, 0, newChild);
+        else childrenList.push(newChild);
+      },
+      remove: () => {
+        if (!node.parentElement) return;
+        const sibs = node.parentElement.children;
+        const idx = sibs.indexOf(node);
+        if (idx >= 0) sibs.splice(idx, 1);
+        node.parentElement = null;
+      },
+      addEventListener: () => {},
+      closest: () => null,
+      querySelector: (sel: string) => node.querySelectorAll(sel)[0] ?? null,
+      querySelectorAll: (sel: string) => {
+        const out: any[] = [];
+        const matchExact = /^\[data-testid="([^"]+)"\]$/.exec(sel);
+        const matchPrefix = /^\[data-testid\^="([^"]+)"\]$/.exec(sel);
+        const walk = (cur: any) => {
+          for (const ch of cur.children) {
+            const tid = ch.getAttribute("data-testid") ?? "";
+            if (
+              (matchExact && tid === matchExact[1]) ||
+              (matchPrefix && tid.startsWith(matchPrefix[1]))
+            ) {
+              out.push(ch);
+            }
+            walk(ch);
+          }
+        };
+        walk(node);
+        return out;
+      },
+    };
+    return node;
+  };
+
+  const row = makeNode("div", {
+    "data-testid": "sidebar-workspace-row-local:wks_standby_ui",
+    role: "button",
+    "aria-selected": "true",
+  });
+  const titleRow = makeNode("div");
+  const rawTitleEl = makeNode("div", {
+    "data-testid": "sidebar-workspace-title-local:wks_standby_ui",
+  });
+  rawTitleEl.textContent = "[ag-standby slug=daily-meta-cadence sha=8bc30d71e9b8]";
+  const trailingDiff = makeNode("span");
+  trailingDiff.textContent = "+120.7k -12.3k";
+  titleRow.appendChild(rawTitleEl);
+  titleRow.appendChild(trailingDiff);
+  row.appendChild(titleRow);
+
+  const headerWrap = makeNode("div");
+  const headerTitleEl = makeNode("div", { "data-testid": "workspace-header-title" });
+  headerTitleEl.textContent = "[ag-standby slug=daily-meta-cadence sha=8bc30d71e9b8]";
+  headerTitleEl.style.display = "block";
+  headerWrap.appendChild(headerTitleEl);
+
+  const doc = {
+    body: makeNode("body"),
+    createElement: (tag: string) => makeNode(tag),
+    getElementById: () => null,
+    querySelector: (sel: string) => {
+      if (sel.includes("workspace-header-title")) return headerTitleEl;
+      if (sel.includes('aria-selected="true"')) return row;
+      return null;
+    },
+    querySelectorAll: (sel: string) => {
+      if (sel.includes("sidebar-workspace-row-")) return [row];
+      if (sel === '[data-testid="workspace-header-title"]') return [headerTitleEl];
+      return [];
+    },
+  };
+
+  const sched = {
+    id: "b7d73d00",
+    name: "AG · 日常元节奏生态巡检、新节奏提议与防腐化哨兵",
+    standbySlug: "daily-meta-cadence",
+    status: "active",
+    lastRunStatus: "running",
+    runningRuns: 1,
+    totalRuns: 3,
+    runs: [],
+  } as unknown as ScheduleRunsSummary;
+
+  const opts = {
+    schedulesById: new Map([["b7d73d00", sched]]),
+    totals: { totalSchedules: 1, schedulesWithRuns: 1, totalRuns: 3 },
+    isZh: true,
+    nowMs: Date.parse("2026-11-23T03:07:00.000Z"),
+    onOpenDrawer: () => {},
+    findCadenceForWorkspace: () => sched,
+  };
+
+  const pass1 = decorateSchedulesDomOnDocument(doc as unknown as MinimalScheduleDomDocument, opts);
+  assert.ok(pass1.domWrites > 0);
+  assert.equal(pass1.cadenceBadgeCount, 1);
+  assert.equal(pass1.rewrittenStandbyTitleCount, 2, "Must rewrite both sidebar row and header standby markers");
+
+  // React text node stays untouched; hidden via attribute; sibling carries clean title before trailingDiff
+  assert.equal(rawTitleEl.textContent, "[ag-standby slug=daily-meta-cadence sha=8bc30d71e9b8]");
+  assert.equal(rawTitleEl.getAttribute("data-finder-cadence-raw-title"), "1");
+  const cleanRowSpan = row.querySelector('[data-testid="sidebar-workspace-cadence-title-wks_standby_ui"]');
+  assert.ok(cleanRowSpan, "Sidebar clean cadence title span must be mounted");
+  assert.equal(cleanRowSpan.textContent, "日常元节奏生态巡检、新节奏提议与防腐化哨兵");
+  assert.equal(
+    titleRow.children.indexOf(cleanRowSpan) < titleRow.children.indexOf(trailingDiff),
+    true,
+    "Clean title span must sit before trailing diff stats",
+  );
+  assert.equal(
+    findSidebarRowTitleElement(row as unknown as MinimalElement, "local:wks_standby_ui"),
+    rawTitleEl,
+    "findSidebarRowTitleElement must keep resolving the original React title node",
+  );
+  assert.equal(
+    isSelfInjectedMutationBatch([{ target: cleanRowSpan, addedNodes: [cleanRowSpan], removedNodes: [] }]),
+    true,
+    "MutationObserver must ignore mutations on injected clean title span",
+  );
+
+  const cleanHeaderSpan = headerWrap.querySelector('[data-testid="workspace-header-cadence-title-b7d73d00"]');
+  assert.ok(cleanHeaderSpan, "Header clean cadence title span must be mounted");
+  assert.equal(cleanHeaderSpan.textContent, "日常元节奏生态巡检、新节奏提议与防腐化哨兵");
+  assert.equal(headerTitleEl.getAttribute("data-finder-cadence-raw-title"), "1");
+
+  // Pass 2 must be strictly idempotent (0 DOM writes)
+  const pass2 = decorateSchedulesDomOnDocument(doc as unknown as MinimalScheduleDomDocument, opts);
+  assert.equal(pass2.domWrites, 0, "Pass 2 must be strictly idempotent with 0 DOM writes");
+
+  // Regression: even when CSS hides raw headerTitleEl (getBoundingClientRect -> 0x0) via data-finder-cadence-raw-title="1",
+  // findVisibleHeaderTitleElement must still recognize it via the visible sibling span and hydrate schedule name upgrades
+  headerTitleEl.getBoundingClientRect = () => ({ width: 0, height: 0 });
+  cleanHeaderSpan.getBoundingClientRect = () => ({ width: 220, height: 20 });
+  assert.equal(
+    isHeaderElementVisible(headerTitleEl),
+    true,
+    "Header raw title hidden by cadence display swap must remain visible via its sibling span",
+  );
+  const hydratedSched = {
+    ...sched,
+    name: "AG · 日常元节奏生态巡检（已刷新名称）",
+  } as unknown as ScheduleRunsSummary;
+  const passHydrate = decorateSchedulesDomOnDocument(doc as unknown as MinimalScheduleDomDocument, {
+    ...opts,
+    schedulesById: new Map([["b7d73d00", hydratedSched]]),
+    findCadenceForWorkspace: () => hydratedSched,
+  });
+  assert.ok(passHydrate.domWrites > 0);
+  assert.equal(
+    cleanHeaderSpan.textContent,
+    "日常元节奏生态巡检（已刷新名称）",
+    "Hydrated schedule name must upgrade header clean title even while raw titleEl is display:none",
+  );
+
+  // Offscreen kept-alive ancestor (display:none on parent) must still be treated as invisible
+  headerWrap.style.display = "none";
+  assert.equal(isHeaderElementVisible(headerTitleEl), false);
+  headerWrap.style.display = "flex";
+
+  // Renaming the workspace to a custom human title must automatically unhide original & remove injected span
+  rawTitleEl.textContent = "Custom renamed cadence thread";
+  headerTitleEl.textContent = "Custom renamed cadence thread";
+  const passRename = decorateSchedulesDomOnDocument(doc as unknown as MinimalScheduleDomDocument, opts);
+  assert.ok(passRename.domWrites > 0);
+  assert.equal(passRename.rewrittenStandbyTitleCount, 0);
+  assert.equal(rawTitleEl.getAttribute("data-finder-cadence-raw-title"), null);
+  assert.equal(row.querySelector('[data-testid="sidebar-workspace-cadence-title-wks_standby_ui"]'), null);
+  assert.equal(headerTitleEl.getAttribute("data-finder-cadence-raw-title"), null);
+  assert.equal(headerWrap.querySelector('[data-testid="workspace-header-cadence-title-b7d73d00"]'), null);
 });
 
 

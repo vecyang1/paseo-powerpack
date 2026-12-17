@@ -1,0 +1,12 @@
+id: ts-no-pin-prefix-closure-queue
+language: typescript
+severity: error
+files:
+  - "client/pin-prefix-web.ts"
+message: "Never push closures into `pendingOps` inside `reconcilePinTitlePrefixes`. Hermes `eval()` lacks ES6 per-iteration `for (const/let)` scoping and aliases every queued closure to the last workspace in the loop. Queue immutable `PinPrefixPendingOp` data records and execute via `executePinPrefixPendingOp`."
+rule:
+  any:
+    - pattern: pendingOps.push(async () => { $$$ })
+    - pattern: pendingOps.push(() => { $$$ })
+    - pattern: pendingOps.push(async function ($$$) { $$$ })
+    - pattern: pendingOps.push(function ($$$) { $$$ })

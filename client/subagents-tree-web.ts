@@ -10,9 +10,66 @@ import {
   openFileTargetRpc,
 } from "../shared/contracts";
 import {
-  handleSwarmSidecarExternalUrl,
-  requestOpenSwarmWorkspacePanel,
-} from "./swarm-workflow-web";
+  createVisibilityAwareInterval,
+  recordFlap,
+  subscribeDomMutations,
+  type VisibilityAwareIntervalHandle,
+} from "./dom-observer-bus";
+import {
+  LEGACY_CALLOUT_OPEN_ROOT_TESTID,
+  LEGACY_COMPOSER_BAR_TESTID,
+  LEGACY_INLINE_CHIP_TESTID,
+  LEGACY_LEFT_SIDEBAR_BLOCK_TESTID,
+  LEGACY_NATIVE_PILL_DONE_DOT_TESTID,
+  LEGACY_SUPPRESSED_TRACK_ATTR,
+  SUBAGENTS_BYPASS_INTERCEPT_ATTR,
+  SUBAGENTS_CALLOUT_OPEN_ROOT_TESTID,
+  SUBAGENTS_CALLOUT_PARENT_AGENT_ATTR,
+  SUBAGENTS_CALLOUT_PARENT_CID_ATTR,
+  SUBAGENTS_CALLOUT_WORKSPACE_ATTR,
+  SUBAGENTS_COMPOSER_ARCHIVE_BTN_TESTID,
+  SUBAGENTS_COMPOSER_BAR_FLAP_SURFACE,
+  SUBAGENTS_COMPOSER_BAR_TESTID,
+  SUBAGENTS_COMPOSER_BOARD_BTN_TESTID,
+  SUBAGENTS_COMPOSER_LINEAGE_ROW_TESTID,
+  SUBAGENTS_COMPOSER_NODE_CRUMB_PREFIX,
+  SUBAGENTS_COMPOSER_PILLS_ROW_TESTID,
+  SUBAGENTS_COMPOSER_PILL_MODEL_TESTID,
+  SUBAGENTS_COMPOSER_PILL_MORE_TESTID,
+  SUBAGENTS_COMPOSER_PILL_PREFIX,
+  SUBAGENTS_COMPOSER_RESTORE_BTN_TESTID,
+  SUBAGENTS_COMPOSER_ROOT_CRUMB_TESTID,
+  SUBAGENTS_COMPOSER_SIDEBAR_BTN_TESTID,
+  SUBAGENTS_COMPOSER_STEP_UP_TESTID,
+  SUBAGENTS_FLAP_MODULE,
+  SUBAGENTS_FOREIGN_REMOVE_DETAIL,
+  SUBAGENTS_INLINE_CHIP_TESTID,
+  SUBAGENTS_INLINE_CID_ATTR,
+  SUBAGENTS_INLINE_KIND_ATTR,
+  SUBAGENTS_INLINE_NESTED_CHIP_PREFIX,
+  SUBAGENTS_LEFT_SIDEBAR_BLOCK_TESTID,
+  SUBAGENTS_LEFT_SIDEBAR_BOARD_BTN_TESTID,
+  SUBAGENTS_LEFT_SIDEBAR_FLAP_SURFACE,
+  SUBAGENTS_LEFT_SIDEBAR_HEADER_DOT_TESTID,
+  SUBAGENTS_LEFT_SIDEBAR_ITEM_TESTID_PREFIX,
+  SUBAGENTS_LEFT_SIDEBAR_LESS_TESTID,
+  SUBAGENTS_LEFT_SIDEBAR_MORE_TESTID,
+  SUBAGENTS_LEFT_SIDEBAR_ROOT_TESTID,
+  SUBAGENTS_LEFT_SIDEBAR_TOGGLE_TESTID,
+  SUBAGENTS_LEFT_SIDEBAR_WS_ATTR,
+  SUBAGENTS_NATIVE_PILL_DONE_DOT_TESTID,
+  SUBAGENTS_NATIVE_TRACK_SUPPRESS_ATTR,
+  SUBAGENTS_TREE_COEXISTENCE_STYLE_ID,
+  SUBAGENTS_UPGRADE_ORPHAN_ATTR,
+  buildSubagentsCoexistenceCss,
+  isLeftSidebarBlockAcceptableAfterRow,
+  isStoppedPreWave5ComposerBar,
+  isStoppedPreWave5LeftSidebarBlock,
+} from "../shared/subagents-tree-dom";
+import {
+  mountPluginModalPopover,
+  unmountPluginModalPopover,
+} from "./dom-overlay-guard";
 import { isChineseLocale } from "./i18n";
 import {
   buildProviderSubagentTabTestId,
@@ -23,6 +80,7 @@ import {
   openWorkspaceTargetTabViaStore,
   parseProviderSubagentTabTestId,
   queryFirstVisible,
+  registerExternalConversationDrawerOpener,
   resolveSessionReference,
 } from "./session-lineage-web";
 import {
@@ -30,7 +88,86 @@ import {
   formatFullLocalFinishedTooltip,
 } from "./session-time-web";
 import { syncPaseoThemeCssVariables } from "./theme-web";
+import {
+  SWARM_WORKFLOW_STATE_EVENT,
+  handleSwarmSidecarExternalUrl,
+  readSwarmSidebarPrefs,
+  requestOpenSwarmWorkspacePanel,
+  resetSwarmSidebarPrefs,
+  syncSwarmWorkflowPrefs,
+} from "./swarm-workflow-web";
+import {
+  DEFAULT_SWARM_SIDEBAR_PREFS,
+  type SidebarDotKind,
+  type SwarmSidebarPrefs,
+  planSidebarTreePresentation,
+} from "../shared/swarm-sidebar-state";
+import {
+  compareSessionBrands,
+  resolveModelBrandStatusPip,
+  shouldShowModelBadge,
+} from "../shared/model-brand-icons";
+import {
+  reconcileDismissedChildren,
+  type DismissedChildEntry,
+} from "../shared/sidebar-child-sessions";
+import {
+  SIDEBAR_CHILD_SESSIONS_EVENT,
+  createCompactModelTagElement,
+  createModelBrandIconElement,
+  readSubsessionModelBadgeMode,
+  readSubsessionModelIconMode,
+} from "./model-brand-icon-web";
+import {
+  DISMISSED_CHILDREN_CHANGED_EVENT,
+  SIDEBAR_TREE_CONNECTOR_X_PX,
+  SIDEBAR_TREE_INDENT_PX,
+  appendTreeConnectors,
+  bindAccessibleRowActivation,
+  createChildRowClearButton,
+  createClearedRestoreRow,
+  dismissChildren,
+  ensureSidebarTreePrimitivesStyle,
+  pickSidebarTreeThemePalette,
+  purgeLegacyArchivedSubagentIds,
+  readDismissedChildrenState,
+  restoreDismissedChildrenInStore,
+  writeDismissedChildrenState,
+} from "./sidebar-tree-primitives-web";
 import { focusWorkspaceInApp } from "./web";
+
+export interface SubagentsSidebarClientStatus {
+  prefs: SwarmSidebarPrefs;
+  trackedWorkspaces: number;
+  visibleCount: number;
+  activeSwarms: number;
+  standbySwarms: number;
+  hiddenInactiveFinished: number;
+  foldedWorkers: number;
+  hiddenMonitors: number;
+  clearedCount: number;
+  renderedAt: string | null;
+}
+
+const sidebarClientStats: SubagentsSidebarClientStatus = {
+  prefs: { ...DEFAULT_SWARM_SIDEBAR_PREFS },
+  trackedWorkspaces: 0,
+  visibleCount: 0,
+  activeSwarms: 0,
+  standbySwarms: 0,
+  hiddenInactiveFinished: 0,
+  foldedWorkers: 0,
+  hiddenMonitors: 0,
+  clearedCount: 0,
+  renderedAt: null,
+};
+
+export function getSubagentsSidebarClientStatus(): SubagentsSidebarClientStatus {
+  return {
+    ...sidebarClientStats,
+    prefs: readSwarmSidebarPrefs(),
+  };
+}
 
 export interface SubagentsTreeWebClient {
   call<TDef extends typeof manageSubagentsRpc | typeof openFileTargetRpc>(
@@ -103,14 +240,33 @@ export function markSubagentsArchivedForAgent(
   const key = String(agentId ?? "").trim();
   if (!key || !Array.isArray(subagentIds) || subagentIds.length === 0) return;
   const w = win ?? (typeof window !== "undefined" ? window : null);
+  const nowMs = Date.now();
+  const normalizedIds: string[] = [];
+  const seen = new Set<string>();
+  for (const id of subagentIds) {
+    const norm = normalizeSubagentArchiveId(id);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      normalizedIds.push(norm);
+    }
+  }
+  if (normalizedIds.length === 0) return;
+  // Sync into unified soft-clear store so native hideFromTrack callbacks never drift from the store (N1).
+  dismissChildren(
+    w,
+    normalizedIds.map((id) => ({
+      id,
+      parentWorkspaceId: "",
+      kind: "internal-subagent" as const,
+      clearedAtMs: nowMs,
+      lastActivityAtClearMs: nowMs,
+    })),
+  );
   try {
     const raw = w?.localStorage?.getItem(ARCHIVED_SUBAGENTS_STORAGE_KEY);
     const parsed: Record<string, string[]> = raw ? JSON.parse(raw) : {};
     const existing = new Set<string>(Array.isArray(parsed[key]) ? parsed[key] : []);
-    for (const id of subagentIds) {
-      const norm = normalizeSubagentArchiveId(id);
-      if (norm) existing.add(norm);
-    }
+    for (const norm of normalizedIds) existing.add(norm);
     const merged = Array.from(existing);
     parsed[key] = merged;
     parsed[key.slice(0, 8)] = merged;
@@ -125,15 +281,23 @@ export function isAllSubagentsArchivedForTree(
   win?: Window | null,
 ): boolean {
   if (!tree || tree.flatSubagents.length === 0) return false;
-  if (tree.subagentSummary.running > 0) return false;
+  if (tree.subagentSummary.running > 0 || tree.swarmMeta?.inProgress) return false;
   if (tree.archived) return true;
-  const archivedSet = readArchivedSubagentIds(tree.agentId, win);
-  if (archivedSet.size === 0) return false;
+  const dismissedState = readDismissedChildrenState(win);
+  if (
+    (tree.agentId && Boolean(dismissedState.entries[tree.agentId])) ||
+    (tree.rootConversationId && Boolean(dismissedState.entries[tree.rootConversationId]))
+  ) {
+    return true;
+  }
   const l1Subs = tree.flatSubagents.filter((s) => s.depth === 1);
   const checkTargets = l1Subs.length > 0 ? l1Subs : tree.flatSubagents;
-  return checkTargets.every((s) =>
-    archivedSet.has(normalizeSubagentArchiveId(s.conversationId)),
-  );
+  return checkTargets.every((s) => {
+    const norm = normalizeSubagentArchiveId(s.conversationId);
+    return Boolean(
+      (norm && dismissedState.entries[norm]) || dismissedState.entries[s.conversationId],
+    );
+  });
 }
 
 export function patchPaseoSubagentTrackModules(
@@ -339,7 +503,7 @@ export function patchPaseoSubagentTrackModules(
           const cid = convMatch[1];
           onConversationUrlCallback?.(cid, rawUrl);
           const refNode = resolveSessionReference(cid);
-          if (refNode && typeof document !== "undefined") {
+          if (refNode && !refNode.externalSource && refNode.workspaceId && typeof document !== "undefined") {
             navigateToLineageNode(refNode, document, w);
             return;
           }
@@ -518,6 +682,10 @@ export function decorateConversationLinksAndSubagentMentionsInDom(
         : `Click to open linked conversation (${effectiveCid.slice(0, 8)})`;
     }
 
+    if (!matchedSub && aEl.hasAttribute("data-vec-session-pill")) {
+      continue;
+    }
+
     if (!aEl.querySelector('[data-testid="paseo-finder-conv-link-badge"]')) {
       const arrowSpan = d.createElement("span");
       arrowSpan.setAttribute("data-testid", "paseo-finder-conv-link-badge");
@@ -611,9 +779,9 @@ export function triggerSubagentsTreeDrawer(opts?: {
   externalOpenDrawerFn?.(opts);
 }
 
-export function extractCurrentRouteAgentId(pathname?: string | null): string | null {
+export function extractCurrentRouteAgentId(pathname: string | null | undefined): string | null {
   const raw = (pathname ?? "").trim();
-  const m = raw.match(/\/ag\/([A-Za-z0-9-]{8,})/);
+  const m = raw.match(/\/(?:ag|agent)\/([A-Za-z0-9-]{8,})/);
   return m ? m[1] : null;
 }
 
@@ -972,11 +1140,11 @@ export function openOrFocusSubagentOrRootTabInApp(
         '[data-testid="parent-agent-callout-open"]',
       );
       if (calloutOpenBtn) {
-        calloutOpenBtn.setAttribute("data-vec-bypass-intercept", "1");
+        calloutOpenBtn.setAttribute(SUBAGENTS_BYPASS_INTERCEPT_ATTR, "1");
         try {
           calloutOpenBtn.click();
         } finally {
-          calloutOpenBtn.removeAttribute("data-vec-bypass-intercept");
+          calloutOpenBtn.removeAttribute(SUBAGENTS_BYPASS_INTERCEPT_ATTR);
         }
         return true;
       }
@@ -1057,14 +1225,167 @@ export function installDesktopSubagentsTreeEnhancer(
   >();
   const workspaceTreesByWsId = new Map<string, SubagentAgentTree>();
   const collapsedByWorkspaceId = new Map<string, boolean>();
+  const showFoldedByWorkspaceId = new Map<string, boolean>();
+  const mountedLeftBlocksByWs = new Map<string, { node: HTMLElement; rowEl: HTMLElement }>();
+  let mountedComposerBarRef: { el: HTMLElement; hostParent: HTMLElement } | null = null;
+  let hasMountedInlineChips = false;
+  // E15 (G1): Per-node upgrade orphan fingerprints so only actual pre-Wave-5 (`51dd19be`)
+  // orphans found at upgrade time stay hidden, and any React-reused element clears its mark.
+  const upgradeOrphanFingerprints = new WeakMap<HTMLElement, string>();
+  const UPGRADE_ORPHAN_TESTIDS = new Set<string>([
+    LEGACY_INLINE_CHIP_TESTID,
+    LEGACY_CALLOUT_OPEN_ROOT_TESTID,
+    LEGACY_NATIVE_PILL_DONE_DOT_TESTID,
+  ]);
+  const computeUpgradeOrphanFingerprint = (el: HTMLElement): string => {
+    const testId = el.getAttribute("data-testid") ?? "";
+    const cid = el.getAttribute("data-paseo-finder-subagent-cid") ?? "";
+    const text = (el.textContent ?? "").trim();
+    const title = el.getAttribute("title") ?? "";
+    return `${testId}|${cid}|${text}|${title}`;
+  };
+  const markUpgradeOrphanNode = (el: HTMLElement): void => {
+    upgradeOrphanFingerprints.set(el, computeUpgradeOrphanFingerprint(el));
+    if (el.getAttribute(SUBAGENTS_UPGRADE_ORPHAN_ATTR) !== "1") {
+      el.setAttribute(SUBAGENTS_UPGRADE_ORPHAN_ATTR, "1");
+    }
+  };
+  const reconcileUpgradeOrphanMarks = (): {
+    hasMarkedInlineChips: boolean;
+    hasMarkedCalloutOpenRoot: boolean;
+    hasMarkedNativeDoneDot: boolean;
+  } => {
+    let hasMarkedInlineChips = false;
+    let hasMarkedCalloutOpenRoot = false;
+    let hasMarkedNativeDoneDot = false;
+    for (const el of Array.from(
+      document.querySelectorAll<HTMLElement>(`[${SUBAGENTS_UPGRADE_ORPHAN_ATTR}]`),
+    )) {
+      const testId = el.getAttribute("data-testid") ?? "";
+      const expectedFp = upgradeOrphanFingerprints.get(el);
+      if (
+        !expectedFp ||
+        !UPGRADE_ORPHAN_TESTIDS.has(testId) ||
+        computeUpgradeOrphanFingerprint(el) !== expectedFp
+      ) {
+        el.removeAttribute(SUBAGENTS_UPGRADE_ORPHAN_ATTR);
+        upgradeOrphanFingerprints.delete(el);
+        continue;
+      }
+      if (testId === LEGACY_INLINE_CHIP_TESTID) hasMarkedInlineChips = true;
+      else if (testId === LEGACY_CALLOUT_OPEN_ROOT_TESTID) hasMarkedCalloutOpenRoot = true;
+      else if (testId === LEGACY_NATIVE_PILL_DONE_DOT_TESTID) hasMarkedNativeDoneDot = true;
+    }
+    return { hasMarkedInlineChips, hasMarkedCalloutOpenRoot, hasMarkedNativeDoneDot };
+  };
   let batchPrefetchInFlight: Promise<void> | null = null;
   let lastBatchPrefetchMs = 0;
   let lastScopeKey: string | null = null;
   let activeDrawerOverlayEl: HTMLElement | null = null;
   let activeDrawerRefreshFn: (() => Promise<void>) | null = null;
   let activeDrawerSelectSessionFn: ((cid: string) => void) | null = null;
-  let pollIntervalId: ReturnType<typeof setInterval> | null = null;
+  let pollIntervalId: VisibilityAwareIntervalHandle | null = null;
   let rafId: number | null = null;
+  let initialSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  let initialPrefetchTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
+  // E3: Maintain CSS-only deduplication stylesheet (never mutates or removes 900c50c nodes).
+  const syncCoexistenceStyle = () => {
+    if (!document?.head) return;
+    const mountedWsIds: string[] = [];
+    for (const [wsKey, entry] of mountedLeftBlocksByWs.entries()) {
+      if (entry.node.isConnected !== false) {
+        mountedWsIds.push(wsKey);
+      }
+    }
+    const hasSuppressedNativeTrack = Boolean(
+      document.querySelector(`[${SUBAGENTS_NATIVE_TRACK_SUPPRESS_ATTR}="1"]`),
+    );
+    const hasMountedNativeDoneDot = Boolean(
+      document.querySelector(`[data-testid="${SUBAGENTS_NATIVE_PILL_DONE_DOT_TESTID}"]`),
+    );
+    const hasMountedCalloutOpenRoot = Boolean(
+      document.querySelector(`[data-testid="${SUBAGENTS_CALLOUT_OPEN_ROOT_TESTID}"]`),
+    );
+    const {
+      hasMarkedInlineChips,
+      hasMarkedCalloutOpenRoot,
+      hasMarkedNativeDoneDot,
+    } = reconcileUpgradeOrphanMarks();
+    const css = buildSubagentsCoexistenceCss({
+      mountedLeftSidebarWorkspaceIds: mountedWsIds,
+      hasMountedComposerBar: Boolean(mountedComposerBarRef && mountedComposerBarRef.el.isConnected !== false),
+      hasSuppressedNativeTrack,
+      hasMountedInlineChips,
+      hasMountedNativeDoneDot,
+      hasMountedCalloutOpenRoot,
+      hasMarkedLegacyInlineChips: hasMarkedInlineChips,
+      hasMarkedLegacyCalloutOpenRoot: hasMarkedCalloutOpenRoot,
+      hasMarkedLegacyNativeDoneDot: hasMarkedNativeDoneDot,
+    });
+    let styleEl = document.getElementById(
+      SUBAGENTS_TREE_COEXISTENCE_STYLE_ID,
+    ) as HTMLStyleElement | null;
+    if (!css) {
+      styleEl?.remove();
+      return;
+    }
+    if (!styleEl) {
+      styleEl = document.createElement("style");
+      styleEl.id = SUBAGENTS_TREE_COEXISTENCE_STYLE_ID;
+      styleEl.setAttribute("data-paseo-finder-injected", "true");
+      document.head.appendChild(styleEl);
+    }
+    if (styleEl.textContent !== css) {
+      styleEl.textContent = css;
+    }
+  };
+
+  // E8: One-time upgrade-in-place sweep for blocks left behind by stopped build `51dd19be`.
+  // Strictly matches `51dd19be`'s unique markers so live `900c50c` nodes are never touched.
+  const sweepStoppedPreWave5ArtifactsOnce = () => {
+    let removedPreWave5 = 0;
+    const legacyBlocks = Array.from(
+      document.querySelectorAll<HTMLElement>(`[data-testid="${LEGACY_LEFT_SIDEBAR_BLOCK_TESTID}"]`),
+    );
+    for (const el of legacyBlocks) {
+      if (isStoppedPreWave5LeftSidebarBlock(el)) {
+        el.remove();
+        removedPreWave5 += 1;
+      }
+    }
+    const legacyBars = Array.from(
+      document.querySelectorAll<HTMLElement>(`[data-testid="${LEGACY_COMPOSER_BAR_TESTID}"]`),
+    );
+    for (const el of legacyBars) {
+      if (isStoppedPreWave5ComposerBar(el)) {
+        el.remove();
+        removedPreWave5 += 1;
+      }
+    }
+    if (removedPreWave5 > 0) {
+      const staleSuppressed = Array.from(
+        document.querySelectorAll<HTMLElement>(`[${LEGACY_SUPPRESSED_TRACK_ATTR}="1"]`),
+      );
+      for (const el of staleSuppressed) {
+        el.removeAttribute(LEGACY_SUPPRESSED_TRACK_ATTR);
+        el.style.display = "";
+      }
+      // F7 + E15 (G1): Mark each orphaned 51dd19be node found at upgrade time with our own
+      // attribute so CSS hides ONLY those specific orphans — never nodes created later by a
+      // remote 900c50c copy on sessions where the new copy has no data.
+      for (const el of Array.from(
+        document.querySelectorAll<HTMLElement>(
+          `[data-testid="${LEGACY_INLINE_CHIP_TESTID}"], [data-testid="${LEGACY_CALLOUT_OPEN_ROOT_TESTID}"], [data-testid="${LEGACY_NATIVE_PILL_DONE_DOT_TESTID}"]`,
+        ),
+      )) {
+        markUpgradeOrphanNode(el);
+      }
+      syncCoexistenceStyle();
+    }
+  };
+  sweepStoppedPreWave5ArtifactsOnce();
   try {
     const savedMapRaw = window.localStorage?.getItem(LEFT_SIDEBAR_COLLAPSED_MAP_KEY);
     if (savedMapRaw) {
@@ -1091,18 +1412,6 @@ export function installDesktopSubagentsTreeEnhancer(
     } catch {
       // ignore
     }
-  };
-
-  const isWorkspaceSidebarTreeCollapsed = (
-    normWs: string,
-    tree?: SubagentAgentTree | null,
-  ): boolean => {
-    if (collapsedByWorkspaceId.has(normWs)) {
-      return collapsedByWorkspaceId.get(normWs)!;
-    }
-    // Smart default: auto-expand while subagents are running; auto-collapse once all subagents finish
-    const running = tree?.subagentSummary?.running ?? workspaceTreesByWsId.get(normWs)?.subagentSummary?.running ?? 0;
-    return running === 0;
   };
 
   const isZh = (): boolean => isChineseLocale(client.getLocale?.() ?? window.navigator?.language);
@@ -1132,14 +1441,94 @@ export function installDesktopSubagentsTreeEnhancer(
     return { scopeKey, agentId: agId, workspaceId: wsId };
   };
 
+  const mergeSubagentTreePreservingFullFields = (
+    prev: SubagentAgentTree | null | undefined,
+    next: SubagentAgentTree,
+  ): SubagentAgentTree => {
+    if (
+      !prev ||
+      prev.agentId !== next.agentId ||
+      prev.rootConversationId !== next.rootConversationId
+    ) {
+      return next;
+    }
+    const prevByCid = new Map<string, FlatSubagentNode>();
+    for (const s of prev.flatSubagents) {
+      prevByCid.set(s.conversationId, s);
+    }
+    // N1: start from the fresh response (`next` / `sub`), NEVER `{ ...prev, ...next }`,
+    // and only copy the whitelisted long fields that compact sidebar responses omit.
+    // Any status/swarm/activity field omitted by the server (swarmMeta, liveActivity,
+    // swarmMemberState, isSystemRoleWorker, nestedSubagentCount, etc.) is dropped.
+    const mergedSubagents: FlatSubagentNode[] = next.flatSubagents.map((sub) => {
+      const oldSub = prevByCid.get(sub.conversationId);
+      if (!oldSub) return sub;
+      const merged: FlatSubagentNode = { ...sub };
+      if (merged.promptPreview === undefined && oldSub.promptPreview !== undefined) {
+        merged.promptPreview = oldSub.promptPreview;
+      }
+      if (merged.transcriptPath === undefined && oldSub.transcriptPath !== undefined) {
+        merged.transcriptPath = oldSub.transcriptPath;
+      }
+      if (merged.toolCallId === undefined && oldSub.toolCallId !== undefined) {
+        merged.toolCallId = oldSub.toolCallId;
+      }
+      if (merged.stepIndex === undefined && oldSub.stepIndex !== undefined) {
+        merged.stepIndex = oldSub.stepIndex;
+      }
+      if (merged.lastToolName === undefined && oldSub.lastToolName !== undefined) {
+        merged.lastToolName = oldSub.lastToolName;
+      }
+      if (merged.lastMessagePreview === undefined && oldSub.lastMessagePreview !== undefined) {
+        merged.lastMessagePreview = oldSub.lastMessagePreview;
+      }
+      if (merged.timersAndTasks === undefined && oldSub.timersAndTasks !== undefined) {
+        merged.timersAndTasks = oldSub.timersAndTasks;
+      }
+      if (merged.timeline === undefined && oldSub.timeline !== undefined) {
+        merged.timeline = oldSub.timeline;
+      }
+      return merged;
+    });
+    const mergedTree: SubagentAgentTree = {
+      ...next,
+      flatSubagents: mergedSubagents,
+    };
+    if (mergedTree.cwd === undefined && prev.cwd !== undefined) {
+      mergedTree.cwd = prev.cwd;
+    }
+    if (
+      mergedTree.rootLastMessagePreview === undefined &&
+      prev.rootLastMessagePreview !== undefined
+    ) {
+      mergedTree.rootLastMessagePreview = prev.rootLastMessagePreview;
+    }
+    if (mergedTree.rootTimersAndTasks === undefined && prev.rootTimersAndTasks !== undefined) {
+      mergedTree.rootTimersAndTasks = prev.rootTimersAndTasks;
+    }
+    if (mergedTree.rootTimeline === undefined && prev.rootTimeline !== undefined) {
+      mergedTree.rootTimeline = prev.rootTimeline;
+    }
+    return mergedTree;
+  };
+
   const cacheTreeUnderAllKeys = (
     tree: SubagentAgentTree | null,
     requestedKey?: string | null,
     scope?: { scopeKey: string | null; agentId: string | null; workspaceId: string | null },
   ) => {
     const now = Date.now();
-    const validTree =
+    const rawValidTree =
       tree && tree.subagentSummary.total > 0 && tree.flatSubagents.length > 0 ? tree : null;
+    const rawNormWs = rawValidTree ? normalizeWorkspaceKey(rawValidTree.workspaceId) : null;
+    const prevTree = rawValidTree
+      ? (rawValidTree.agentId ? treeCacheByKey.get(`ag:${rawValidTree.agentId}`)?.tree : null) ??
+        (rawNormWs ? workspaceTreesByWsId.get(rawNormWs) ?? treeCacheByKey.get(`ws:${rawNormWs}`)?.tree : null) ??
+        (requestedKey ? treeCacheByKey.get(requestedKey)?.tree : null)
+      : null;
+    const validTree = rawValidTree
+      ? mergeSubagentTreePreservingFullFields(prevTree, rawValidTree)
+      : null;
     if (requestedKey) {
       treeCacheByKey.set(requestedKey, { tree: validTree, fetchedAtMs: now });
     }
@@ -1205,72 +1594,499 @@ export function installDesktopSubagentsTreeEnhancer(
     return null;
   };
 
-  const prefetchAllWorkspaceSubagentTrees = (force = false): Promise<void> => {
-    const now = Date.now();
-    if (!force && now - lastBatchPrefetchMs < 8_000) {
-      return batchPrefetchInFlight ?? Promise.resolve();
+  const SIDEBAR_PREFETCH_BATCH_LIMIT = 20;
+  const SIDEBAR_INCLUDE_WORKSPACES_MAX = 60;
+  const SIDEBAR_SCROLL_SETTLE_MS = 600;
+  const SIDEBAR_HOVER_DEFER_MAX_MS = 4_000;
+  const SIDEBAR_ROW_SET_CHANGE_DEBOUNCE_MS = 300;
+  const SIDEBAR_ROW_SET_CHANGE_MIN_GAP_MS = 5_000;
+  const PREFETCH_RETRY_DELAYS_MS = [3_000, 6_000, 12_000, 24_000, 48_000] as const;
+
+  const deferredSidebarTreesByWs = new Map<string, SubagentAgentTree>();
+  const consecutiveMissingCountByWs = new Map<string, number>();
+  // N2: deduplicate miss counting per workspace by server scan timestamp (`scannedAtMs`)
+  // so the same server-cached scan result never counts as two consecutive misses.
+  const lastMissScannedAtMsByWs = new Map<string, number>();
+  // L1: tracks whether a workspace's OWN scoped `fetchScopeTree` request last confirmed
+  // empty (`true`) vs found a tree (`false`). Only written by `fetchScopeTree` on a
+  // successful response (`ok !== false`); never overwritten by sidebar batch prefetches
+  // or failed/thrown own requests.
+  const ownScopeEmptyByWs = new Map<string, boolean>();
+  let lastQueriedSidebarRowIds = new Set<string>();
+  let lastAnsweredOrCheckedWsIds = new Set<string>();
+  let overflowBlockRotationCursor = 0;
+  let lastRowSetChangePrefetchMs = 0;
+  let hasCompletedInitialPrefetch = false;
+  let prefetchConsecutiveFailures = 0;
+  let pendingRowSetRequery = false;
+  let sidebarPointerHovering = false;
+  let sidebarLastScrollMs = 0;
+  let deferredBatchStartedAtMs = 0;
+  let sidebarInteractionContainer: HTMLElement | null = null;
+  let sidebarScrollContainer: HTMLElement | null = null;
+  let deferredSidebarFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  let prefetchRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let sidebarRowSetChangeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const isSidebarScrolling = (): boolean =>
+    sidebarLastScrollMs > 0 && Date.now() - sidebarLastScrollMs < SIDEBAR_SCROLL_SETTLE_MS;
+
+  const isSidebarPointerHovering = (): boolean => {
+    if (sidebarPointerHovering) return true;
+    try {
+      if (sidebarInteractionContainer?.matches?.(":hover")) return true;
+      if (sidebarScrollContainer?.matches?.(":hover")) return true;
+    } catch {
+      // Ignore minimal fake DOM implementations that do not support :hover in matches()
     }
-    if (force && now - lastBatchPrefetchMs < 8_000 && lastBatchPrefetchMs > 0) {
-      return batchPrefetchInFlight ?? Promise.resolve();
+    return false;
+  };
+
+  const isSidebarInteractionActive = (): boolean =>
+    isSidebarPointerHovering() || isSidebarScrolling();
+
+  const clearDeferredSidebarFlushTimer = () => {
+    if (deferredSidebarFlushTimer !== null) {
+      clearTimeout(deferredSidebarFlushTimer);
+      deferredSidebarFlushTimer = null;
     }
+  };
+
+  const clearPrefetchRetryTimer = () => {
+    if (prefetchRetryTimer !== null) {
+      clearTimeout(prefetchRetryTimer);
+      prefetchRetryTimer = null;
+    }
+  };
+
+  const clearSidebarRowSetChangeTimer = () => {
+    if (sidebarRowSetChangeTimer !== null) {
+      clearTimeout(sidebarRowSetChangeTimer);
+      sidebarRowSetChangeTimer = null;
+    }
+  };
+
+  const flushDeferredSidebarTrees = (allowHoverCapBypass = false) => {
+    clearDeferredSidebarFlushTimer();
+    if (disposed || deferredSidebarTreesByWs.size === 0) return;
+    if (isSidebarScrolling()) {
+      const waitMs = Math.max(80, SIDEBAR_SCROLL_SETTLE_MS - (Date.now() - sidebarLastScrollMs) + 20);
+      deferredSidebarFlushTimer = setTimeout(() => {
+        deferredSidebarFlushTimer = null;
+        flushDeferredSidebarTrees(false);
+      }, waitMs);
+      return;
+    }
+    if (isSidebarPointerHovering() && !allowHoverCapBypass) {
+      const elapsed = deferredBatchStartedAtMs > 0 ? Date.now() - deferredBatchStartedAtMs : 0;
+      const remain = SIDEBAR_HOVER_DEFER_MAX_MS - elapsed;
+      if (remain > 0) {
+        deferredSidebarFlushTimer = setTimeout(() => {
+          deferredSidebarFlushTimer = null;
+          flushDeferredSidebarTrees(true);
+        }, remain);
+        return;
+      }
+    }
+    const batch = Array.from(deferredSidebarTreesByWs.entries());
+    deferredSidebarTreesByWs.clear();
+    deferredBatchStartedAtMs = 0;
+    let mountedAny = false;
+    for (const [normWs, tr] of batch) {
+      cacheTreeUnderAllKeys(tr, `ws:${normWs}`, {
+        scopeKey: tr.agentId ? `ws:${normWs}:ag:${tr.agentId}` : `ws:${normWs}`,
+        agentId: tr.agentId || null,
+        workspaceId: normWs,
+      });
+      mountedAny = true;
+    }
+    if (mountedAny && !disposed) {
+      const latestScope = resolveActiveScope();
+      decorateActiveAgentSubagentsDom(getCachedTreeForScope(latestScope));
+    }
+  };
+
+  const scheduleDeferredSidebarFlush = () => {
+    clearDeferredSidebarFlushTimer();
+    if (disposed || deferredSidebarTreesByWs.size === 0) return;
+    if (isSidebarScrolling()) {
+      const waitMs = Math.max(80, SIDEBAR_SCROLL_SETTLE_MS - (Date.now() - sidebarLastScrollMs) + 20);
+      deferredSidebarFlushTimer = setTimeout(() => {
+        deferredSidebarFlushTimer = null;
+        flushDeferredSidebarTrees(false);
+      }, waitMs);
+      return;
+    }
+    if (isSidebarPointerHovering()) {
+      const elapsed = deferredBatchStartedAtMs > 0 ? Date.now() - deferredBatchStartedAtMs : 0;
+      const waitMs = Math.max(80, SIDEBAR_HOVER_DEFER_MAX_MS - elapsed);
+      deferredSidebarFlushTimer = setTimeout(() => {
+        deferredSidebarFlushTimer = null;
+        flushDeferredSidebarTrees(true);
+      }, waitMs);
+      return;
+    }
+    flushDeferredSidebarTrees(false);
+  };
+
+  const onSidebarPointerEnter = () => {
+    sidebarPointerHovering = true;
+  };
+
+  const onSidebarPointerLeave = () => {
+    sidebarPointerHovering = false;
+    if (deferredSidebarTreesByWs.size > 0) {
+      flushDeferredSidebarTrees(false);
+    }
+  };
+
+  const onSidebarScroll = () => {
+    sidebarLastScrollMs = Date.now();
+    if (deferredSidebarTreesByWs.size > 0) {
+      scheduleDeferredSidebarFlush();
+    }
+  };
+
+  const detachSidebarInteractionListeners = () => {
+    if (sidebarInteractionContainer) {
+      sidebarInteractionContainer.removeEventListener?.("pointerenter", onSidebarPointerEnter);
+      sidebarInteractionContainer.removeEventListener?.("pointerleave", onSidebarPointerLeave);
+      sidebarInteractionContainer.removeEventListener?.("scroll", onSidebarScroll);
+      sidebarInteractionContainer = null;
+    }
+    if (sidebarScrollContainer) {
+      sidebarScrollContainer.removeEventListener?.("scroll", onSidebarScroll);
+      sidebarScrollContainer = null;
+    }
+  };
+
+  const ensureSidebarInteractionListeners = () => {
+    if (disposed) return;
+    const firstRow = document.querySelector<HTMLElement>('[data-testid^="sidebar-workspace-row-"]');
+    const container = firstRow?.parentElement ?? null;
+    if (!container) return;
+    if (sidebarInteractionContainer === container && container.isConnected !== false) {
+      return;
+    }
+    detachSidebarInteractionListeners();
+    sidebarInteractionContainer = container;
+    container.addEventListener?.("pointerenter", onSidebarPointerEnter, { passive: true });
+    container.addEventListener?.("pointerleave", onSidebarPointerLeave, { passive: true });
+    container.addEventListener?.("scroll", onSidebarScroll, { passive: true });
+    // Also listen for scroll on the nearest scrollable ancestor wrapping the sidebar list.
+    let anc: HTMLElement | null = container.parentElement;
+    let depth = 0;
+    while (anc && anc !== document.body && anc !== document.documentElement && depth < 4) {
+      const style = typeof window.getComputedStyle === "function" ? window.getComputedStyle(anc) : null;
+      const oy = style?.overflowY ?? "";
+      if (oy === "auto" || oy === "scroll" || oy === "overlay") {
+        sidebarScrollContainer = anc;
+        anc.addEventListener?.("scroll", onSidebarScroll, { passive: true });
+        break;
+      }
+      anc = anc.parentElement;
+      depth += 1;
+    }
+  };
+
+  const collectSidebarIncludeWorkspaceIds = (advanceRotation = false): string[] => {
+    const uniqueRows = Array.from(
+      new Set(
+        Array.from(
+          document.querySelectorAll<HTMLElement>('[data-testid^="sidebar-workspace-row-"]'),
+        )
+          .map((row) =>
+            normalizeWorkspaceKey(
+              (row.getAttribute("data-testid") ?? "").replace(/^sidebar-workspace-row-/, ""),
+            ),
+          )
+          .filter((w): w is string => Boolean(w)),
+      ),
+    );
+    const blockRows = uniqueRows.filter(
+      (w) => workspaceTreesByWsId.has(w) || deferredSidebarTreesByWs.has(w),
+    );
+    if (blockRows.length <= SIDEBAR_INCLUDE_WORKSPACES_MAX) {
+      overflowBlockRotationCursor = 0;
+      const otherRows = uniqueRows.filter(
+        (w) => !workspaceTreesByWsId.has(w) && !deferredSidebarTreesByWs.has(w),
+      );
+      return [...blockRows, ...otherRows].slice(0, SIDEBAR_INCLUDE_WORKSPACES_MAX);
+    }
+    // R2: When more than 60 rows have blocks, rotate through all block rows across
+    // successive refreshes so blocks beyond row 60 take turns in the 60-slot request.
+    const start = overflowBlockRotationCursor % blockRows.length;
+    const rotated = [...blockRows.slice(start), ...blockRows.slice(0, start)].slice(
+      0,
+      SIDEBAR_INCLUDE_WORKSPACES_MAX,
+    );
+    if (advanceRotation) {
+      const overflowCount = blockRows.length - SIDEBAR_INCLUDE_WORKSPACES_MAX;
+      const stride = Math.max(1, Math.min(30, overflowCount));
+      overflowBlockRotationCursor = (start + stride) % blockRows.length;
+    }
+    return rotated;
+  };
+
+  const shouldProtectActiveOpenWorkspace = (normWs: string): boolean => {
+    const activeOpenWs = resolveActiveScope().workspaceId;
+    if (!activeOpenWs || normWs !== activeOpenWs) return false;
+    return ownScopeEmptyByWs.get(normWs) !== true;
+  };
+
+  const evictWorkspaceTree = (normWs: string) => {
+    // N4 + L1: sidebar batch prefetch leaves the currently open workspace alone ONLY while
+    // that session's own scoped request has not confirmed empty.
+    if (shouldProtectActiveOpenWorkspace(normWs)) {
+      consecutiveMissingCountByWs.delete(normWs);
+      lastMissScannedAtMsByWs.delete(normWs);
+      return;
+    }
+    const prevTree =
+      workspaceTreesByWsId.get(normWs) ?? deferredSidebarTreesByWs.get(normWs) ?? null;
+    workspaceTreesByWsId.delete(normWs);
+    deferredSidebarTreesByWs.delete(normWs);
+    consecutiveMissingCountByWs.delete(normWs);
+    lastMissScannedAtMsByWs.delete(normWs);
+    ownScopeEmptyByWs.delete(normWs);
+    treeCacheByKey.delete(`ws:${normWs}`);
+    if (prevTree?.agentId) {
+      treeCacheByKey.delete(`ag:${prevTree.agentId}`);
+      treeCacheByKey.delete(prevTree.agentId);
+      treeCacheByKey.delete(`ws:${normWs}:ag:${prevTree.agentId}`);
+    }
+  };
+
+  const commitBatchPrefetchedTrees = (
+    trees: SubagentAgentTree[],
+    checkedWorkspaceIds: string[] | undefined,
+    scannedAtMs: number | undefined,
+  ) => {
+    if (disposed) return;
+    ensureSidebarInteractionListeners();
+    const deferNewMounts = isSidebarInteractionActive();
+    let stagedDeferred = false;
+    const returnedWsSet = new Set<string>();
+
+    for (const tr of trees) {
+      if (tr.subagentSummary.total <= 0 || tr.flatSubagents.length === 0) continue;
+      const normWs = normalizeWorkspaceKey(tr.workspaceId);
+      if (normWs) {
+        returnedWsSet.add(normWs);
+        consecutiveMissingCountByWs.delete(normWs);
+        lastMissScannedAtMsByWs.delete(normWs);
+      }
+      const isNewSidebarBlock = Boolean(normWs && !workspaceTreesByWsId.has(normWs));
+      if (isNewSidebarBlock && normWs && deferNewMounts) {
+        if (deferredSidebarTreesByWs.size === 0) {
+          deferredBatchStartedAtMs = Date.now();
+        }
+        const prevDeferred =
+          deferredSidebarTreesByWs.get(normWs) ?? workspaceTreesByWsId.get(normWs) ?? null;
+        deferredSidebarTreesByWs.set(
+          normWs,
+          mergeSubagentTreePreservingFullFields(prevDeferred, tr),
+        );
+        stagedDeferred = true;
+        continue;
+      }
+      // If a deferred block is already waiting and user is no longer hovering/scrolling,
+      // remove the stale deferred copy before caching the fresh server answer.
+      if (normWs) deferredSidebarTreesByWs.delete(normWs);
+      cacheTreeUnderAllKeys(tr, normWs ? `ws:${normWs}` : `ag:${tr.agentId}`, {
+        scopeKey: normWs
+          ? tr.agentId
+            ? `ws:${normWs}:ag:${tr.agentId}`
+            : `ws:${normWs}`
+          : `ag:${tr.agentId}`,
+        agentId: tr.agentId || null,
+        workspaceId: normWs,
+      });
+    }
+
+    if (Array.isArray(checkedWorkspaceIds)) {
+      // R2 + N2 + N4 (new server): track which rows the server actually had a conclusion on.
+      // A row listed in `checkedWorkspaceIds` with no returned tree is removed only after
+      // TWO DISTINCT scans (`scannedAtMs` differs) miss it. If `scannedAtMs` is absent,
+      // count 0 misses. Never evict the currently open workspace from sidebar prefetch (N4).
+      const hasValidScannedAtMs = typeof scannedAtMs === "number" && Number.isFinite(scannedAtMs);
+      const nextAsked = new Set<string>(returnedWsSet);
+      for (const rawChecked of checkedWorkspaceIds) {
+        const ws = normalizeWorkspaceKey(rawChecked);
+        if (!ws) continue;
+        nextAsked.add(ws);
+        if (returnedWsSet.has(ws)) continue;
+        if (!workspaceTreesByWsId.has(ws) && !deferredSidebarTreesByWs.has(ws)) {
+          consecutiveMissingCountByWs.delete(ws);
+          lastMissScannedAtMsByWs.delete(ws);
+          continue;
+        }
+        if (shouldProtectActiveOpenWorkspace(ws)) {
+          consecutiveMissingCountByWs.delete(ws);
+          lastMissScannedAtMsByWs.delete(ws);
+          continue;
+        }
+        if (!hasValidScannedAtMs) {
+          continue;
+        }
+        if (lastMissScannedAtMsByWs.get(ws) === scannedAtMs) {
+          continue;
+        }
+        lastMissScannedAtMsByWs.set(ws, scannedAtMs);
+        const misses = (consecutiveMissingCountByWs.get(ws) ?? 0) + 1;
+        if (misses >= 2) {
+          evictWorkspaceTree(ws);
+        } else {
+          consecutiveMissingCountByWs.set(ws, misses);
+        }
+      }
+      lastAnsweredOrCheckedWsIds = nextAsked;
+    } else {
+      // R2 (old server without `checkedWorkspaceIds`): preserve 1.9.8 semantics so running
+      // rows that aged out of the newest 20 do not stay stuck in `running` forever.
+      lastAnsweredOrCheckedWsIds = new Set<string>(returnedWsSet);
+      for (const [wsKey, prevTree] of workspaceTreesByWsId.entries()) {
+        if (!returnedWsSet.has(wsKey) && prevTree.subagentSummary.running > 0) {
+          workspaceTreesByWsId.set(wsKey, {
+            ...prevTree,
+            subagentSummary: {
+              ...prevTree.subagentSummary,
+              running: 0,
+            },
+          });
+        }
+      }
+    }
+
+    if (deferredSidebarTreesByWs.size === 0) {
+      deferredBatchStartedAtMs = 0;
+    }
+
+    if (stagedDeferred) {
+      scheduleDeferredSidebarFlush();
+    }
+  };
+
+  const schedulePrefetchRetry = () => {
+    if (disposed) return;
+    clearPrefetchRetryTimer();
+    const delay =
+      PREFETCH_RETRY_DELAYS_MS[
+        Math.min(Math.max(0, prefetchConsecutiveFailures - 1), PREFETCH_RETRY_DELAYS_MS.length - 1)
+      ]!;
+    prefetchRetryTimer = setTimeout(() => {
+      prefetchRetryTimer = null;
+      if (disposed) return;
+      void prefetchAllWorkspaceSubagentTrees(true).then(() => {
+        if (disposed) return;
+        const latestScope = resolveActiveScope();
+        decorateActiveAgentSubagentsDom(getCachedTreeForScope(latestScope));
+      });
+    }, delay);
+  };
+
+  const schedulePrefetchIfSidebarRowSetChanged = () => {
+    if (disposed || !hasCompletedInitialPrefetch) return;
+    // R4: while a failure retry backoff is waiting, do not bypass it with row-set refreshes.
+    if (prefetchRetryTimer !== null) return;
+    const currentRows = collectSidebarIncludeWorkspaceIds(false);
+    const hasUnqueriedRow = currentRows.some(
+      (ws) =>
+        !lastQueriedSidebarRowIds.has(ws) &&
+        !workspaceTreesByWsId.has(ws) &&
+        !deferredSidebarTreesByWs.has(ws),
+    );
+    if (!hasUnqueriedRow) return;
     if (batchPrefetchInFlight) {
+      pendingRowSetRequery = true;
+      return;
+    }
+    if (sidebarRowSetChangeTimer !== null) return;
+    // First row-set change fires after 300ms; subsequent ones wait at least 5s between requests.
+    const now = Date.now();
+    const delayMs =
+      lastRowSetChangePrefetchMs === 0
+        ? SIDEBAR_ROW_SET_CHANGE_DEBOUNCE_MS
+        : Math.max(
+            SIDEBAR_ROW_SET_CHANGE_DEBOUNCE_MS,
+            SIDEBAR_ROW_SET_CHANGE_MIN_GAP_MS - (now - lastRowSetChangePrefetchMs),
+          );
+    sidebarRowSetChangeTimer = setTimeout(() => {
+      sidebarRowSetChangeTimer = null;
+      if (disposed || prefetchRetryTimer !== null) return;
+      lastRowSetChangePrefetchMs = Date.now();
+      void prefetchAllWorkspaceSubagentTrees(true).then(() => {
+        if (disposed) return;
+        const latestScope = resolveActiveScope();
+        decorateActiveAgentSubagentsDom(getCachedTreeForScope(latestScope));
+      });
+    }, delayMs);
+  };
+
+  const prefetchAllWorkspaceSubagentTrees = (bypassCooldown = false): Promise<void> => {
+    const now = Date.now();
+    if (batchPrefetchInFlight) {
+      if (bypassCooldown) pendingRowSetRequery = true;
       return batchPrefetchInFlight;
     }
-    lastBatchPrefetchMs = now;
-    batchPrefetchInFlight = client
-      .call(manageSubagentsRpc, {
-        action: "tree",
-        includeTimeline: false,
-        limit: 20,
-        source: "timeline-inline",
-      })
-      .then((res) => {
-        const fetchedAt = Date.now();
-        const freshWorkspaces = new Set<string>();
-        for (const tr of res.trees ?? []) {
-          if (tr.subagentSummary.total > 0 && tr.flatSubagents.length > 0) {
-            const normWs = normalizeWorkspaceKey(tr.workspaceId);
-            if (normWs) freshWorkspaces.add(normWs);
-            cacheTreeUnderAllKeys(tr, normWs ? `ws:${normWs}` : `ag:${tr.agentId}`, {
-              scopeKey: normWs
-                ? tr.agentId
-                  ? `ws:${normWs}:ag:${tr.agentId}`
-                  : `ws:${normWs}`
-                : `ag:${tr.agentId}`,
-              agentId: tr.agentId || null,
-              workspaceId: normWs,
-            });
-          }
+    if (!bypassCooldown && now - lastBatchPrefetchMs < 8_000) {
+      return Promise.resolve();
+    }
+    clearPrefetchRetryTimer();
+    clearSidebarRowSetChangeTimer();
+    ensureSidebarInteractionListeners();
+
+    const includeWorkspaceIds = collectSidebarIncludeWorkspaceIds(true);
+    batchPrefetchInFlight = (async () => {
+      let failed = false;
+      try {
+        const res = await client.call(manageSubagentsRpc, {
+          action: "tree",
+          includeTimeline: false,
+          limit: SIDEBAR_PREFETCH_BATCH_LIMIT,
+          includeWorkspaceIds,
+          source: "timeline-inline",
+        });
+        if (disposed) return;
+        // V3/V4: treat thrown error and `ok: false` identically — remember nothing,
+        // keep current UI untouched, and retry with growing pauses.
+        if (!res || (res as { ok?: boolean }).ok === false) {
+          failed = true;
+          return;
         }
-        // Clear stale `running > 0` flags on workspaces that aged out of the top-20 window so
-        // `anySidebarWorkspaceRunning` never gets stuck true forever.
-        for (const [wsKey, prevTree] of workspaceTreesByWsId.entries()) {
-          if (!freshWorkspaces.has(wsKey) && prevTree.subagentSummary.running > 0) {
-            workspaceTreesByWsId.set(wsKey, {
-              ...prevTree,
-              subagentSummary: {
-                ...prevTree.subagentSummary,
-                running: 0,
-              },
-            });
-          }
-        }
-        const sidebarRows = Array.from(
-          document.querySelectorAll<HTMLElement>('[data-testid^="sidebar-workspace-row-"]'),
+        prefetchConsecutiveFailures = 0;
+        lastBatchPrefetchMs = Date.now();
+        hasCompletedInitialPrefetch = true;
+        lastQueriedSidebarRowIds = new Set(includeWorkspaceIds);
+        const trees = (res.trees ?? []).filter(
+          (tr) => tr.subagentSummary.total > 0 && tr.flatSubagents.length > 0,
         );
-        for (const row of sidebarRows) {
-          const tid = row.getAttribute("data-testid") ?? "";
-          const rawWs = tid.replace(/^sidebar-workspace-row-/, "");
-          const normWs = normalizeWorkspaceKey(rawWs);
-          if (normWs && !workspaceTreesByWsId.has(normWs) && !treeCacheByKey.has(`ws:${normWs}`)) {
-            treeCacheByKey.set(`ws:${normWs}`, { tree: null, fetchedAtMs: fetchedAt });
-          }
+        const checkedWorkspaceIds = Array.isArray(
+          (res as { checkedWorkspaceIds?: unknown }).checkedWorkspaceIds,
+        )
+          ? (res as { checkedWorkspaceIds: string[] }).checkedWorkspaceIds
+          : undefined;
+        const rawScannedAtMs = (res as { scannedAtMs?: unknown }).scannedAtMs;
+        const scannedAtMs =
+          typeof rawScannedAtMs === "number" && Number.isFinite(rawScannedAtMs)
+            ? rawScannedAtMs
+            : undefined;
+        commitBatchPrefetchedTrees(trees, checkedWorkspaceIds, scannedAtMs);
+      } catch {
+        failed = true;
+      } finally {
+        if (failed && !disposed) {
+          prefetchConsecutiveFailures += 1;
+          schedulePrefetchRetry();
         }
-      })
-      .catch(() => {})
-      .finally(() => {
-        batchPrefetchInFlight = null;
-      });
+      }
+    })().finally(() => {
+      batchPrefetchInFlight = null;
+      if (pendingRowSetRequery && !disposed) {
+        pendingRowSetRequery = false;
+        schedulePrefetchIfSidebarRowSetChanged();
+      }
+    });
     return batchPrefetchInFlight;
   };
 
@@ -1285,7 +2101,10 @@ export function installDesktopSubagentsTreeEnhancer(
       (scope.workspaceId ? treeCacheByKey.get(`ws:${scope.workspaceId}`) : undefined) ??
       (scope.agentId ? treeCacheByKey.get(`ag:${scope.agentId}`) : undefined);
     const now = Date.now();
-    const ttlMs = cached?.tree?.subagentSummary.running ? 2_500 : 10_000;
+    const isTreeLive = Boolean(
+      cached?.tree?.subagentSummary.running || cached?.tree?.swarmMeta?.inProgress,
+    );
+    const ttlMs = isTreeLive ? 2_500 : 10_000;
     if (
       !force &&
       !includeTimeline &&
@@ -1299,6 +2118,21 @@ export function installDesktopSubagentsTreeEnhancer(
       return cached.inFlight;
     }
 
+    const restoreCachedAfterFailure = () => {
+      const cur = treeCacheByKey.get(scope.scopeKey!);
+      if (cur && cur.inFlight === promise) {
+        if (cur.fetchedAtMs > 0) {
+          treeCacheByKey.set(scope.scopeKey!, {
+            tree: cur.tree,
+            fetchedAtMs: cur.fetchedAtMs,
+          });
+        } else {
+          treeCacheByKey.delete(scope.scopeKey!);
+        }
+      }
+      return getCachedTreeForScope(scope);
+    };
+
     const promise = client
       .call(manageSubagentsRpc, {
         action: includeTimeline ? "inspect" : "tree",
@@ -1309,6 +2143,9 @@ export function installDesktopSubagentsTreeEnhancer(
         source: includeTimeline ? "drawer" : "timeline-inline",
       })
       .then((res) => {
+        if (!res || (res as { ok?: boolean }).ok === false) {
+          return restoreCachedAfterFailure();
+        }
         const matched =
           res.trees.find(
             (t) =>
@@ -1318,14 +2155,15 @@ export function installDesktopSubagentsTreeEnhancer(
                 (t.agentId === scope.agentId || t.agentId.startsWith(scope.agentId))) ||
                 (scope.workspaceId && normalizeWorkspaceKey(t.workspaceId) === scope.workspaceId)),
           ) ?? null;
+        const ownWs =
+          scope.workspaceId ?? (matched ? normalizeWorkspaceKey(matched.workspaceId) : null);
+        if (ownWs) {
+          ownScopeEmptyByWs.set(ownWs, matched === null);
+        }
         cacheTreeUnderAllKeys(matched, scope.scopeKey, scope);
         return matched;
       })
-      .catch(() => {
-        const prev = getCachedTreeForScope(scope);
-        cacheTreeUnderAllKeys(prev, scope.scopeKey, scope);
-        return prev;
-      });
+      .catch(() => restoreCachedAfterFailure());
 
     treeCacheByKey.set(scope.scopeKey, {
       tree: cached?.tree ?? null,
@@ -1354,7 +2192,7 @@ export function installDesktopSubagentsTreeEnhancer(
 
   const closeDrawer = () => {
     if (activeDrawerOverlayEl) {
-      activeDrawerOverlayEl.remove();
+      unmountPluginModalPopover(activeDrawerOverlayEl);
       activeDrawerOverlayEl = null;
       activeDrawerRefreshFn = null;
       activeDrawerSelectSessionFn = null;
@@ -1466,7 +2304,7 @@ export function installDesktopSubagentsTreeEnhancer(
       }
     });
     overlay.appendChild(modal);
-    document.body.appendChild(overlay);
+    mountPluginModalPopover(overlay, document.body);
     activeDrawerOverlayEl = overlay;
 
     // Header
@@ -1665,6 +2503,7 @@ export function installDesktopSubagentsTreeEnhancer(
     });
     let allTrees: SubagentAgentTree[] = preCached ? [preCached] : [];
     let selectedTree: SubagentAgentTree | null = preCached ?? null;
+    let focusedSingleConv: FlatSubagentNode | null = null;
     let selectedCid: string | null =
       opts?.conversationId ??
       preCached?.flatSubagents[0]?.conversationId ??
@@ -1696,10 +2535,24 @@ export function installDesktopSubagentsTreeEnhancer(
 
     const updateHeaderSubtitle = () => {
       if (selectedTree) {
+        const treeLabel =
+          selectedTree.workspaceName ||
+          selectedTree.title ||
+          selectedTree.workspaceId ||
+          selectedTree.agentId.slice(0, 8);
+        if (selectedTree.flatSubagents.length === 0 && focusedSingleConv) {
+          const rSteps = selectedTree.rootStepCount ?? 0;
+          const rTools = selectedTree.rootToolCallCount ?? 0;
+          const stepsWord = zh
+            ? `${rSteps} 步 · ${rTools} 次工具`
+            : `${rSteps} steps · ${rTools} tools`;
+          subtitleEl.textContent = `${selectedTree.title || treeLabel} · #${selectedTree.rootConversationId.slice(0, 8)} (${stepsWord})`;
+          return;
+        }
         const runningCnt = selectedTree.subagentSummary.running;
         subtitleEl.textContent = zh
-          ? `${selectedTree.workspaceName || selectedTree.title} · 共 ${selectedTree.subagentSummary.total} 个子智能体 (${runningCnt > 0 ? `运行中 ${runningCnt}` : "全部完成"} · 累计 ${selectedTree.subagentSummary.totalSubagentSteps} 步)`
-          : `${selectedTree.workspaceName || selectedTree.title} · ${selectedTree.subagentSummary.total} subagents (${runningCnt > 0 ? `${runningCnt} running` : "all completed"} · ${selectedTree.subagentSummary.totalSubagentSteps} steps)`;
+          ? `${treeLabel} · 共 ${selectedTree.subagentSummary.total} 个子智能体 (${runningCnt > 0 ? `运行中 ${runningCnt}` : "全部完成"} · 累计 ${selectedTree.subagentSummary.totalSubagentSteps} 步)`
+          : `${treeLabel} · ${selectedTree.subagentSummary.total} subagents (${runningCnt > 0 ? `${runningCnt} running` : "all completed"} · ${selectedTree.subagentSummary.totalSubagentSteps} steps)`;
       } else {
         subtitleEl.textContent = zh
           ? "当前暂无包含子智能体的会话记录"
@@ -1753,6 +2606,53 @@ export function installDesktopSubagentsTreeEnhancer(
         cacheTreeUnderAllKeys(tr);
       }
 
+      focusedSingleConv = focusedRes?.singleConversation ?? null;
+      if (allTrees.length === 0 && focusedSingleConv) {
+        const cleanPromptTitle = (focusedSingleConv.promptPreview || "")
+          .replace(/<!--[\s\S]*?-->/g, " ")
+          .replace(/<\/?USER_REQUEST>/gi, " ")
+          .replace(/<system starter prompt[\s\S]*?(?=<user prompt>:|$)/gi, " ")
+          .replace(/<user prompt>:\s*/gi, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 88);
+        const tp = focusedSingleConv.transcriptPath ?? "";
+        const sourceLabel = tp.includes("/.gemini/antigravity/brain/")
+          ? "Antigravity IDE"
+          : tp.includes("/.gemini/antigravity-cli/")
+            ? "Antigravity CLI"
+            : "Conversation";
+        const synthesizedTree: SubagentAgentTree = {
+          agentId: "",
+          workspaceId: "",
+          workspaceName: sourceLabel,
+          title: cleanPromptTitle || focusedSingleConv.conversationId.slice(0, 8),
+          cwd: "",
+          model: "antigravity",
+          agentStatus: focusedSingleConv.status === "running" ? "running" : "idle",
+          archived: false,
+          rootConversationId: focusedSingleConv.conversationId,
+          rootStepCount: focusedSingleConv.stepCount,
+          rootToolCallCount: focusedSingleConv.toolCallCount,
+          rootLastMessagePreview: focusedSingleConv.lastMessagePreview,
+          rootTimersAndTasks: focusedSingleConv.timersAndTasks ?? [],
+          updatedAt: focusedSingleConv.updatedAt,
+          subagentSummary: {
+            total: 0,
+            running: 0,
+            completed: 1,
+            failed: 0,
+            maxDepth: 0,
+            totalSubagentSteps: 0,
+          },
+          flatSubagents: [],
+          rootTimeline: focusedSingleConv.timeline ?? [],
+        };
+        allTrees = [synthesizedTree];
+        selectedTree = synthesizedTree;
+        selectedCid = focusedSingleConv.conversationId;
+      }
+
       if (opts?.conversationId) {
         selectedTree =
           allTrees.find(
@@ -1790,7 +2690,7 @@ export function installDesktopSubagentsTreeEnhancer(
 
       updateHeaderSubtitle();
       renderPanes();
-      if (selectedTree) {
+      if (selectedTree && selectedTree.flatSubagents.length > 0) {
         decorateActiveAgentSubagentsDom(selectedTree);
       }
     };
@@ -1832,6 +2732,7 @@ export function installDesktopSubagentsTreeEnhancer(
       rightPane.innerHTML = "";
 
       if (allTrees.length === 0 || !selectedTree) {
+        leftPane.style.display = "none";
         const emptyEl = document.createElement("div");
         emptyEl.textContent = zh
           ? "当前暂无子智能体或后台计时器记录。"
@@ -1844,6 +2745,10 @@ export function installDesktopSubagentsTreeEnhancer(
         rightPane.appendChild(emptyEl);
         return;
       }
+
+      const isStandaloneSingleConv =
+        allTrees.length === 1 && selectedTree.flatSubagents.length === 0 && Boolean(focusedSingleConv);
+      leftPane.style.display = isStandaloneSingleConv ? "none" : "flex";
 
       // In docked-right mode, show the active workspace's tree first and allow switching trees via a compact selector
       const treesToRender =
@@ -1881,7 +2786,7 @@ export function installDesktopSubagentsTreeEnhancer(
           const opt = document.createElement("option");
           opt.value = tr.agentId;
           opt.selected = tr.agentId === selectedTree.agentId;
-          opt.textContent = `${tr.workspaceName || tr.title} (${tr.subagentSummary.total} · ${tr.subagentSummary.totalSubagentSteps} steps)`;
+          opt.textContent = `${tr.workspaceName || tr.title || tr.workspaceId || tr.agentId.slice(0, 8)} (${tr.subagentSummary.total} · ${tr.subagentSummary.totalSubagentSteps} steps)`;
           selectEl.appendChild(opt);
         }
         selectEl.addEventListener("change", () => {
@@ -1930,7 +2835,7 @@ export function installDesktopSubagentsTreeEnhancer(
           });
 
           const wsBadge = document.createElement("span");
-          wsBadge.textContent = tree.workspaceName || tree.title;
+          wsBadge.textContent = tree.workspaceName || tree.title || tree.workspaceId;
           Object.assign(wsBadge.style, {
             fontSize: "12px",
             fontWeight: "600",
@@ -1965,7 +2870,10 @@ export function installDesktopSubagentsTreeEnhancer(
           topRow.appendChild(countPill);
 
           const subRow = document.createElement("div");
-          subRow.textContent = `${tree.model} · ${tree.rootStepCount} steps`;
+          subRow.textContent =
+            typeof tree.rootStepCount === "number"
+              ? `${tree.model} · ${tree.rootStepCount} steps`
+              : tree.model;
           Object.assign(subRow.style, {
             fontSize: "11px",
             color: tokens.foregroundMuted,
@@ -1983,6 +2891,8 @@ export function installDesktopSubagentsTreeEnhancer(
         }
 
         if (isCurrentTree) {
+          const drawerModelIconsMode = readSubsessionModelIconMode(window);
+          const drawerModelBadgesMode = readSubsessionModelBadgeMode(window);
           const nodesList = document.createElement("div");
           Object.assign(nodesList.style, {
             display: "flex",
@@ -2002,6 +2912,7 @@ export function installDesktopSubagentsTreeEnhancer(
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
+            gap: "6px",
             padding: "6px 9px",
             borderRadius: "6px",
             cursor: "pointer",
@@ -2011,6 +2922,36 @@ export function installDesktopSubagentsTreeEnhancer(
               : "1px solid transparent",
           });
 
+          const rootLeft = document.createElement("div");
+          Object.assign(rootLeft.style, {
+            display: "flex",
+            alignItems: "center",
+            gap: "6px",
+            minWidth: "0",
+            flex: "1 1 auto",
+          });
+
+          const rootBrandCmp = compareSessionBrands(
+            { provider: "antigravity", model: tree.model },
+            null,
+          );
+          const rootBrandIcon = createModelBrandIconElement({
+            doc: document,
+            comparison: rootBrandCmp,
+            mode: drawerModelIconsMode,
+            theme: tokens,
+            sizePx: 13,
+            statusPip: resolveModelBrandStatusPip({
+              state: tree.subagentSummary.running > 0 ? "running" : "idle",
+              standbyRing: true,
+            }),
+            pipCutoutBg: isRootSelected ? tokens.surface2 : tokens.surface0,
+            alwaysEmphasize: true,
+          });
+          if (rootBrandIcon) {
+            rootLeft.appendChild(rootBrandIcon);
+          }
+
           const rootLabel = document.createElement("div");
           rootLabel.textContent = zh
             ? `主会话 (${tree.rootConversationId.slice(0, 8)})`
@@ -2019,19 +2960,45 @@ export function installDesktopSubagentsTreeEnhancer(
             fontSize: "12px",
             fontWeight: isRootSelected ? "600" : "500",
             color: tokens.foreground,
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
           });
+          rootLeft.appendChild(rootLabel);
+
+          const rootRight = document.createElement("div");
+          Object.assign(rootRight.style, {
+            display: "inline-flex",
+            alignItems: "center",
+            gap: "6px",
+            flexShrink: "0",
+          });
+          const rootModelTag = createCompactModelTagElement(document, {
+            comparison: rootBrandCmp,
+            mode: drawerModelBadgesMode,
+            tokens,
+            selected: isRootSelected,
+            win: window,
+          });
+          if (rootModelTag) {
+            rootRight.appendChild(rootModelTag);
+          }
 
           const rootMeta = document.createElement("span");
-          rootMeta.textContent = zh
-            ? `${tree.rootStepCount} 步`
-            : `${tree.rootStepCount} steps`;
+          rootMeta.textContent =
+            typeof tree.rootStepCount === "number"
+              ? zh
+                ? `${tree.rootStepCount} 步`
+                : `${tree.rootStepCount} steps`
+              : "";
           Object.assign(rootMeta.style, {
             fontSize: "11px",
             color: tokens.foregroundMuted,
           });
+          rootRight.appendChild(rootMeta);
 
-          rootRow.appendChild(rootLabel);
-          rootRow.appendChild(rootMeta);
+          rootRow.appendChild(rootLeft);
+          rootRow.appendChild(rootRight);
           rootRow.addEventListener("click", () => {
             selectedCid = tree.rootConversationId;
             renderPanes();
@@ -2039,7 +3006,7 @@ export function installDesktopSubagentsTreeEnhancer(
           nodesList.appendChild(rootRow);
 
           // 2. Child Subagent rows (L1, L2, L3)
-          for (const sub of tree.flatSubagents) {
+          tree.flatSubagents.forEach((sub) => {
             const isSelected =
               selectedCid === sub.conversationId ||
               Boolean(selectedCid && sub.conversationId.startsWith(selectedCid));
@@ -2078,16 +3045,47 @@ export function installDesktopSubagentsTreeEnhancer(
               alignItems: "center",
               gap: "6px",
               minWidth: "0",
+              flex: "1 1 auto",
             });
 
-            const dotEl = document.createElement("span");
-            Object.assign(dotEl.style, {
-              width: "7px",
-              height: "7px",
-              borderRadius: "999px",
-              backgroundColor: sc.dot,
-              flexShrink: "0",
+            const subStateForPip =
+              sub.status === "failed"
+                ? "failed"
+                : sub.swarmMemberState === "working" || sub.status === "running"
+                  ? "running"
+                  : sub.swarmMemberState === "waiting"
+                    ? "standby"
+                    : "done";
+            const subBrandCmp = compareSessionBrands(
+              { provider: sub.provider || "antigravity", model: sub.model || tree.model },
+              { provider: "antigravity", model: tree.model },
+            );
+            const subBrandIcon = createModelBrandIconElement({
+              doc: document,
+              comparison: subBrandCmp,
+              mode: drawerModelIconsMode,
+              theme: tokens,
+              sizePx: 13,
+              statusPip: resolveModelBrandStatusPip({
+                state: subStateForPip,
+                standbyRing: true,
+              }),
+              pipCutoutBg: isSelected ? tokens.surface2 : tokens.surface0,
             });
+
+            if (subBrandIcon) {
+              leftTitleWrap.appendChild(subBrandIcon);
+            } else {
+              const dotEl = document.createElement("span");
+              Object.assign(dotEl.style, {
+                width: "7px",
+                height: "7px",
+                borderRadius: "999px",
+                backgroundColor: sc.dot,
+                flexShrink: "0",
+              });
+              leftTitleWrap.appendChild(dotEl);
+            }
 
             const nameSpan = document.createElement("span");
             const nodeDisplayName = formatSubagentDisplayName(sub, null, 48);
@@ -2102,9 +3100,26 @@ export function installDesktopSubagentsTreeEnhancer(
               textOverflow: "ellipsis",
               whiteSpace: "nowrap",
             });
-
-            leftTitleWrap.appendChild(dotEl);
             leftTitleWrap.appendChild(nameSpan);
+
+            const rightBadgesWrap = document.createElement("div");
+            Object.assign(rightBadgesWrap.style, {
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "5px",
+              flexShrink: "0",
+            });
+
+            const subModelTag = createCompactModelTagElement(document, {
+              comparison: subBrandCmp,
+              mode: drawerModelBadgesMode,
+              tokens,
+              selected: isSelected,
+              win: window,
+            });
+            if (subModelTag) {
+              rightBadgesWrap.appendChild(subModelTag);
+            }
 
             const timersCnt = (sub.timersAndTasks ?? []).length;
             const statusBadge = document.createElement("span");
@@ -2121,9 +3136,10 @@ export function installDesktopSubagentsTreeEnhancer(
               border: `1px solid ${sc.border}`,
               flexShrink: "0",
             });
+            rightBadgesWrap.appendChild(statusBadge);
 
             r1.appendChild(leftTitleWrap);
-            r1.appendChild(statusBadge);
+            r1.appendChild(rightBadgesWrap);
             nodeRow.appendChild(r1);
 
             if (sub.promptPreview) {
@@ -2144,7 +3160,7 @@ export function installDesktopSubagentsTreeEnhancer(
               renderPanes();
             });
             nodesList.appendChild(nodeRow);
-          }
+          });
 
           treeGroup.appendChild(nodesList);
         }
@@ -2282,16 +3298,73 @@ export function installDesktopSubagentsTreeEnhancer(
       });
 
       const sessionTitle = document.createElement("div");
-      sessionTitle.textContent = activeSub
-        ? `L${activeSub.depth} ${activeSub.subAgentType}${activeSub.role ? ` — ${activeSub.role}` : ""}`
-        : zh
-          ? `主会话 — ${selectedTree.title}`
-          : `Main Session — ${selectedTree.title}`;
       Object.assign(sessionTitle.style, {
+        display: "flex",
+        alignItems: "center",
+        gap: "7px",
+        flexWrap: "wrap",
         fontSize: "13.5px",
         fontWeight: "600",
         color: tokens.foreground,
       });
+      const detailBrandCmp = activeSub
+        ? compareSessionBrands(
+            { provider: activeSub.provider || "antigravity", model: activeSub.model || selectedTree.model },
+            { provider: "antigravity", model: selectedTree.model },
+          )
+        : compareSessionBrands({ provider: "antigravity", model: selectedTree.model }, null);
+      const detailBrandIcon = createModelBrandIconElement({
+        doc: document,
+        comparison: detailBrandCmp,
+        mode: readSubsessionModelIconMode(window),
+        theme: tokens,
+        sizePx: 14,
+        statusPip: resolveModelBrandStatusPip({
+          state: activeSub
+            ? activeSub.status === "failed"
+              ? "failed"
+              : activeSub.swarmMemberState === "working" || activeSub.status === "running"
+                ? "running"
+                : activeSub.swarmMemberState === "waiting"
+                  ? "standby"
+                  : "done"
+            : selectedTree.subagentSummary.running > 0
+              ? "running"
+              : "idle",
+          standbyRing: true,
+        }),
+        pipCutoutBg: tokens.surface1,
+        alwaysEmphasize: true,
+      });
+      if (detailBrandIcon) {
+        sessionTitle.appendChild(detailBrandIcon);
+      }
+      const sessionTitleText = document.createElement("span");
+      const mainSessionLabel =
+        selectedTree.title ||
+        selectedTree.workspaceName ||
+        selectedTree.rootConversationId.slice(0, 8);
+      sessionTitleText.textContent = activeSub
+        ? `L${activeSub.depth} ${activeSub.subAgentType}${activeSub.role ? ` — ${activeSub.role}` : ""}`
+        : zh
+          ? `主会话 — ${mainSessionLabel}`
+          : `Main Session — ${mainSessionLabel}`;
+      sessionTitle.appendChild(sessionTitleText);
+      if (detailBrandCmp.child.summary) {
+        const detailModelPill = document.createElement("span");
+        detailModelPill.setAttribute("data-testid", "paseo-finder-subagent-detail-model");
+        detailModelPill.textContent = detailBrandCmp.child.summary;
+        Object.assign(detailModelPill.style, {
+          fontSize: "11px",
+          fontWeight: "500",
+          padding: "1px 6px",
+          borderRadius: "4px",
+          border: `1px solid ${tokens.border}`,
+          backgroundColor: tokens.surface2,
+          color: tokens.foregroundMuted,
+        });
+        sessionTitle.appendChild(detailModelPill);
+      }
 
       const actionBtnsWrap = document.createElement("div");
       Object.assign(actionBtnsWrap.style, {
@@ -2333,7 +3406,10 @@ export function installDesktopSubagentsTreeEnhancer(
         actionBtnsWrap.appendChild(upBtn);
       }
 
-      if (activeSub?.transcriptPath) {
+      const revealTranscriptPath =
+        activeSub?.transcriptPath ||
+        (focusedSingleConv?.conversationId === currentCid ? focusedSingleConv.transcriptPath : "");
+      if (revealTranscriptPath) {
         const revealBtn = document.createElement("button");
         revealBtn.type = "button";
         revealBtn.textContent = zh ? "定位日志" : "Reveal Transcript";
@@ -2348,7 +3424,7 @@ export function installDesktopSubagentsTreeEnhancer(
         });
         revealBtn.addEventListener("click", () => {
           void client.call(openFileTargetRpc, {
-            path: activeSub.transcriptPath,
+            path: revealTranscriptPath,
             target: "finder-reveal" as OpenerTarget,
           });
         });
@@ -2379,6 +3455,7 @@ export function installDesktopSubagentsTreeEnhancer(
 
       const activeScopeNow = resolveActiveScope();
       if (
+        selectedTree.workspaceId &&
         activeScopeNow.agentId !== selectedTree.agentId &&
         activeScopeNow.workspaceId !== normalizeWorkspaceKey(selectedTree.workspaceId)
       ) {
@@ -2426,9 +3503,20 @@ export function installDesktopSubagentsTreeEnhancer(
       const metaStats = document.createElement("div");
       const stepCnt = activeSub ? activeSub.stepCount : selectedTree.rootStepCount;
       const toolCnt = activeSub ? activeSub.toolCallCount : selectedTree.rootToolCallCount;
-      metaStats.textContent = `ID: ${currentCid.slice(0, 12)} · ${
-        zh ? `步数: ${stepCnt} · 工具: ${toolCnt}` : `Steps: ${stepCnt} · Tools: ${toolCnt}`
-      }${activeSub?.lastToolName ? ` · ${activeSub.lastToolName}` : ""}`;
+      const statParts: string[] = [`ID: ${currentCid.slice(0, 12)}`];
+      if (typeof stepCnt === "number") {
+        statParts.push(zh ? `步数: ${stepCnt}` : `Steps: ${stepCnt}`);
+      }
+      if (typeof toolCnt === "number") {
+        statParts.push(zh ? `工具: ${toolCnt}` : `Tools: ${toolCnt}`);
+      }
+      const isActiveSubRunning =
+        activeSub !== null &&
+        (activeSub.status === "running" || activeSub.swarmMemberState === "working");
+      if (isActiveSubRunning && activeSub?.lastToolName) {
+        statParts.push(activeSub.lastToolName);
+      }
+      metaStats.textContent = statParts.join(" · ");
       Object.assign(metaStats.style, {
         fontSize: "11px",
         color: tokens.foregroundMuted,
@@ -2798,14 +3886,65 @@ export function installDesktopSubagentsTreeEnhancer(
     void openDrawer(opts);
   };
 
-  // Render collapsible Subagent & Timer Tree persistently under each workspace row in Paseo's Left Sidebar
-  // so clicking into or away from a workspace causes 0px layout shift ("shrinking") and 0ms delay.
+  const applySidebarDotStyle = (
+    dotEl: HTMLElement,
+    dotKind: SidebarDotKind,
+    tokens: ReturnType<typeof syncPaseoThemeCssVariables>,
+    sizePx: number,
+  ) => {
+    const base: Partial<CSSStyleDeclaration> = {
+      width: `${sizePx}px`,
+      height: `${sizePx}px`,
+      borderRadius: "999px",
+      flexShrink: "0",
+      boxSizing: "border-box",
+    };
+    if (dotKind === "working") {
+      Object.assign(dotEl.style, base, {
+        backgroundColor: tokens.statusDotRunning,
+        border: "none",
+      });
+    } else if (dotKind === "standby") {
+      Object.assign(dotEl.style, base, {
+        backgroundColor: "transparent",
+        border: `1.5px solid ${tokens.foregroundMuted}`,
+      });
+    } else if (dotKind === "failed") {
+      Object.assign(dotEl.style, base, {
+        backgroundColor: tokens.destructive,
+        border: "none",
+      });
+    } else if (dotKind === "retired") {
+      Object.assign(dotEl.style, base, {
+        backgroundColor: tokens.foregroundExtraMuted,
+        border: "none",
+      });
+    } else {
+      Object.assign(dotEl.style, base, {
+        backgroundColor: tokens.statusSuccess,
+        border: "none",
+      });
+    }
+  };
+
+  // Render collapsible Swarm & Subagent Tree persistently under workspace rows in Paseo's Left Sidebar
+  // driven by `planSidebarTreePresentation` and unified curved-elbow primitives (`sidebar-tree-primitives-web.ts`).
   const renderSingleWorkspaceLeftSidebarTree = (
     tree: SubagentAgentTree,
     normWs: string,
     isActiveWorkspace: boolean,
     zh: boolean,
     tokens: ReturnType<typeof syncPaseoThemeCssVariables>,
+    sidebarPrefs: SwarmSidebarPrefs,
+    statsAccum: {
+      visibleCount: number;
+      activeSwarms: number;
+      standbySwarms: number;
+      hiddenInactiveFinished: number;
+      foldedWorkers: number;
+      hiddenMonitors: number;
+      clearedCount: number;
+    },
   ): HTMLElement | null => {
     const candidateSelectors = [
       `[data-testid="sidebar-workspace-row-${tree.workspaceId}"]`,
@@ -2820,7 +3959,7 @@ export function installDesktopSubagentsTreeEnhancer(
     }
 
     const existingForWs = document.querySelector<HTMLElement>(
-      `[data-testid="paseo-finder-left-sidebar-subagents"][data-workspace-id="${normWs}"]`,
+      `[data-testid="${SUBAGENTS_LEFT_SIDEBAR_BLOCK_TESTID}"][${SUBAGENTS_LEFT_SIDEBAR_WS_ATTR}="${normWs}"]`,
     );
 
     if (
@@ -2829,31 +3968,193 @@ export function installDesktopSubagentsTreeEnhancer(
       tree.subagentSummary.total <= 0 ||
       tree.flatSubagents.length === 0
     ) {
+      // Own removal: clear tracker before removing so E4 never treats this as a foreign removal.
+      mountedLeftBlocksByWs.delete(normWs);
       existingForWs?.remove();
       return null;
     }
 
-    const totalTimers =
-      (tree.rootTimersAndTasks?.length ?? 0) +
-      tree.flatSubagents.reduce((acc, s) => acc + (s.timersAndTasks?.length ?? 0), 0);
+    ensureSidebarTreePrimitivesStyle(document, pickSidebarTreeThemePalette(tokens));
 
     const activeSub = isActiveWorkspace
       ? resolveActiveSubagentNodeFromDom(tree, document, window)
       : null;
     const activeSubCid = activeSub?.conversationId ?? "";
-    const allDone = tree.subagentSummary.running === 0;
-    const allArchived = allDone && isAllSubagentsArchivedForTree(tree, window);
-    const wsCollapsed = isWorkspaceSidebarTreeCollapsed(normWs, tree);
-    const sig = `${normWs}:${tree.agentId}:${activeSubCid}:${tree.subagentSummary.total}:${tree.subagentSummary.running}:${tree.subagentSummary.totalSubagentSteps}:${totalTimers}:${allArchived}:${wsCollapsed}:${zh}`;
+    const activeSubNormCid = normalizeSubagentArchiveId(activeSubCid);
+
+    // Reconcile unified soft-clear store for this tree's internal subagents & whole-tree dismissal.
+    const dismissedState = readDismissedChildrenState(window);
+    const treeOnlyEntries: Record<string, DismissedChildEntry> = {};
+    Object.values(dismissedState.entries).forEach((entry) => {
+      if (entry.kind === "internal-subagent" || entry.kind === "swarm-tree") {
+        treeOnlyEntries[entry.id] = entry;
+      }
+    });
+    const treeHasActiveWork =
+      tree.subagentSummary.running > 0 || Boolean(tree.swarmMeta?.inProgress);
+    const liveSubItems = tree.flatSubagents.map((sub) => {
+      const cid = normalizeSubagentArchiveId(sub.conversationId);
+      const isWorking = sub.swarmMemberState === "working" || sub.status === "running";
+      const parsedMs = sub.updatedAt ? Date.parse(sub.updatedAt) : Number.NaN;
+      return {
+        id: cid,
+        parentWorkspaceId: normWs,
+        state: isWorking ? "running" : sub.status === "failed" ? "error" : "idle",
+        attentionReason: sub.status === "failed" ? "error" : null,
+        lastActivityMs: Number.isFinite(parsedMs) ? parsedMs : null,
+        isActiveWorkspace: Boolean(isActiveWorkspace && activeSubNormCid === cid),
+      };
+    });
+    const wholeTreeIds = [tree.agentId, tree.rootConversationId].filter(Boolean);
+    const maxTreeActivityMs = liveSubItems.reduce<number | null>((acc, item) => {
+      if (item.lastActivityMs === null) return acc;
+      return acc === null ? item.lastActivityMs : Math.max(acc, item.lastActivityMs);
+    }, null);
+    const wholeTreeLiveItems = wholeTreeIds.map((id) => ({
+      id,
+      parentWorkspaceId: normWs,
+      state: treeHasActiveWork
+        ? "running"
+        : tree.swarmMeta?.phase === "failed" || tree.subagentSummary.failed > 0
+          ? "error"
+          : "idle",
+      attentionReason:
+        tree.swarmMeta?.phase === "failed" || tree.subagentSummary.failed > 0 ? "error" : null,
+      lastActivityMs: maxTreeActivityMs,
+      isActiveWorkspace: Boolean(isActiveWorkspace && activeSubNormCid),
+    }));
+    const reconciled = reconcileDismissedChildren(
+      { version: 1, entries: treeOnlyEntries },
+      [...liveSubItems, ...wholeTreeLiveItems],
+    );
+    if (reconciled.changed) {
+      const mergedEntries: Record<string, DismissedChildEntry> = {};
+      Object.values(dismissedState.entries).forEach((entry) => {
+        if (entry.kind !== "internal-subagent" && entry.kind !== "swarm-tree") {
+          mergedEntries[entry.id] = entry;
+        }
+      });
+      Object.values(reconciled.nextState.entries).forEach((entry) => {
+        mergedEntries[entry.id] = entry;
+      });
+      writeDismissedChildrenState(
+        window,
+        { version: 1, entries: mergedEntries },
+        { emitEvent: false },
+      );
+      const removedIds = new Set<string>([
+        ...reconciled.autoReattachedIds,
+        ...reconciled.prunedIds,
+      ]);
+      purgeLegacyArchivedSubagentIds(window, removedIds);
+    }
+    const dismissedIds = new Set<string>(reconciled.dismissed.map((d) => d.item.id));
+
+    const allArchived =
+      tree.subagentSummary.running === 0 &&
+      !tree.swarmMeta?.inProgress &&
+      isAllSubagentsArchivedForTree(tree, window);
+    const manualCollapsed = collapsedByWorkspaceId.has(normWs)
+      ? collapsedByWorkspaceId.get(normWs)
+      : undefined;
+    const showFolded = Boolean(showFoldedByWorkspaceId.get(normWs));
+
+    const plan = planSidebarTreePresentation({
+      tree,
+      isActiveWorkspace,
+      activeSubagentCid: activeSubCid || null,
+      allArchived,
+      manualCollapsed,
+      showFoldedWorkers: showFolded,
+      prefs: sidebarPrefs,
+      dismissedIds,
+      zh,
+      formatNodeName: (node, parent, maxLen) =>
+        formatSubagentDisplayName(node, parent, maxLen),
+      formatClock: (iso) => formatConciseLocalFinishedTime(iso),
+    });
+
+    const clearedForTree = plan.clearedCount ?? 0;
+    statsAccum.clearedCount += clearedForTree;
+
+    if (!plan.visible && clearedForTree <= 0) {
+      if (plan.hiddenReason === "inactive-finished") {
+        statsAccum.hiddenInactiveFinished += 1;
+      }
+      // Own removal: data/prefs call for hiding this workspace's block.
+      mountedLeftBlocksByWs.delete(normWs);
+      existingForWs?.remove();
+      return null;
+    }
+
+    if (plan.visible) {
+      statsAccum.visibleCount += 1;
+      if (plan.kind === "swarm") {
+        if (plan.headerDotKind === "working") statsAccum.activeSwarms += 1;
+        else if (plan.headerDotKind === "standby") statsAccum.standbySwarms += 1;
+      }
+      statsAccum.foldedWorkers += plan.foldedCount;
+      statsAccum.hiddenMonitors += plan.hiddenMonitorCount;
+    }
+
+    const modelIconsMode = readSubsessionModelIconMode(window);
+    const modelBadgesMode = readSubsessionModelBadgeMode(window);
+    const rowsSig = plan.collapsed
+      ? "c"
+      : plan.visibleRows
+          .map(
+            (r) =>
+              `${r.node.conversationId.slice(0, 8)}:${r.dotKind}:${r.node.provider ?? ""}:${r.node.model ?? ""}:${r.rightLabel}:${r.isActive ? 1 : 0}`,
+          )
+          .join(",");
+    const sig = `${normWs}:${tree.agentId}:${tree.model}:${activeSubCid}:${isActiveWorkspace ? 1 : 0}:${plan.visible ? 1 : 0}:${plan.kind}:${plan.collapsed ? 1 : 0}:${plan.omitHeaderWhenDirect ? 1 : 0}:${plan.headerDotKind}:${plan.headerLabel}:${plan.foldedCount}:${clearedForTree}:${showFolded ? 1 : 0}:${rowsSig}:${modelIconsMode}:${modelBadgesMode}:${zh ? 1 : 0}:${tokens.name}`;
+
+    // E4 + F2: If our previously mounted block disappeared while the SAME row element
+    // stays connected and data still calls for it, record a foreign-remove flap.
+    // Whole-list rebuilds that swap in a new row DOM node must record 0 flaps.
+    const prevTrackedEntry = mountedLeftBlocksByWs.get(normWs) ?? null;
+    if (
+      prevTrackedEntry &&
+      prevTrackedEntry.node !== existingForWs &&
+      prevTrackedEntry.node.isConnected === false &&
+      prevTrackedEntry.rowEl === targetWsRow &&
+      targetWsRow.isConnected !== false
+    ) {
+      mountedLeftBlocksByWs.delete(normWs);
+      recordFlap(
+        {
+          module: SUBAGENTS_FLAP_MODULE,
+          surface: SUBAGENTS_LEFT_SIDEBAR_FLAP_SURFACE,
+          kind: "remove",
+          writer: "foreign",
+          trigger: SUBAGENTS_FOREIGN_REMOVE_DETAIL,
+          detail: SUBAGENTS_FOREIGN_REMOVE_DETAIL,
+        },
+        window,
+      );
+    }
 
     let container = existingForWs;
-    if (!container || container.previousElementSibling !== targetWsRow) {
-      existingForWs?.remove();
+    if (!container) {
       container = document.createElement("div");
-      container.setAttribute("data-testid", "paseo-finder-left-sidebar-subagents");
-      container.setAttribute("data-workspace-id", normWs);
+      container.className = "pff-tree-block";
+      container.setAttribute("data-testid", SUBAGENTS_LEFT_SIDEBAR_BLOCK_TESTID);
+      container.setAttribute(SUBAGENTS_LEFT_SIDEBAR_WS_ATTR, normWs);
+      container.setAttribute("data-paseo-finder-injected", "true");
+      targetWsRow.insertAdjacentElement("afterend", container);
+    } else if (!isLeftSidebarBlockAcceptableAfterRow(targetWsRow, container)) {
+      // E2: Accept an older copy's block sitting between `targetWsRow` and `container`.
+      // Only reposition `container` in place when the row genuinely moved elsewhere.
       targetWsRow.insertAdjacentElement("afterend", container);
     }
+    mountedLeftBlocksByWs.set(normWs, { node: container, rowEl: targetWsRow });
+    if (!container.className.includes("pff-tree-block")) {
+      container.className = "pff-tree-block";
+    }
+
+    container.setAttribute("data-tree-kind", plan.kind);
+    container.setAttribute("data-swarm-phase", tree.swarmMeta?.phase ?? "");
+    container.setAttribute("data-sidebar-collapsed", plan.collapsed ? "true" : "false");
 
     if (container.getAttribute("data-render-sig") === sig) {
       return container;
@@ -2864,234 +4165,411 @@ export function installDesktopSubagentsTreeEnhancer(
     Object.assign(container.style, {
       display: "flex",
       flexDirection: "column",
-      gap: "1px",
-      margin: "2px 8px 4px 18px",
-      paddingLeft: "8px",
-      borderLeft: `1px solid ${tokens.border}`,
+      position: "relative",
+      gap: "0px",
+      margin: "0 0 2px 0",
+      paddingLeft: "0",
+      borderLeft: "none",
       fontFamily:
         'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
     });
 
-    const headerRow = document.createElement("div");
-    headerRow.setAttribute("data-testid", "paseo-finder-left-sidebar-subagents-toggle");
-    headerRow.setAttribute("data-workspace-id", normWs);
-    Object.assign(headerRow.style, {
-      display: "flex",
-      alignItems: "center",
-      justifyContent: "space-between",
-      padding: "3px 6px",
-      borderRadius: "5px",
-      cursor: "pointer",
-      userSelect: "none",
-    });
-
-    const headerLeft = document.createElement("div");
-    Object.assign(headerLeft.style, {
-      display: "inline-flex",
-      alignItems: "center",
-      gap: "6px",
-      minWidth: "0",
-    });
-
-    const headerDot = document.createElement("span");
-    Object.assign(headerDot.style, {
-      width: "5px",
-      height: "5px",
-      borderRadius: "999px",
-      backgroundColor: allDone ? tokens.statusSuccess : tokens.statusWarning,
-      flexShrink: "0",
-    });
-
-    const headerStateSuffix = allArchived
-      ? zh
-        ? " · 已归档"
-        : " · Archived"
-      : allDone
-        ? zh
-          ? " · 已完成"
-          : " · Done"
-        : zh
-          ? ` · ${tree.subagentSummary.running} 运行中`
-          : ` · ${tree.subagentSummary.running} running`;
-
-    const headerLabel = document.createElement("span");
-    headerLabel.textContent = zh
-      ? `${wsCollapsed ? "▸" : "▾"} 子会话 (${tree.subagentSummary.total}${headerStateSuffix})`
-      : `${wsCollapsed ? "▸" : "▾"} Subagents (${tree.subagentSummary.total}${headerStateSuffix})`;
-    Object.assign(headerLabel.style, {
-      fontSize: "11px",
-      fontWeight: "500",
-      color: tokens.foregroundMuted,
-    });
-
-    headerLeft.appendChild(headerDot);
-    headerLeft.appendChild(headerLabel);
-    headerRow.appendChild(headerLeft);
-    headerRow.addEventListener("click", (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      const nextCollapsed = !isWorkspaceSidebarTreeCollapsed(normWs, tree);
-      collapsedByWorkspaceId.set(normWs, nextCollapsed);
-      persistWorkspaceCollapsedMap();
+    const restoreTreeCleared = () => {
+      const idsToRestore = [
+        tree.agentId,
+        tree.rootConversationId,
+        ...tree.flatSubagents.map((s) => normalizeSubagentArchiveId(s.conversationId)),
+      ].filter(Boolean);
+      restoreDismissedChildrenInStore(window, { ids: idsToRestore });
       const curScope = resolveActiveScope();
       renderLeftSidebarSubagentsTree(getCachedTreeForScope(curScope), curScope);
-    });
-    container.appendChild(headerRow);
+      decorateActiveAgentSubagentsDom(getCachedTreeForScope(curScope));
+    };
 
-    if (wsCollapsed) {
+    const rerenderSidebarNow = () => {
+      const curScope = resolveActiveScope();
+      renderLeftSidebarSubagentsTree(getCachedTreeForScope(curScope), curScope);
+      decorateActiveAgentSubagentsDom(getCachedTreeForScope(curScope));
+    };
+
+    // If the entire tree or all its rows were soft-cleared, keep a single quiet restore line.
+    if (!plan.visible) {
+      const restoreOnlyRow = createClearedRestoreRow(document, {
+        count: clearedForTree,
+        zh,
+        indentPx: SIDEBAR_TREE_INDENT_PX,
+        connectorLeftPx: SIDEBAR_TREE_CONNECTOR_X_PX - SIDEBAR_TREE_INDENT_PX,
+        hasNext: false,
+        onRestore: restoreTreeCleared,
+      });
+      if (restoreOnlyRow) container.appendChild(restoreOnlyRow);
       return container;
     }
 
-    // Root L0 row inside Left Sidebar Subagents Tree:
-    // Show ONLY when the user is actively viewing an L1/L2+ subagent inside this workspace so it never
-    // duplicates the parent workspace row on L0 Main Agent or on inactive background workspaces.
-    const showReturnToRoot = isActiveWorkspace && Boolean(activeSub);
-    const rootBtn = document.createElement("button");
-    rootBtn.type = "button";
-    rootBtn.setAttribute("data-testid", "paseo-finder-left-sidebar-subagent-root");
-    rootBtn.setAttribute("aria-current", !showReturnToRoot ? "true" : "false");
-    Object.assign(rootBtn.style, {
-      display: showReturnToRoot ? "flex" : "none",
-      alignItems: "center",
-      justifyContent: "space-between",
-      gap: "6px",
-      padding: "3px 6px",
-      borderRadius: "5px",
-      border: "none",
-      backgroundColor: "transparent",
-      color: tokens.foregroundMuted,
-      fontSize: "11px",
-      cursor: "pointer",
-      textAlign: "left",
-    });
-    const rootLeft = document.createElement("span");
-    rootLeft.textContent = zh ? "↩ L0 主会话" : "↩ L0 Main Agent";
-    Object.assign(rootLeft.style, {
-      fontSize: "11px",
-      fontWeight: "500",
-      color: tokens.foregroundMuted,
-    });
-    rootBtn.appendChild(rootLeft);
-    rootBtn.addEventListener("click", (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      if (
-        !openOrFocusSubagentOrRootTabInApp(
-          {
-            workspaceId: tree.workspaceId,
-            parentAgentId: tree.agentId,
-            subagentId: null,
-          },
-          document,
-          window,
-        )
-      ) {
-        void openDrawer({
-          agentId: tree.agentId,
-          workspaceId: tree.workspaceId,
-          conversationId: tree.rootConversationId,
-          layoutMode: "docked-right",
-        });
-      }
-    });
-    container.appendChild(rootBtn);
+    const omitHeader = Boolean(plan.omitHeaderWhenDirect);
 
-    for (const sub of tree.flatSubagents) {
-      const sc = statusColors(sub.status, tokens);
-      const isSubActive = isActiveWorkspace && activeSub?.conversationId === sub.conversationId;
-      const parentSub =
-        sub.depth >= 2
-          ? tree.flatSubagents.find(
-              (p) =>
-                normalizeSubagentArchiveId(p.conversationId) ===
-                normalizeSubagentArchiveId(sub.parentConversationId),
-            )
-          : null;
-      const itemBtn = document.createElement("button");
-      itemBtn.type = "button";
-      itemBtn.setAttribute(
-        "data-testid",
-        `paseo-finder-left-sidebar-subagent-${sub.conversationId.slice(0, 8)}`,
-      );
-      itemBtn.setAttribute("data-depth", String(sub.depth));
-      itemBtn.setAttribute("aria-current", isSubActive ? "true" : "false");
-      const indentPx = Math.max(0, (sub.depth - 1) * 10);
-      Object.assign(itemBtn.style, {
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: "6px",
-        marginLeft: `${indentPx}px`,
-        padding: "3px 6px",
-        borderRadius: "5px",
-        border: `1px solid ${isSubActive ? tokens.border : "transparent"}`,
-        backgroundColor: isSubActive ? tokens.surface2 : "transparent",
-        color: isSubActive ? tokens.foreground : tokens.foregroundMuted,
-        fontSize: "11px",
-        cursor: "pointer",
-        textAlign: "left",
+    if (!omitHeader) {
+      const headerRow = document.createElement("div");
+      headerRow.className = "pff-row";
+      headerRow.setAttribute("role", "button");
+      headerRow.setAttribute("tabindex", "0");
+      headerRow.setAttribute("data-testid", SUBAGENTS_LEFT_SIDEBAR_TOGGLE_TESTID);
+      headerRow.setAttribute(SUBAGENTS_LEFT_SIDEBAR_WS_ATTR, normWs);
+      headerRow.setAttribute("data-dot-kind", plan.headerDotKind);
+      headerRow.title = plan.headerTooltip;
+      headerRow.style.marginLeft = `${SIDEBAR_TREE_INDENT_PX}px`;
+      headerRow.style.height = "28px";
+      const headerHasNext = !plan.collapsed || clearedForTree > 0;
+      appendTreeConnectors(document, headerRow, {
+        hasNext: headerHasNext,
+        connectorLeftPx: SIDEBAR_TREE_CONNECTOR_X_PX - SIDEBAR_TREE_INDENT_PX,
       });
 
-      const leftPart = document.createElement("div");
-      Object.assign(leftPart.style, {
-        display: "flex",
+      const headerLeft = document.createElement("div");
+      Object.assign(headerLeft.style, {
+        display: "inline-flex",
         alignItems: "center",
         gap: "6px",
         minWidth: "0",
-        flex: "1",
+        flex: "1 1 auto",
       });
 
-      const dot = document.createElement("span");
-      Object.assign(dot.style, {
-        width: "5px",
-        height: "5px",
-        borderRadius: "999px",
-        backgroundColor: sc.dot,
+      const headerDot = document.createElement("span");
+      headerDot.setAttribute("data-testid", SUBAGENTS_LEFT_SIDEBAR_HEADER_DOT_TESTID);
+      headerDot.setAttribute("data-dot-kind", plan.headerDotKind);
+      applySidebarDotStyle(headerDot, plan.headerDotKind, tokens, 6);
+
+      const headerLabel = document.createElement("span");
+      headerLabel.className = "pff-title";
+      headerLabel.textContent = `${plan.collapsed ? "▸" : "▾"} ${plan.headerLabel}`;
+      Object.assign(headerLabel.style, {
+        fontSize: "11.5px",
+        fontWeight: plan.inProgress ? "500" : "400",
+        color: plan.inProgress ? tokens.foreground : tokens.foregroundMuted,
+        fontVariantNumeric: "tabular-nums",
+      });
+
+      headerLeft.appendChild(headerDot);
+      headerLeft.appendChild(headerLabel);
+      headerRow.appendChild(headerLeft);
+
+      const headerRight = document.createElement("div");
+      Object.assign(headerRight.style, {
+        display: "inline-flex",
+        alignItems: "center",
+        gap: "4px",
         flexShrink: "0",
       });
 
-      const nameEl = document.createElement("span");
-      const shortName = formatSubagentDisplayName(sub, parentSub, 24);
-      const fullSubTitle = formatSubagentDisplayName(sub, null, 60);
-      nameEl.textContent = `L${sub.depth} ${shortName}`;
-      Object.assign(nameEl.style, {
-        fontSize: "11px",
-        fontWeight: isSubActive ? "600" : "500",
-        color: isSubActive ? tokens.foreground : tokens.foregroundMuted,
-        overflow: "hidden",
-        textOverflow: "ellipsis",
-        whiteSpace: "nowrap",
+      if (plan.showBoardButton) {
+        const boardBtn = document.createElement("button");
+        boardBtn.type = "button";
+        boardBtn.setAttribute("data-testid", SUBAGENTS_LEFT_SIDEBAR_BOARD_BTN_TESTID);
+        boardBtn.setAttribute(SUBAGENTS_LEFT_SIDEBAR_WS_ATTR, normWs);
+        boardBtn.textContent = zh ? "看板" : "Board";
+        boardBtn.title = zh
+          ? `打开 ${tree.swarmMeta?.title ?? "Swarm"} 实时看板`
+          : `Open live Swarm Board (${tree.swarmMeta?.title ?? "Swarm"})`;
+        Object.assign(boardBtn.style, {
+          flexShrink: "0",
+          padding: "1px 6px",
+          borderRadius: "4px",
+          border: `1px solid ${tokens.border}`,
+          backgroundColor: "transparent",
+          color: tokens.foregroundMuted,
+          fontSize: "10px",
+          fontWeight: "500",
+          lineHeight: "14px",
+          cursor: "pointer",
+        });
+        boardBtn.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (!isActiveWorkspace) {
+            const focused = focusWorkspaceInApp(
+              tree.workspaceId,
+              null,
+              document as never,
+              window as never,
+            );
+            if (!focused) {
+              targetWsRow?.click();
+            }
+          }
+          requestOpenSwarmWorkspacePanel({
+            tab: "swarm",
+            workspaceId: tree.workspaceId,
+          });
+        });
+        headerRight.appendChild(boardBtn);
+      }
+
+      if (!plan.inProgress) {
+        headerRow.setAttribute("data-clearable", "true");
+        const clearGroupBtn = createChildRowClearButton(document, {
+          zh,
+          canClear: true,
+          title: zh ? "从侧边栏清除此组" : "Clear group from sidebar",
+          onClear: () => {
+            const nowMs = Date.now();
+            dismissChildren(window, [
+              {
+                id: tree.agentId || tree.rootConversationId,
+                parentWorkspaceId: normWs,
+                kind: plan.kind === "swarm" ? "swarm-tree" : "internal-subagent",
+                title: plan.headerLabel,
+                clearedAtMs: nowMs,
+                lastActivityAtClearMs: maxTreeActivityMs ?? nowMs,
+              },
+            ]);
+            rerenderSidebarNow();
+          },
+        });
+        if (clearGroupBtn) {
+          headerRight.appendChild(clearGroupBtn);
+        }
+      }
+
+      if (headerRight.childNodes.length > 0) {
+        headerRow.appendChild(headerRight);
+      }
+
+      bindAccessibleRowActivation(headerRow, (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const nextCollapsed = !plan.collapsed;
+        collapsedByWorkspaceId.set(normWs, nextCollapsed);
+        persistWorkspaceCollapsedMap();
+        rerenderSidebarNow();
       });
+      container.appendChild(headerRow);
+    }
 
-      leftPart.appendChild(dot);
-      leftPart.appendChild(nameEl);
+    if (plan.collapsed) {
+      if (clearedForTree > 0) {
+        const restoreRow = createClearedRestoreRow(document, {
+          count: clearedForTree,
+          zh,
+          indentPx: SIDEBAR_TREE_INDENT_PX,
+          connectorLeftPx: SIDEBAR_TREE_CONNECTOR_X_PX - SIDEBAR_TREE_INDENT_PX,
+          hasNext: false,
+          onRestore: restoreTreeCleared,
+        });
+        if (restoreRow) container.appendChild(restoreRow);
+      }
+      return container;
+    }
 
-      const metaEl = document.createElement("span");
-      const finishedClock =
-        sub.status !== "running" && sub.updatedAt
-          ? formatConciseLocalFinishedTime(sub.updatedAt)
-          : "";
-      const statusWord = formatStatusLabel(sub.status, zh);
-      metaEl.textContent = finishedClock || statusWord;
-      const fullParentHint = parentSub
-        ? `↖ L${parentSub.depth} ${formatSubagentDisplayName(parentSub, null, 28)} · `
-        : "";
-      const timeTip = sub.updatedAt ? ` · ${formatFullLocalFinishedTooltip(sub.updatedAt)}` : "";
-      itemBtn.title = `L${sub.depth} ${fullSubTitle} (${fullParentHint}${statusWord} · ${sub.stepCount} steps${timeTip})`;
-      Object.assign(metaEl.style, {
-        fontSize: "10px",
+    // Root L0 row inside Left Sidebar Tree:
+    // Show ONLY when the user is actively viewing an L1/L2+ subagent inside this workspace so it never
+    // duplicates the parent workspace row on L0 Main Agent or on inactive background workspaces.
+    const showReturnToRoot = isActiveWorkspace && Boolean(activeSub);
+    if (showReturnToRoot) {
+      const rootRow = document.createElement("div");
+      rootRow.className = "pff-row";
+      rootRow.setAttribute("role", "button");
+      rootRow.setAttribute("tabindex", "0");
+      rootRow.setAttribute("data-testid", SUBAGENTS_LEFT_SIDEBAR_ROOT_TESTID);
+      rootRow.setAttribute("aria-current", "false");
+      rootRow.style.marginLeft = `${SIDEBAR_TREE_INDENT_PX}px`;
+      rootRow.style.height = "26px";
+      appendTreeConnectors(document, rootRow, {
+        hasNext: plan.visibleRows.length > 0 || clearedForTree > 0,
+        connectorLeftPx: SIDEBAR_TREE_CONNECTOR_X_PX - SIDEBAR_TREE_INDENT_PX,
+      });
+      const rootLeft = document.createElement("span");
+      rootLeft.className = "pff-title";
+      rootLeft.textContent =
+        plan.kind === "swarm"
+          ? zh
+            ? "↩ 主协调会话"
+            : "↩ Coordinator"
+          : zh
+            ? "↩ L0 主会话"
+            : "↩ L0 Main Agent";
+      Object.assign(rootLeft.style, {
+        fontSize: "11.5px",
+        fontWeight: "500",
         color: tokens.foregroundMuted,
-        flexShrink: "0",
       });
-
-      itemBtn.appendChild(leftPart);
-      itemBtn.appendChild(metaEl);
-
-      itemBtn.addEventListener("click", (ev) => {
+      rootRow.appendChild(rootLeft);
+      bindAccessibleRowActivation(rootRow, (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
         if (
-          !ev.shiftKey &&
+          !openOrFocusSubagentOrRootTabInApp(
+            {
+              workspaceId: tree.workspaceId,
+              parentAgentId: tree.agentId,
+              subagentId: null,
+            },
+            document,
+            window,
+          )
+        ) {
+          void openDrawer({
+            agentId: tree.agentId,
+            workspaceId: tree.workspaceId,
+            conversationId: tree.rootConversationId,
+            layoutMode: "docked-right",
+          });
+        }
+      });
+      container.appendChild(rootRow);
+    }
+
+    const hasFoldToggle = plan.foldedCount > 0 || (showFolded && plan.kind === "swarm");
+    const hasFooterAfterRows = hasFoldToggle || clearedForTree > 0;
+
+    plan.visibleRows.forEach((rowModel, rowIdx) => {
+      const sub = rowModel.node;
+      const itemRow = document.createElement("div");
+      itemRow.className = "pff-row";
+      itemRow.setAttribute("role", "button");
+      itemRow.setAttribute("tabindex", "0");
+      itemRow.setAttribute(
+        "data-testid",
+        `${SUBAGENTS_LEFT_SIDEBAR_ITEM_TESTID_PREFIX}${sub.conversationId.slice(0, 8)}`,
+      );
+      itemRow.setAttribute("data-depth", String(sub.depth));
+      itemRow.setAttribute("data-dot-kind", rowModel.dotKind);
+      if (sub.swarmMemberState) {
+        itemRow.setAttribute("data-swarm-state", sub.swarmMemberState);
+      }
+      itemRow.setAttribute("aria-current", rowModel.isActive ? "true" : "false");
+      itemRow.style.marginLeft = `${SIDEBAR_TREE_INDENT_PX + rowModel.indentPx}px`;
+      if (rowModel.dotKind === "retired" && !rowModel.isActive) {
+        itemRow.style.opacity = "0.75";
+      }
+
+      const isLastVisibleRow = rowIdx === plan.visibleRows.length - 1;
+      appendTreeConnectors(document, itemRow, {
+        hasNext: !isLastVisibleRow || hasFooterAfterRows,
+        connectorLeftPx: SIDEBAR_TREE_CONNECTOR_X_PX - SIDEBAR_TREE_INDENT_PX,
+      });
+
+      const dot = document.createElement("span");
+      dot.setAttribute("data-dot-kind", rowModel.dotKind);
+      applySidebarDotStyle(dot, rowModel.dotKind, tokens, 6);
+
+      const subBrandCmp =
+        sub.model || sub.provider || tree.model
+          ? compareSessionBrands(
+              { provider: sub.provider || "antigravity", model: sub.model || tree.model },
+              { provider: "antigravity", model: tree.model },
+            )
+          : null;
+      const subBrandEl = subBrandCmp
+        ? createModelBrandIconElement({
+            doc: document,
+            comparison: subBrandCmp,
+            mode: modelIconsMode,
+            theme: tokens,
+            sizePx: 13,
+            statusPip: resolveModelBrandStatusPip({
+              state: rowModel.dotKind,
+              standbyRing: true,
+            }),
+            pipCutoutBg: rowModel.isActive ? tokens.surfaceSidebarSelected : tokens.surfaceSidebar,
+          })
+        : null;
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "pff-title";
+      nameEl.textContent = rowModel.displayName;
+      Object.assign(nameEl.style, {
+        fontWeight: rowModel.isActive
+          ? "600"
+          : rowModel.dotKind === "working"
+            ? "500"
+            : "400",
+        color: rowModel.isActive
+          ? tokens.foreground
+          : rowModel.dotKind === "working"
+            ? tokens.foreground
+            : rowModel.muted
+              ? tokens.foregroundExtraMuted
+              : tokens.foregroundMuted,
+      });
+
+      const modelTag = subBrandCmp
+        ? createCompactModelTagElement(document, {
+            comparison: subBrandCmp,
+            mode: modelBadgesMode,
+            tokens,
+            selected: rowModel.isActive,
+            win: window,
+          })
+        : null;
+
+      const tail = document.createElement("span");
+      tail.className = "pff-tail";
+
+      const metaEl = document.createElement("span");
+      metaEl.className = "pff-age";
+      metaEl.textContent = rowModel.rightLabel;
+      metaEl.style.color =
+        rowModel.dotKind === "working" ? tokens.foregroundMuted : tokens.foregroundExtraMuted;
+      tail.appendChild(metaEl);
+
+      const canClearSub = rowModel.dotKind !== "working" && sub.status !== "running";
+      if (canClearSub) {
+        itemRow.setAttribute("data-clearable", "true");
+        const clearBtn = createChildRowClearButton(document, {
+          zh,
+          canClear: true,
+          onClear: () => {
+            const nowMs = Date.now();
+            const parsedMs = sub.updatedAt ? Date.parse(sub.updatedAt) : Number.NaN;
+            dismissChildren(window, [
+              {
+                id: normalizeSubagentArchiveId(sub.conversationId),
+                parentWorkspaceId: normWs,
+                kind: "internal-subagent",
+                title: rowModel.displayName,
+                clearedAtMs: nowMs,
+                lastActivityAtClearMs: Number.isFinite(parsedMs) ? parsedMs : nowMs,
+              },
+            ]);
+            rerenderSidebarNow();
+          },
+        });
+        if (clearBtn) tail.appendChild(clearBtn);
+      }
+
+      const fullSubTitle = formatSubagentDisplayName(sub, null, 60);
+      const fullParentHint = rowModel.parentDisplayName ? `↖ ${rowModel.parentDisplayName} · ` : "";
+      const modelTip =
+        subBrandCmp && subBrandCmp.child.brand !== "unknown"
+          ? ` · ${subBrandCmp.child.summary}`
+          : "";
+      const timeTip = sub.updatedAt ? ` · ${formatFullLocalFinishedTooltip(sub.updatedAt)}` : "";
+      const isSubRunning = sub.status === "running" || sub.swarmMemberState === "working";
+      const activityTip = isSubRunning && sub.liveActivity ? ` · ${sub.liveActivity}` : "";
+      const stateTip =
+        rowModel.dotKind === "standby"
+          ? zh
+            ? "待命（看板监听中）"
+            : "Standby (asleep on board)"
+          : rowModel.dotKind === "retired"
+            ? zh
+              ? "已结束"
+              : "Retired"
+            : formatStatusLabel(sub.status, zh);
+      const levelTip = plan.showDepthPrefix ? `L${sub.depth} ` : "";
+      itemRow.title = `${levelTip}${fullSubTitle} (${fullParentHint}${stateTip}${modelTip}${activityTip} · ${sub.stepCount} steps${timeTip})`;
+
+      itemRow.appendChild(subBrandEl ?? dot);
+      itemRow.appendChild(nameEl);
+      if (modelTag) itemRow.appendChild(modelTag);
+      itemRow.appendChild(tail);
+
+      bindAccessibleRowActivation(itemRow, (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const isShift = "shiftKey" in ev && Boolean(ev.shiftKey);
+        if (
+          !isShift &&
           openOrFocusSubagentOrRootTabInApp(
             {
               workspaceId: tree.workspaceId,
@@ -3112,8 +4590,72 @@ export function installDesktopSubagentsTreeEnhancer(
         });
       });
 
-      container.appendChild(itemBtn);
+      container.appendChild(itemRow);
+    });
+
+    if (plan.foldedCount > 0) {
+      const moreRow = document.createElement("div");
+      moreRow.className = "pff-row";
+      moreRow.setAttribute("role", "button");
+      moreRow.setAttribute("tabindex", "0");
+      moreRow.setAttribute("data-testid", SUBAGENTS_LEFT_SIDEBAR_MORE_TESTID);
+      moreRow.setAttribute(SUBAGENTS_LEFT_SIDEBAR_WS_ATTR, normWs);
+      moreRow.style.marginLeft = `${SIDEBAR_TREE_INDENT_PX}px`;
+      moreRow.style.height = "24px";
+      moreRow.style.fontSize = "11px";
+      moreRow.style.color = tokens.foregroundExtraMuted;
+      moreRow.textContent = plan.foldedSummaryLabel;
+      moreRow.title = zh
+        ? "点击展开其余待命或监控成员"
+        : "Click to show standby, retired, or monitor workers";
+      appendTreeConnectors(document, moreRow, {
+        hasNext: clearedForTree > 0,
+        connectorLeftPx: SIDEBAR_TREE_CONNECTOR_X_PX - SIDEBAR_TREE_INDENT_PX,
+      });
+      bindAccessibleRowActivation(moreRow, (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        showFoldedByWorkspaceId.set(normWs, true);
+        rerenderSidebarNow();
+      });
+      container.appendChild(moreRow);
+    } else if (showFolded && plan.kind === "swarm") {
+      const lessRow = document.createElement("div");
+      lessRow.className = "pff-row";
+      lessRow.setAttribute("role", "button");
+      lessRow.setAttribute("tabindex", "0");
+      lessRow.setAttribute("data-testid", SUBAGENTS_LEFT_SIDEBAR_LESS_TESTID);
+      lessRow.setAttribute(SUBAGENTS_LEFT_SIDEBAR_WS_ATTR, normWs);
+      lessRow.style.marginLeft = `${SIDEBAR_TREE_INDENT_PX}px`;
+      lessRow.style.height = "24px";
+      lessRow.style.fontSize = "11px";
+      lessRow.style.color = tokens.foregroundExtraMuted;
+      lessRow.textContent = zh ? "收起待命成员" : "Hide standby";
+      appendTreeConnectors(document, lessRow, {
+        hasNext: clearedForTree > 0,
+        connectorLeftPx: SIDEBAR_TREE_CONNECTOR_X_PX - SIDEBAR_TREE_INDENT_PX,
+      });
+      bindAccessibleRowActivation(lessRow, (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        showFoldedByWorkspaceId.delete(normWs);
+        rerenderSidebarNow();
+      });
+      container.appendChild(lessRow);
     }
+
+    if (clearedForTree > 0) {
+      const restoreRow = createClearedRestoreRow(document, {
+        count: clearedForTree,
+        zh,
+        indentPx: SIDEBAR_TREE_INDENT_PX,
+        connectorLeftPx: SIDEBAR_TREE_CONNECTOR_X_PX - SIDEBAR_TREE_INDENT_PX,
+        hasNext: false,
+        onRestore: restoreTreeCleared,
+      });
+      if (restoreRow) container.appendChild(restoreRow);
+    }
+
     return container;
   };
 
@@ -3130,8 +4672,18 @@ export function installDesktopSubagentsTreeEnhancer(
 
     const zh = isZh();
     const tokens = syncPaseoThemeCssVariables(document as never, window as never);
+    const sidebarPrefs = readSwarmSidebarPrefs();
     const activeNormWs = scope.workspaceId;
     const mountedContainers = new Set<HTMLElement>();
+    const statsAccum = {
+      visibleCount: 0,
+      activeSwarms: 0,
+      standbySwarms: 0,
+      hiddenInactiveFinished: 0,
+      foldedWorkers: 0,
+      hiddenMonitors: 0,
+      clearedCount: 0,
+    };
 
     for (const [normWs, wsTree] of workspaceTreesByWsId.entries()) {
       const mounted = renderSingleWorkspaceLeftSidebarTree(
@@ -3140,29 +4692,79 @@ export function installDesktopSubagentsTreeEnhancer(
         normWs === activeNormWs,
         zh,
         tokens,
+        sidebarPrefs,
+        statsAccum,
       );
       if (mounted) {
         mountedContainers.add(mounted);
       }
     }
 
+    sidebarClientStats.prefs = sidebarPrefs;
+    sidebarClientStats.trackedWorkspaces = workspaceTreesByWsId.size;
+    sidebarClientStats.visibleCount = statsAccum.visibleCount;
+    sidebarClientStats.activeSwarms = statsAccum.activeSwarms;
+    sidebarClientStats.standbySwarms = statsAccum.standbySwarms;
+    sidebarClientStats.hiddenInactiveFinished = statsAccum.hiddenInactiveFinished;
+    sidebarClientStats.foldedWorkers = statsAccum.foldedWorkers;
+    sidebarClientStats.hiddenMonitors = statsAccum.hiddenMonitors;
+    sidebarClientStats.clearedCount = statsAccum.clearedCount;
+    sidebarClientStats.renderedAt = new Date().toISOString();
+
     const allLeftTrees = Array.from(
-      document.querySelectorAll<HTMLElement>('[data-testid="paseo-finder-left-sidebar-subagents"]'),
+      document.querySelectorAll<HTMLElement>(`[data-testid="${SUBAGENTS_LEFT_SIDEBAR_BLOCK_TESTID}"]`),
     );
     for (const el of allLeftTrees) {
       if (!mountedContainers.has(el)) {
+        const orphanWs = el.getAttribute(SUBAGENTS_LEFT_SIDEBAR_WS_ATTR);
+        if (orphanWs && mountedLeftBlocksByWs.get(orphanWs)?.node === el) {
+          mountedLeftBlocksByWs.delete(orphanWs);
+        }
         el.remove();
       }
     }
+    for (const [wsKey, trackedEntry] of Array.from(mountedLeftBlocksByWs.entries())) {
+      if (!mountedContainers.has(trackedEntry.node)) {
+        mountedLeftBlocksByWs.delete(wsKey);
+      }
+    }
+    syncCoexistenceStyle();
   };
 
   const archiveFinishedSubagentsForTree = (tree: SubagentAgentTree | null) => {
     if (!tree || tree.flatSubagents.length === 0) return;
-    const finishedIds = tree.flatSubagents
-      .filter((s) => s.status !== "running")
-      .flatMap((s) => [s.conversationId, `vec-subagent:${s.conversationId}`]);
-    if (finishedIds.length === 0) return;
-    markSubagentsArchivedForAgent(tree.agentId, finishedIds, window);
+    const normTreeWs = normalizeWorkspaceKey(tree.workspaceId) ?? "";
+    const finishedSubs = tree.flatSubagents.filter((s) => s.status !== "running");
+    if (finishedSubs.length === 0) return;
+    const nowMs = Date.now();
+    dismissChildren(
+      window,
+      finishedSubs.map((s) => {
+        const parsedMs = s.updatedAt ? Date.parse(s.updatedAt) : Number.NaN;
+        return {
+          id: normalizeSubagentArchiveId(s.conversationId),
+          parentWorkspaceId: normTreeWs,
+          kind: "internal-subagent" as const,
+          title: formatSubagentDisplayName(s, null, 40),
+          clearedAtMs: nowMs,
+          lastActivityAtClearMs: Number.isFinite(parsedMs) ? parsedMs : nowMs,
+        };
+      }),
+    );
+    const finishedIds = finishedSubs.flatMap((s) => [
+      s.conversationId,
+      `vec-subagent:${s.conversationId}`,
+    ]);
+
+    // F8 (E13): Keep the native subagents pill suppressed before clicking its archive button
+    // and removing our bar so it never flashes visible while Paseo processes the clear.
+    const nativeHeaderDuringClear = document.querySelector<HTMLElement>(
+      '[data-testid="subagents-track-header"]',
+    );
+    if (nativeHeaderDuringClear) {
+      nativeHeaderDuringClear.setAttribute(SUBAGENTS_NATIVE_TRACK_SUPPRESS_ATTR, "1");
+      syncCoexistenceStyle();
+    }
 
     // Also invoke Paseo's native useProviderSubagentStore.hideFromTrack or click the native Archive button if mounted
     const nativeArchiveBtn = queryFirstVisible<HTMLElement>(
@@ -3188,7 +4790,6 @@ export function installDesktopSubagentsTreeEnhancer(
         }
       }
     }
-    const normTreeWs = normalizeWorkspaceKey(tree.workspaceId);
     if (normTreeWs) {
       collapsedByWorkspaceId.set(normTreeWs, true);
       persistWorkspaceCollapsedMap();
@@ -3390,11 +4991,12 @@ export function installDesktopSubagentsTreeEnhancer(
       }
       const parentFlex = pillTextEl.parentElement ?? nativeHeader;
       let doneDot = parentFlex.querySelector<HTMLElement>(
-        '[data-testid="paseo-finder-native-pill-done-dot"]',
+        `[data-testid="${SUBAGENTS_NATIVE_PILL_DONE_DOT_TESTID}"]`,
       );
       if (!doneDot) {
         doneDot = document.createElement("span");
-        doneDot.setAttribute("data-testid", "paseo-finder-native-pill-done-dot");
+        doneDot.setAttribute("data-testid", SUBAGENTS_NATIVE_PILL_DONE_DOT_TESTID);
+        doneDot.setAttribute("data-paseo-finder-injected", "true");
         parentFlex.insertBefore(doneDot, pillTextEl);
       }
       Object.assign(doneDot.style, {
@@ -3462,11 +5064,11 @@ export function installDesktopSubagentsTreeEnhancer(
       if (immediateParent && activeSub.depth >= 2) {
         const parentShort = formatSubagentDisplayName(immediateParent, null, 24);
         parentCalloutOpenBtn.setAttribute(
-          "data-vec-parent-subagent-cid",
+          SUBAGENTS_CALLOUT_PARENT_CID_ATTR,
           immediateParent.conversationId,
         );
-        parentCalloutOpenBtn.setAttribute("data-vec-parent-agent-id", tree.agentId);
-        parentCalloutOpenBtn.setAttribute("data-vec-workspace-id", tree.workspaceId);
+        parentCalloutOpenBtn.setAttribute(SUBAGENTS_CALLOUT_PARENT_AGENT_ATTR, tree.agentId);
+        parentCalloutOpenBtn.setAttribute(SUBAGENTS_CALLOUT_WORKSPACE_ATTR, tree.workspaceId);
         // Paseo's native button already renders a leading return-arrow SVG icon (`↶`), so omit `↩ ` text prefix.
         const btnLabel = zh
           ? `返回 L${immediateParent.depth} ${parentShort}`
@@ -3489,7 +5091,7 @@ export function installDesktopSubagentsTreeEnhancer(
           (el) =>
             el.children.length === 0 &&
             !parentCalloutOpenBtn.contains(el) &&
-            !el.closest('[data-testid="paseo-finder-callout-open-root"]') &&
+            !el.closest(`[data-testid="${SUBAGENTS_CALLOUT_OPEN_ROOT_TESTID}"]`) &&
             (el.textContent ?? "").trim().length > 0,
         );
         const titleLeaf = calloutLeaves[calloutLeaves.length - 1];
@@ -3501,12 +5103,13 @@ export function installDesktopSubagentsTreeEnhancer(
 
         // Mount a secondary `[Main Agent]` button right next to `parent-agent-callout-open` for direct root jump
         let rootJumpBtn = parentCallout.querySelector<HTMLButtonElement>(
-          '[data-testid="paseo-finder-callout-open-root"]',
+          `[data-testid="${SUBAGENTS_CALLOUT_OPEN_ROOT_TESTID}"]`,
         );
         if (!rootJumpBtn && parentCalloutOpenBtn.parentElement) {
           rootJumpBtn = document.createElement("button");
           rootJumpBtn.type = "button";
-          rootJumpBtn.setAttribute("data-testid", "paseo-finder-callout-open-root");
+          rootJumpBtn.setAttribute("data-testid", SUBAGENTS_CALLOUT_OPEN_ROOT_TESTID);
+          rootJumpBtn.setAttribute("data-paseo-finder-injected", "true");
           parentCalloutOpenBtn.insertAdjacentElement("afterend", rootJumpBtn);
           rootJumpBtn.addEventListener("click", (ev) => {
             ev.preventDefault();
@@ -3541,8 +5144,8 @@ export function installDesktopSubagentsTreeEnhancer(
           });
         }
       } else {
-        parentCalloutOpenBtn.removeAttribute("data-vec-parent-subagent-cid");
-        parentCallout.querySelector('[data-testid="paseo-finder-callout-open-root"]')?.remove();
+        parentCalloutOpenBtn.removeAttribute(SUBAGENTS_CALLOUT_PARENT_CID_ATTR);
+        parentCallout.querySelector(`[data-testid="${SUBAGENTS_CALLOUT_OPEN_ROOT_TESTID}"]`)?.remove();
         const btnLabel = zh ? "返回 L0 主会话" : "Back to L0 Main Agent";
         const btnTextLeaf =
           Array.from(parentCalloutOpenBtn.querySelectorAll<HTMLElement>("div, span")).find(
@@ -3557,7 +5160,7 @@ export function installDesktopSubagentsTreeEnhancer(
     // 2. Penetrated Multi-Level Subagents Hierarchy Bar:
     // Mounts above `[data-testid="agent-composer"]` on Main Agent (L0) AND above `[data-testid="parent-agent-callout"]` inside Subagent 1 / Subagent 2!
     const allExistingBars = Array.from(
-      document.querySelectorAll<HTMLElement>('[data-testid="paseo-finder-subagents-bar"]'),
+      document.querySelectorAll<HTMLElement>(`[data-testid="${SUBAGENTS_COMPOSER_BAR_TESTID}"]`),
     );
     const hasSubagents = Boolean(
       scope.scopeKey &&
@@ -3570,15 +5173,16 @@ export function installDesktopSubagentsTreeEnhancer(
     );
     const restoreSuppressedNativeTracks = () => {
       const suppressed = Array.from(
-        document.querySelectorAll<HTMLElement>('[data-vec-suppressed-by-unified-bar="1"]'),
+        document.querySelectorAll<HTMLElement>(`[${SUBAGENTS_NATIVE_TRACK_SUPPRESS_ATTR}="1"]`),
       );
       for (const el of suppressed) {
-        el.removeAttribute("data-vec-suppressed-by-unified-bar");
-        el.style.display = "";
+        el.removeAttribute(SUBAGENTS_NATIVE_TRACK_SUPPRESS_ATTR);
       }
     };
 
     if (!hasSubagents || !tree || isArchivedDone) {
+      // Own removal: clear tracker before removing so E4 never treats this as a foreign removal.
+      mountedComposerBarRef = null;
       for (const b of allExistingBars) b.remove();
       if (!isArchivedDone) {
         restoreSuppressedNativeTracks();
@@ -3604,31 +5208,55 @@ export function installDesktopSubagentsTreeEnhancer(
 
       if (hostParent) {
         // Prevent double-surface visual echo: when the unified L1+L2 bar is mounted above the L0 composer,
-        // hide Paseo's L1-only `[1 subagent]` ComposerTrackPill right above it so counts/rows never clash.
+        // hide Paseo's L1-only `[1 subagent]` ComposerTrackPill via our own marker attribute + stylesheet rule
+        // (never legacy `data-vec-suppressed-by-unified-bar` or inline `style.display`, E1 + E3).
         const visibleNativeHeader = !activeSub
           ? queryFirstVisible<HTMLElement>(document, '[data-testid="subagents-track-header"]', window)
           : null;
         if (visibleNativeHeader) {
-          visibleNativeHeader.setAttribute("data-vec-suppressed-by-unified-bar", "1");
-          visibleNativeHeader.style.display = "none";
+          visibleNativeHeader.setAttribute(SUBAGENTS_NATIVE_TRACK_SUPPRESS_ATTR, "1");
         }
         let bar = allExistingBars.find((b) => b.parentElement === hostParent) ?? null;
+        // E4: If our previously mounted composer pill bar disappeared while its host container
+        // is still in the document and the data still calls for it, record a foreign-remove flap.
+        if (
+          mountedComposerBarRef &&
+          mountedComposerBarRef.el !== bar &&
+          mountedComposerBarRef.el.isConnected === false &&
+          mountedComposerBarRef.hostParent.isConnected !== false &&
+          hostParent.isConnected !== false
+        ) {
+          mountedComposerBarRef = null;
+          recordFlap(
+            {
+              module: SUBAGENTS_FLAP_MODULE,
+              surface: SUBAGENTS_COMPOSER_BAR_FLAP_SURFACE,
+              kind: "remove",
+              writer: "foreign",
+              trigger: SUBAGENTS_FOREIGN_REMOVE_DETAIL,
+              detail: SUBAGENTS_FOREIGN_REMOVE_DETAIL,
+            },
+            window,
+          );
+        }
         for (const b of allExistingBars) {
           if (b !== bar) b.remove();
         }
         if (!bar || bar.parentElement !== hostParent) {
           bar = document.createElement("div");
-          bar.setAttribute("data-testid", "paseo-finder-subagents-bar");
+          bar.setAttribute("data-testid", SUBAGENTS_COMPOSER_BAR_TESTID);
+          bar.setAttribute("data-paseo-finder-injected", "true");
           if (anchorEl && anchorEl.parentElement === hostParent) {
             hostParent.insertBefore(bar, anchorEl);
           } else {
             hostParent.appendChild(bar);
           }
         }
+        mountedComposerBarRef = { el: bar, hostParent };
 
-        const allDone = tree.subagentSummary.running === 0;
+        const allDone = tree.subagentSummary.running === 0 && !tree.swarmMeta?.inProgress;
         const activeCidKey = activeSub?.conversationId ?? "root";
-        const sig = `${tree.agentId}:${activeCidKey}:${tree.subagentSummary.total}:${tree.subagentSummary.running}:${tree.subagentSummary.totalSubagentSteps}:${allDone}:${zh}`;
+        const sig = `${tree.agentId}:${activeCidKey}:${tree.subagentSummary.total}:${tree.subagentSummary.running}:${tree.swarmMeta?.phase ?? ""}:${tree.subagentSummary.totalSubagentSteps}:${allDone}:${zh}`;
         if (bar.getAttribute("data-render-sig") !== sig) {
           bar.setAttribute("data-render-sig", sig);
           bar.innerHTML = "";
@@ -3657,7 +5285,7 @@ export function installDesktopSubagentsTreeEnhancer(
           // Row A: Active Lineage Breadcrumb — hidden on L0 AND hidden whenever Paseo's bottom `parent-agent-callout`
           // is already showing the lineage path & Back/Main buttons right below `pillsRow` (zero 3-row pile-up!).
           const topRow = document.createElement("div");
-          topRow.setAttribute("data-testid", "paseo-finder-subagents-lineage-row");
+          topRow.setAttribute("data-testid", SUBAGENTS_COMPOSER_LINEAGE_ROW_TESTID);
           Object.assign(topRow.style, {
             display: activeSub && !calloutAnchor ? "flex" : "none",
             alignItems: "center",
@@ -3678,7 +5306,7 @@ export function installDesktopSubagentsTreeEnhancer(
           const isRootCurrent = !activeSub;
           const rootCrumb = document.createElement("button");
           rootCrumb.type = "button";
-          rootCrumb.setAttribute("data-testid", "paseo-finder-breadcrumb-root");
+          rootCrumb.setAttribute("data-testid", SUBAGENTS_COMPOSER_ROOT_CRUMB_TESTID);
           rootCrumb.setAttribute("aria-current", isRootCurrent ? "true" : "false");
           rootCrumb.textContent = isRootCurrent
             ? zh
@@ -3737,7 +5365,7 @@ export function installDesktopSubagentsTreeEnhancer(
             ancBtn.type = "button";
             ancBtn.setAttribute(
               "data-testid",
-              `paseo-finder-breadcrumb-node-${anc.conversationId.slice(0, 8)}`,
+              `${SUBAGENTS_COMPOSER_NODE_CRUMB_PREFIX}${anc.conversationId.slice(0, 8)}`,
             );
             ancBtn.setAttribute("aria-current", isAncCurrent ? "true" : "false");
             ancBtn.textContent = isAncCurrent
@@ -3783,7 +5411,7 @@ export function installDesktopSubagentsTreeEnhancer(
           if (activeSub) {
             const stepUpBtn = document.createElement("button");
             stepUpBtn.type = "button";
-            stepUpBtn.setAttribute("data-testid", "paseo-finder-step-up-parent");
+            stepUpBtn.setAttribute("data-testid", SUBAGENTS_COMPOSER_STEP_UP_TESTID);
             const parentSub = lineageInfo.immediateParentSubagent;
             stepUpBtn.textContent = parentSub
               ? zh
@@ -3835,7 +5463,7 @@ export function installDesktopSubagentsTreeEnhancer(
 
           // Row B: Single-Row Compact Subagent Track (Paseo ComposerTrackPill geometry)
           const pillsRow = document.createElement("div");
-          pillsRow.setAttribute("data-testid", "paseo-finder-subagents-penetrated-pills");
+          pillsRow.setAttribute("data-testid", SUBAGENTS_COMPOSER_PILLS_ROW_TESTID);
           Object.assign(pillsRow.style, {
             display: "flex",
             alignItems: "center",
@@ -3846,18 +5474,39 @@ export function installDesktopSubagentsTreeEnhancer(
           });
 
           const MAX_VISIBLE_SUBAGENT_PILLS = 2;
+          const orderedBarSubagents = tree.swarmMeta
+            ? [...tree.flatSubagents].sort((a, b) => {
+                const rank = (s: FlatSubagentNode) => {
+                  if (s.status === "failed") return 1;
+                  if (!s.isSystemRoleWorker && (s.swarmMemberState === "working" || s.status === "running")) return 0;
+                  if (!s.isSystemRoleWorker && s.swarmMemberState === "waiting") return 2;
+                  if (!s.isSystemRoleWorker) return 3;
+                  return 4;
+                };
+                return rank(a) - rank(b);
+              })
+            : tree.flatSubagents;
           const visibleSubagents =
-            tree.flatSubagents.length <= MAX_VISIBLE_SUBAGENT_PILLS + 1
-              ? tree.flatSubagents
-              : tree.flatSubagents.slice(0, MAX_VISIBLE_SUBAGENT_PILLS);
-          const overflowCount = Math.max(0, tree.flatSubagents.length - visibleSubagents.length);
+            orderedBarSubagents.length <= MAX_VISIBLE_SUBAGENT_PILLS + 1
+              ? orderedBarSubagents
+              : orderedBarSubagents.slice(0, MAX_VISIBLE_SUBAGENT_PILLS);
+          const overflowCount = Math.max(0, orderedBarSubagents.length - visibleSubagents.length);
 
-          for (let idx = 0; idx < tree.flatSubagents.length; idx += 1) {
-            const sub = tree.flatSubagents[idx]!;
+          for (let idx = 0; idx < orderedBarSubagents.length; idx += 1) {
+            const sub = orderedBarSubagents[idx]!;
             const isOverflowHidden =
               idx >= visibleSubagents.length && activeSub?.conversationId !== sub.conversationId;
-            const sc = statusColors(sub.status, tokens);
             const isSubCurrent = activeSub?.conversationId === sub.conversationId;
+            const pillDotKind: SidebarDotKind =
+              sub.status === "failed"
+                ? "failed"
+                : sub.swarmMemberState === "working" || sub.status === "running"
+                  ? "working"
+                  : sub.swarmMemberState === "waiting"
+                    ? "standby"
+                    : sub.swarmMemberState === "killed" || sub.swarmMemberState === "stopped"
+                      ? "retired"
+                      : "done";
             const parentSub =
               sub.depth >= 2
                 ? tree.flatSubagents.find(
@@ -3871,7 +5520,7 @@ export function installDesktopSubagentsTreeEnhancer(
             pill.type = "button";
             pill.setAttribute(
               "data-testid",
-              `paseo-finder-subagent-pill-${sub.conversationId.slice(0, 8)}`,
+              `${SUBAGENTS_COMPOSER_PILL_PREFIX}${sub.conversationId.slice(0, 8)}`,
             );
             pill.setAttribute("data-depth", String(sub.depth));
             pill.setAttribute("aria-current", isSubCurrent ? "true" : "false");
@@ -3911,23 +5560,60 @@ export function installDesktopSubagentsTreeEnhancer(
             });
 
             const dot = document.createElement("span");
-            Object.assign(dot.style, {
-              width: "6px",
-              height: "6px",
-              borderRadius: "999px",
-              backgroundColor: sc.dot,
-              flexShrink: "0",
-            });
-            pill.appendChild(dot);
+            dot.setAttribute("data-dot-kind", pillDotKind);
+            applySidebarDotStyle(dot, pillDotKind, tokens, 6);
+
+            const pillModelIconsMode = readSubsessionModelIconMode(window);
+            const pillModelBadgesMode = readSubsessionModelBadgeMode(window);
+            const pillBrandCmp =
+              sub.model || sub.provider || tree.model
+                ? compareSessionBrands(
+                    { provider: sub.provider || "antigravity", model: sub.model || tree.model },
+                    { provider: "antigravity", model: tree.model },
+                  )
+                : null;
+            const pillBrandEl = pillBrandCmp
+              ? createModelBrandIconElement({
+                  doc: document,
+                  comparison: pillBrandCmp,
+                  mode: pillModelIconsMode,
+                  theme: tokens,
+                  sizePx: 12,
+                  statusPip: resolveModelBrandStatusPip({
+                    state: pillDotKind,
+                    standbyRing: true,
+                  }),
+                  pipCutoutBg: isSubCurrent ? tokens.surface2 : tokens.surface1,
+                })
+              : null;
+            pill.appendChild(pillBrandEl ?? dot);
 
             const txt = document.createElement("span");
             const isSwarmWorkerSub =
               (sub.subAgentType ?? "").trim().toLowerCase() === "swarm worker" &&
               Boolean((sub.role ?? "").trim());
-            txt.textContent = isSwarmWorkerSub
-              ? `@${(sub.role ?? "").trim().slice(0, 20)}`
+            const basePillLabel = isSwarmWorkerSub
+              ? `@${shortLabel}`
               : `${sub.depth >= 2 ? "↳ " : ""}L${sub.depth} ${shortLabel}`;
+            txt.textContent = basePillLabel;
             pill.appendChild(txt);
+
+            if (
+              pillBrandCmp &&
+              shouldShowModelBadge(pillModelBadgesMode, pillBrandCmp) &&
+              pillBrandCmp.child.compactModel
+            ) {
+              const pillModelSpan = document.createElement("span");
+              pillModelSpan.setAttribute("data-testid", SUBAGENTS_COMPOSER_PILL_MODEL_TESTID);
+              pillModelSpan.textContent = `· ${pillBrandCmp.child.compactModel}`;
+              Object.assign(pillModelSpan.style, {
+                fontSize: "10.5px",
+                fontWeight: "400",
+                color: tokens.foregroundExtraMuted,
+                whiteSpace: "nowrap",
+              });
+              pill.appendChild(pillModelSpan);
+            }
 
             pill.addEventListener("click", (ev) => {
               ev.preventDefault();
@@ -3959,7 +5645,7 @@ export function installDesktopSubagentsTreeEnhancer(
           if (overflowCount > 0) {
             const moreBtn = document.createElement("button");
             moreBtn.type = "button";
-            moreBtn.setAttribute("data-testid", "paseo-finder-subagent-pill-more");
+            moreBtn.setAttribute("data-testid", SUBAGENTS_COMPOSER_PILL_MORE_TESTID);
             moreBtn.textContent = zh ? `+${overflowCount} 更多` : `+${overflowCount} more`;
             moreBtn.title = zh
               ? `点击展开全部 ${tree.flatSubagents.length} 个子会话详情 (⌘⇧B)`
@@ -4007,7 +5693,7 @@ export function installDesktopSubagentsTreeEnhancer(
           if (hasSwarmWorkers) {
             const swarmBoardBtn = document.createElement("button");
             swarmBoardBtn.type = "button";
-            swarmBoardBtn.setAttribute("data-testid", "paseo-finder-open-swarm-board");
+            swarmBoardBtn.setAttribute("data-testid", SUBAGENTS_COMPOSER_BOARD_BTN_TESTID);
             swarmBoardBtn.textContent = zh ? "Swarm 看板" : "Swarm Board";
             swarmBoardBtn.title = zh
               ? "打开此会话的原生 Antigravity Swarm 实时看板 (Board · Members · Graph · Hive)"
@@ -4030,21 +5716,67 @@ export function installDesktopSubagentsTreeEnhancer(
               ev.stopPropagation();
               requestOpenSwarmWorkspacePanel({
                 tab: "swarm",
-                conversationId: tree.rootConversationId,
                 workspaceId: tree.workspaceId,
               });
             });
             rightControls.appendChild(swarmBoardBtn);
           }
 
+          const dismissedForBarIds = (() => {
+            const st = readDismissedChildrenState(window);
+            const ids: string[] = [];
+            tree.flatSubagents.forEach((s) => {
+              const cid = normalizeSubagentArchiveId(s.conversationId);
+              if (cid && st.entries[cid]) ids.push(cid);
+            });
+            if (tree.agentId && st.entries[tree.agentId]) ids.push(tree.agentId);
+            if (tree.rootConversationId && st.entries[tree.rootConversationId]) {
+              ids.push(tree.rootConversationId);
+            }
+            return ids;
+          })();
+          if (dismissedForBarIds.length > 0) {
+            const restoreBarBtn = document.createElement("button");
+            restoreBarBtn.type = "button";
+            restoreBarBtn.setAttribute("data-testid", SUBAGENTS_COMPOSER_RESTORE_BTN_TESTID);
+            restoreBarBtn.textContent = zh
+              ? `恢复 (${dismissedForBarIds.length})`
+              : `Restore (${dismissedForBarIds.length})`;
+            restoreBarBtn.title = zh
+              ? "恢复在侧边栏中已清除的子会话"
+              : "Restore cleared subagents to the sidebar";
+            Object.assign(restoreBarBtn.style, {
+              display: "inline-flex",
+              alignItems: "center",
+              height: "24px",
+              padding: "0 9px",
+              borderRadius: "999px",
+              fontSize: "11.5px",
+              fontWeight: "500",
+              cursor: "pointer",
+              backgroundColor: "transparent",
+              color: tokens.foregroundMuted,
+              border: `1px solid ${tokens.border}`,
+            });
+            restoreBarBtn.addEventListener("click", (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              restoreDismissedChildrenInStore(window, { ids: dismissedForBarIds });
+              const curScope = resolveActiveScope();
+              renderLeftSidebarSubagentsTree(getCachedTreeForScope(curScope), curScope);
+              decorateActiveAgentSubagentsDom(getCachedTreeForScope(curScope));
+            });
+            rightControls.appendChild(restoreBarBtn);
+          }
+
           if (allDone && !activeSub) {
             const archiveBtn = document.createElement("button");
             archiveBtn.type = "button";
-            archiveBtn.setAttribute("data-testid", "paseo-finder-archive-finished-subagents");
-            archiveBtn.textContent = zh ? "归档" : "Archive";
+            archiveBtn.setAttribute("data-testid", SUBAGENTS_COMPOSER_ARCHIVE_BTN_TESTID);
+            archiveBtn.textContent = zh ? "清除" : "Clear";
             archiveBtn.title = zh
-              ? "将已完成的子会话归档收起，不再在输入框上方占用空间"
-              : "Archive finished subagents and hide this bar above the composer";
+              ? "从当前视图清除已完成子会话，可随时在侧边栏或设置中一键恢复"
+              : "Clear finished subagents from view (restorable anytime)";
             Object.assign(archiveBtn.style, {
               display: "inline-flex",
               alignItems: "center",
@@ -4068,7 +5800,7 @@ export function installDesktopSubagentsTreeEnhancer(
 
           const openTreeBtn = document.createElement("button");
           openTreeBtn.type = "button";
-          openTreeBtn.setAttribute("data-testid", "paseo-finder-open-subagents-sidebar");
+          openTreeBtn.setAttribute("data-testid", SUBAGENTS_COMPOSER_SIDEBAR_BTN_TESTID);
           openTreeBtn.textContent = zh ? "侧边栏" : "Inspector";
           openTreeBtn.title = zh
             ? "展开右侧子会话与定时器树侧边栏 (⌘⇧B)"
@@ -4108,6 +5840,7 @@ export function installDesktopSubagentsTreeEnhancer(
     // 3. Decorate inline `[data-testid="tool-call-badge"]` rows for DeepCoder, DeepInvestigator, Timers, Tasks, etc.
     const badges = document.querySelectorAll<HTMLElement>('[data-testid="tool-call-badge"]');
     let subCallOccurrenceIdx = 0;
+    let inlineChipsPresent = 0;
     const contextDepth = activeSub ? activeSub.depth + 1 : 1;
     const contextSubagents = (tree?.flatSubagents ?? []).filter((s) =>
       activeSub
@@ -4121,7 +5854,7 @@ export function installDesktopSubagentsTreeEnhancer(
       if (!badge) continue;
       // Exclude our own injected chip text when classifying
       const existingChip = badge.querySelector<HTMLElement>(
-        '[data-testid="paseo-finder-inline-subagent-chip"]',
+        `[data-testid="${SUBAGENTS_INLINE_CHIP_TESTID}"]`,
       );
       const rawFullText = (badge.textContent ?? "").trim();
       const chipText = (existingChip?.textContent ?? "").trim();
@@ -4137,8 +5870,8 @@ export function installDesktopSubagentsTreeEnhancer(
       // When the session has no subagents, do not decorate generic timer/task/message badges
       if (!hasSubagents && classified.kind !== "subagent") {
         existingChip?.remove();
-        badge.removeAttribute("data-paseo-finder-subagent-kind");
-        badge.removeAttribute("data-paseo-finder-subagent-cid");
+        badge.removeAttribute(SUBAGENTS_INLINE_KIND_ATTR);
+        badge.removeAttribute(SUBAGENTS_INLINE_CID_ATTR);
         continue;
       }
 
@@ -4162,14 +5895,14 @@ export function installDesktopSubagentsTreeEnhancer(
       }
 
       badge.style.cursor = "pointer";
-      badge.setAttribute("data-paseo-finder-subagent-kind", classified.kind);
+      badge.setAttribute(SUBAGENTS_INLINE_KIND_ATTR, classified.kind);
       if (matchedSub) {
-        badge.setAttribute("data-paseo-finder-subagent-cid", matchedSub.conversationId);
+        badge.setAttribute(SUBAGENTS_INLINE_CID_ATTR, matchedSub.conversationId);
         // Deduplicate inline secondary summary text (`L1 DeepInvestigator · Role [Done · 16 steps] — Role...`)
         const secLeaves = Array.from(badge.querySelectorAll<HTMLElement>("div, span")).filter(
           (el) =>
             el.children.length === 0 &&
-            !el.closest('[data-testid="paseo-finder-inline-subagent-chip"]') &&
+            !el.closest(`[data-testid="${SUBAGENTS_INLINE_CHIP_TESTID}"]`) &&
             (el.textContent ?? "").trim().length > 0,
         );
         if (secLeaves.length >= 2) {
@@ -4208,12 +5941,14 @@ export function installDesktopSubagentsTreeEnhancer(
         : `generic:${classified.kind}:${classified.subagentName ?? ""}:${zh}`;
 
       if (existingChip && existingChip.getAttribute("data-sig") === chipSig) {
+        inlineChipsPresent += 1;
         continue;
       }
       existingChip?.remove();
 
       const chip = document.createElement("span");
-      chip.setAttribute("data-testid", "paseo-finder-inline-subagent-chip");
+      chip.setAttribute("data-testid", SUBAGENTS_INLINE_CHIP_TESTID);
+      chip.setAttribute("data-paseo-finder-injected", "true");
       chip.setAttribute("data-sig", chipSig);
 
       if (matchedSub && classified.kind === "subagent") {
@@ -4269,7 +6004,7 @@ export function installDesktopSubagentsTreeEnhancer(
           nestedBtn.type = "button";
           nestedBtn.setAttribute(
             "data-testid",
-            `paseo-finder-inline-nested-chip-${nestedChild.conversationId.slice(0, 8)}`,
+            `${SUBAGENTS_INLINE_NESTED_CHIP_PREFIX}${nestedChild.conversationId.slice(0, 8)}`,
           );
           nestedBtn.setAttribute("data-nested-subagent-cid", nestedChild.conversationId);
           nestedBtn.title = `L${nestedChild.depth} ${nestedChild.subAgentType} · ${formatStatusLabel(
@@ -4324,7 +6059,11 @@ export function installDesktopSubagentsTreeEnhancer(
       }
 
       badge.appendChild(chip);
+      inlineChipsPresent += 1;
     }
+
+    hasMountedInlineChips = inlineChipsPresent > 0;
+    syncCoexistenceStyle();
 
     // 4. Decorate `<a href="conversation://<cid>">` Markdown links and inline subagent `Role` mentions in assistant prose
     decorateConversationLinksAndSubagentMentionsInDom(tree, document, zh);
@@ -4349,8 +6088,8 @@ export function installDesktopSubagentsTreeEnhancer(
     const calloutOpenBtn = target.closest<HTMLElement>(
       '[data-testid="parent-agent-callout-open"]',
     );
-    if (calloutOpenBtn && calloutOpenBtn.getAttribute("data-vec-bypass-intercept") !== "1") {
-      const explicitParentSubCid = calloutOpenBtn.getAttribute("data-vec-parent-subagent-cid");
+    if (calloutOpenBtn && calloutOpenBtn.getAttribute(SUBAGENTS_BYPASS_INTERCEPT_ATTR) !== "1") {
+      const explicitParentSubCid = calloutOpenBtn.getAttribute(SUBAGENTS_CALLOUT_PARENT_CID_ATTR);
       const activeSub = resolveActiveSubagentNodeFromDom(curTree, document, window);
       const lineage = buildSubagentLineageChain(
         curTree,
@@ -4359,12 +6098,12 @@ export function installDesktopSubagentsTreeEnhancer(
       const targetParentSubCid =
         explicitParentSubCid || lineage.immediateParentSubagent?.conversationId || null;
       const parentAgentId =
-        calloutOpenBtn.getAttribute("data-vec-parent-agent-id") ||
+        calloutOpenBtn.getAttribute(SUBAGENTS_CALLOUT_PARENT_AGENT_ATTR) ||
         curTree?.agentId ||
         scope.agentId ||
         "";
       const workspaceId =
-        calloutOpenBtn.getAttribute("data-vec-workspace-id") ||
+        calloutOpenBtn.getAttribute(SUBAGENTS_CALLOUT_WORKSPACE_ATTR) ||
         curTree?.workspaceId ||
         scope.workspaceId ||
         null;
@@ -4453,7 +6192,7 @@ export function installDesktopSubagentsTreeEnhancer(
 
         if (!matchedSub) {
           const refNode = resolveSessionReference(targetCid);
-          if (refNode) {
+          if (refNode && !refNode.externalSource && refNode.workspaceId) {
             navigateToLineageNode(refNode, document, window);
             return;
           }
@@ -4514,7 +6253,7 @@ export function installDesktopSubagentsTreeEnhancer(
     const badge = target.closest<HTMLElement>('[data-testid="tool-call-badge"]');
     if (!badge) return;
     const existingChip = badge.querySelector<HTMLElement>(
-      '[data-testid="paseo-finder-inline-subagent-chip"]',
+      `[data-testid="${SUBAGENTS_INLINE_CHIP_TESTID}"]`,
     );
     const rawFullText = (badge.textContent ?? "").trim();
     const chipText = (existingChip?.textContent ?? "").trim();
@@ -4527,7 +6266,7 @@ export function installDesktopSubagentsTreeEnhancer(
     const hasActiveSubagents = Boolean(
       curTree && curTree.subagentSummary.total > 0 && curTree.flatSubagents.length > 0,
     );
-    if (!classified.kind && !badge.getAttribute("data-paseo-finder-subagent-kind")) {
+    if (!classified.kind && !badge.getAttribute(SUBAGENTS_INLINE_KIND_ATTR)) {
       return;
     }
     if (!hasActiveSubagents && classified.kind !== "subagent") {
@@ -4537,7 +6276,7 @@ export function installDesktopSubagentsTreeEnhancer(
     ev.preventDefault();
     ev.stopPropagation();
 
-    const boundCid = badge.getAttribute("data-paseo-finder-subagent-cid");
+    const boundCid = badge.getAttribute(SUBAGENTS_INLINE_CID_ATTR);
     const targetSub =
       (boundCid
         ? curTree?.flatSubagents.find((s) => s.conversationId === boundCid)
@@ -4583,14 +6322,21 @@ export function installDesktopSubagentsTreeEnhancer(
 
   let initialPrefetchScheduled = false;
   const syncCurrentAgentSubagents = () => {
+    if (disposed) return;
+    ensureSidebarInteractionListeners();
     if (!initialPrefetchScheduled) {
       initialPrefetchScheduled = true;
-      setTimeout(() => {
+      initialPrefetchTimer = setTimeout(() => {
+        initialPrefetchTimer = null;
+        if (disposed) return;
         void prefetchAllWorkspaceSubagentTrees(false).then(() => {
+          if (disposed) return;
           const latestScope = resolveActiveScope();
           decorateActiveAgentSubagentsDom(getCachedTreeForScope(latestScope));
         });
       }, 800);
+    } else {
+      schedulePrefetchIfSidebarRowSetChanged();
     }
     const scope = resolveActiveScope();
     if (!scope.scopeKey) {
@@ -4604,6 +6350,7 @@ export function installDesktopSubagentsTreeEnhancer(
     decorateActiveAgentSubagentsDom(cached);
     if (scopeChanged || (!cached && Boolean(document.querySelector('[data-testid="tool-call-badge"]')))) {
       void fetchScopeTree(scope, false, false).then((tree) => {
+        if (disposed) return;
         const latestScope = resolveActiveScope();
         if (latestScope.scopeKey === scope.scopeKey) {
           decorateActiveAgentSubagentsDom(tree);
@@ -4612,61 +6359,87 @@ export function installDesktopSubagentsTreeEnhancer(
     }
   };
 
-  const observer = new MutationObserver(() => {
-    if (rafId !== null) return;
-    rafId = window.requestAnimationFrame(() => {
-      rafId = null;
-      syncCurrentAgentSubagents();
-    });
-  });
-
-  if (document.body) {
-    observer.observe(document.body, { childList: true, subtree: true });
-  }
+  const domSub = subscribeDomMutations(
+    "subagents-tree",
+    () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        syncCurrentAgentSubagents();
+      });
+    },
+    {
+      doc: document,
+      win: window,
+      childListOnly: true,
+      minIntervalMs: 250,
+    },
+  );
 
   let idleTicksSinceBatchPrefetch = 0;
-  pollIntervalId = setInterval(() => {
-    const scope = resolveActiveScope();
-    const anySidebarWorkspaceRunning = Array.from(workspaceTreesByWsId.values()).some(
-      (t) => t.subagentSummary.running > 0,
-    );
-    idleTicksSinceBatchPrefetch += 1;
-    if (anySidebarWorkspaceRunning || idleTicksSinceBatchPrefetch >= 12) {
-      idleTicksSinceBatchPrefetch = 0;
-      void prefetchAllWorkspaceSubagentTrees(anySidebarWorkspaceRunning).then(() => {
-        const latestScope = resolveActiveScope();
-        decorateActiveAgentSubagentsDom(getCachedTreeForScope(latestScope));
-      });
-    }
-    if (!scope.scopeKey) return;
-    const cached = getCachedTreeForScope(scope);
-    const hasFetchedScope = Boolean(
-      treeCacheByKey.has(scope.scopeKey) ||
-        (scope.workspaceId && treeCacheByKey.has(`ws:${scope.workspaceId}`)) ||
-        (scope.agentId && treeCacheByKey.has(`ag:${scope.agentId}`)),
-    );
-    const hasSubagentBadgeInDom =
-      Boolean(
-        document.querySelector(
-          '[data-testid="subagents-track-header"], [data-testid^="subagents-track-row-"]',
-        ),
-      ) ||
-      Array.from(document.querySelectorAll<HTMLElement>('[data-testid="tool-call-badge"]')).some(
-        (el) => /subagent/i.test(el.textContent ?? ""),
+  pollIntervalId = createVisibilityAwareInterval(
+    "subagents-tree:poll",
+    () => {
+      const scope = resolveActiveScope();
+      const activeWsKey = scope.workspaceId;
+      // R2: only rows that were actually asked/answered in the latest prefetch (or the
+      // currently open workspace) keep the fast 9s polling cadence alive.
+      const anySidebarWorkspaceRunning = Array.from(workspaceTreesByWsId.entries()).some(
+        ([wsKey, t]) =>
+          (t.subagentSummary.running > 0 || Boolean(t.swarmMeta?.inProgress)) &&
+          (mountedLeftBlocksByWs.has(wsKey) ||
+            deferredSidebarTreesByWs.has(wsKey) ||
+            (activeWsKey !== null && wsKey === activeWsKey)) &&
+          (lastAnsweredOrCheckedWsIds.has(wsKey) ||
+            (activeWsKey !== null && wsKey === activeWsKey)),
       );
-    const isRunningScope = Boolean(cached?.subagentSummary.running);
-    if (isRunningScope || (hasSubagentBadgeInDom && !hasFetchedScope)) {
-      void fetchScopeTree(scope, isRunningScope, false).then((tree) => {
-        const latestScope = resolveActiveScope();
-        if (latestScope.scopeKey === scope.scopeKey) {
-          decorateActiveAgentSubagentsDom(tree);
-        }
-      });
-      if (activeDrawerOverlayEl && activeDrawerRefreshFn && isRunningScope) {
-        void activeDrawerRefreshFn();
+      idleTicksSinceBatchPrefetch += 1;
+      // R4: while a failure retry backoff timer is pending, do not fire regular poll prefetches.
+      if (prefetchRetryTimer === null && (anySidebarWorkspaceRunning || idleTicksSinceBatchPrefetch >= 20)) {
+        idleTicksSinceBatchPrefetch = 0;
+        void prefetchAllWorkspaceSubagentTrees(false).then(() => {
+          const latestScope = resolveActiveScope();
+          decorateActiveAgentSubagentsDom(getCachedTreeForScope(latestScope));
+        });
       }
-    }
-  }, 3_000);
+      if (!scope.scopeKey) return;
+      const cached = getCachedTreeForScope(scope);
+      const hasFetchedScope = Boolean(
+        treeCacheByKey.has(scope.scopeKey) ||
+          (scope.workspaceId && treeCacheByKey.has(`ws:${scope.workspaceId}`)) ||
+          (scope.agentId && treeCacheByKey.has(`ag:${scope.agentId}`)),
+      );
+      const hasSubagentBadgeInDom =
+        Boolean(
+          document.querySelector(
+            '[data-testid="subagents-track-header"], [data-testid^="subagents-track-row-"]',
+          ),
+        ) ||
+        Array.from(document.querySelectorAll<HTMLElement>('[data-testid="tool-call-badge"]')).some(
+          (el) => /subagent/i.test(el.textContent ?? ""),
+        );
+      const isRunningScope = Boolean(
+        cached?.subagentSummary.running || cached?.swarmMeta?.inProgress,
+      );
+      if (isRunningScope || (hasSubagentBadgeInDom && !hasFetchedScope)) {
+        void fetchScopeTree(scope, isRunningScope, false).then((tree) => {
+          const latestScope = resolveActiveScope();
+          if (latestScope.scopeKey === scope.scopeKey) {
+            decorateActiveAgentSubagentsDom(tree);
+          }
+        });
+        if (activeDrawerOverlayEl && activeDrawerRefreshFn && isRunningScope) {
+          void activeDrawerRefreshFn();
+        }
+      }
+    },
+    3_000,
+    {
+      doc: document,
+      win: window,
+      catchUpOnVisible: false,
+    },
+  );
 
   const onKeyDown = (ev: KeyboardEvent) => {
     if (ev.key === "Escape" && activeDrawerOverlayEl) {
@@ -4692,19 +6465,148 @@ export function installDesktopSubagentsTreeEnhancer(
     }
   };
 
+  registerExternalConversationDrawerOpener((cid: string) => {
+    void openDrawer({
+      conversationId: cid,
+      layoutMode: "docked-right",
+    });
+  });
+
+  const onVisibilityChange = () => {
+    if (typeof document !== "undefined" && !document.hidden) {
+      idleTicksSinceBatchPrefetch = 0;
+      void prefetchAllWorkspaceSubagentTrees(false).then(() => {
+        const latestScope = resolveActiveScope();
+        decorateActiveAgentSubagentsDom(getCachedTreeForScope(latestScope));
+      });
+      syncCurrentAgentSubagents();
+    }
+  };
+
+  const onSwarmPrefsChanged = () => {
+    const latestScope = resolveActiveScope();
+    renderLeftSidebarSubagentsTree(getCachedTreeForScope(latestScope), latestScope);
+  };
+
+  (window as unknown as Record<string, unknown>).__paseoFinderSubagentsSidebar = {
+    status: getSubagentsSidebarClientStatus,
+    setPrefs: (partial: Partial<SwarmSidebarPrefs>) => {
+      syncSwarmWorkflowPrefs({
+        ...(partial.density !== undefined ? { sidebarDensity: partial.density } : {}),
+        ...(partial.hideInactiveFinished !== undefined
+          ? { sidebarHideInactiveFinished: partial.hideInactiveFinished }
+          : {}),
+        ...(partial.hideSystemRoleWorkers !== undefined
+          ? { sidebarHideSystemRoleWorkers: partial.hideSystemRoleWorkers }
+          : {}),
+      });
+      return getSubagentsSidebarClientStatus();
+    },
+    resetPrefs: () => {
+      resetSwarmSidebarPrefs();
+      collapsedByWorkspaceId.clear();
+      showFoldedByWorkspaceId.clear();
+      persistWorkspaceCollapsedMap();
+      onSwarmPrefsChanged();
+      return getSubagentsSidebarClientStatus();
+    },
+    refreshNow: () => {
+      void prefetchAllWorkspaceSubagentTrees(true).then(() => {
+        const latestScope = resolveActiveScope();
+        decorateActiveAgentSubagentsDom(getCachedTreeForScope(latestScope));
+      });
+    },
+  };
+
   document.addEventListener("click", onDocumentClickCapture, true);
+  document.addEventListener("visibilitychange", onVisibilityChange, false);
   window.addEventListener("keydown", onKeyDown, true);
   window.addEventListener("popstate", syncCurrentAgentSubagents, false);
-  setTimeout(syncCurrentAgentSubagents, 80);
+  window.addEventListener(SWARM_WORKFLOW_STATE_EVENT, onSwarmPrefsChanged, false);
+  window.addEventListener(SIDEBAR_CHILD_SESSIONS_EVENT, onSwarmPrefsChanged, false);
+  window.addEventListener(DISMISSED_CHILDREN_CHANGED_EVENT, onSwarmPrefsChanged, false);
+  initialSyncTimer = setTimeout(() => {
+    initialSyncTimer = null;
+    if (!disposed) syncCurrentAgentSubagents();
+  }, 80);
 
   return () => {
+    disposed = true;
     externalOpenDrawerFn = null;
+    registerExternalConversationDrawerOpener(null);
     closeDrawer();
-    observer.disconnect();
-    if (pollIntervalId) clearInterval(pollIntervalId);
+    domSub.unsubscribe();
+    if (pollIntervalId) pollIntervalId.stop();
     if (rafId !== null) window.cancelAnimationFrame(rafId);
+    if (initialSyncTimer !== null) {
+      clearTimeout(initialSyncTimer);
+      initialSyncTimer = null;
+    }
+    if (initialPrefetchTimer !== null) {
+      clearTimeout(initialPrefetchTimer);
+      initialPrefetchTimer = null;
+    }
     document.removeEventListener("click", onDocumentClickCapture, true);
+    document.removeEventListener("visibilitychange", onVisibilityChange, false);
     window.removeEventListener("keydown", onKeyDown, true);
     window.removeEventListener("popstate", syncCurrentAgentSubagents, false);
+    window.removeEventListener(SWARM_WORKFLOW_STATE_EVENT, onSwarmPrefsChanged, false);
+    window.removeEventListener(SIDEBAR_CHILD_SESSIONS_EVENT, onSwarmPrefsChanged, false);
+    window.removeEventListener(DISMISSED_CHILDREN_CHANGED_EVENT, onSwarmPrefsChanged, false);
+
+    // E8 / own teardown: clear trackers first so our own teardown records 0 flaps,
+    // then remove every DOM node & stylesheet owned by this instance.
+    clearDeferredSidebarFlushTimer();
+    clearPrefetchRetryTimer();
+    clearSidebarRowSetChangeTimer();
+    detachSidebarInteractionListeners();
+    mountedLeftBlocksByWs.clear();
+    lastQueriedSidebarRowIds.clear();
+    lastAnsweredOrCheckedWsIds.clear();
+    consecutiveMissingCountByWs.clear();
+    lastMissScannedAtMsByWs.clear();
+    ownScopeEmptyByWs.clear();
+    deferredSidebarTreesByWs.clear();
+    deferredBatchStartedAtMs = 0;
+    lastRowSetChangePrefetchMs = 0;
+    overflowBlockRotationCursor = 0;
+    mountedComposerBarRef = null;
+    hasMountedInlineChips = false;
+    for (const el of Array.from(
+      document.querySelectorAll<HTMLElement>(`[data-testid="${SUBAGENTS_LEFT_SIDEBAR_BLOCK_TESTID}"]`),
+    )) {
+      el.remove();
+    }
+    for (const el of Array.from(
+      document.querySelectorAll<HTMLElement>(`[data-testid="${SUBAGENTS_COMPOSER_BAR_TESTID}"]`),
+    )) {
+      el.remove();
+    }
+    for (const el of Array.from(
+      document.querySelectorAll<HTMLElement>(`[data-testid="${SUBAGENTS_INLINE_CHIP_TESTID}"]`),
+    )) {
+      el.remove();
+    }
+    for (const el of Array.from(
+      document.querySelectorAll<HTMLElement>(`[data-testid="${SUBAGENTS_CALLOUT_OPEN_ROOT_TESTID}"]`),
+    )) {
+      el.remove();
+    }
+    for (const el of Array.from(
+      document.querySelectorAll<HTMLElement>(`[data-testid="${SUBAGENTS_NATIVE_PILL_DONE_DOT_TESTID}"]`),
+    )) {
+      el.remove();
+    }
+    for (const el of Array.from(
+      document.querySelectorAll<HTMLElement>(`[${SUBAGENTS_NATIVE_TRACK_SUPPRESS_ATTR}="1"]`),
+    )) {
+      el.removeAttribute(SUBAGENTS_NATIVE_TRACK_SUPPRESS_ATTR);
+    }
+    for (const el of Array.from(
+      document.querySelectorAll<HTMLElement>(`[${SUBAGENTS_UPGRADE_ORPHAN_ATTR}]`),
+    )) {
+      el.removeAttribute(SUBAGENTS_UPGRADE_ORPHAN_ATTR);
+    }
+    document.getElementById(SUBAGENTS_TREE_COEXISTENCE_STYLE_ID)?.remove();
   };
 }

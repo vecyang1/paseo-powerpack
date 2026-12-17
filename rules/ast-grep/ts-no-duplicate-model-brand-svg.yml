@@ -1,0 +1,22 @@
+id: ts-no-duplicate-model-brand-svg
+language: typescript
+severity: error
+files:
+  - "client/**/*.ts"
+  - "shared/**/*.ts"
+ignores:
+  - "shared/model-brand-icons.ts"
+message: "Never duplicate AI model/provider brand SVG paths outside `shared/model-brand-icons.ts`. Import `MODEL_BRAND_CATALOG` / `compareSessionBrands` from `shared/model-brand-icons.ts` and render DOM icons via `createModelBrandIconElement` from `client/model-brand-icon-web.ts`."
+rule:
+  kind: string_fragment
+  regex: "(M4\\.709 15\\.955|M21\\.55 10\\.004|M89\\.6992 93\\.695|M11\\.04 19\\.32|M457\\.43,125\\.94|M395\\.479 633\\.828)"
+---
+id: tsx-no-duplicate-model-brand-svg
+language: tsx
+severity: error
+files:
+  - "client/**/*.tsx"
+message: "Never duplicate AI model/provider brand SVG paths outside `shared/model-brand-icons.ts`. Import `MODEL_BRAND_CATALOG` / `compareSessionBrands` from `shared/model-brand-icons.ts` and render DOM icons via `createModelBrandIconElement` from `client/model-brand-icon-web.ts`."
+rule:
+  kind: string_fragment
+  regex: "(M4\\.709 15\\.955|M21\\.55 10\\.004|M89\\.6992 93\\.695|M11\\.04 19\\.32|M457\\.43,125\\.94|M395\\.479 633\\.828)"

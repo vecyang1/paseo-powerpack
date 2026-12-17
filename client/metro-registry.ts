@@ -20,8 +20,28 @@ export type MetroWindow = { __r?: unknown; __c?: unknown };
 
 const mapCache = new WeakMap<object, MetroModuleMap>();
 
+/**
+ * Resolves an optional web window argument without leaking onto native mobile Hermes.
+ *
+ * - Explicit `null` (e.g. `getWebWindow()` on iOS/Android) ALWAYS returns `null`.
+ * - Explicit non-null object returns that object directly (for desktop web and Node unit tests).
+ * - `undefined` falls back to global `window` ONLY when `window.document` exists (never on
+ *   native mobile Hermes where `globalThis.window === globalThis` lacks a DOM `document`).
+ */
+export function resolveExplicitWebWindow<T = MetroWindow>(win?: T | null): T | null {
+  if (win === null) return null;
+  if (win !== undefined) return win;
+  if (
+    typeof window !== "undefined" &&
+    typeof (window as unknown as { document?: unknown }).document !== "undefined"
+  ) {
+    return window as unknown as T;
+  }
+  return null;
+}
+
 function resolveWindow(win?: MetroWindow | null): MetroWindow | null {
-  return (win ?? (typeof window !== "undefined" ? window : null)) as MetroWindow | null;
+  return resolveExplicitWebWindow<MetroWindow>(win);
 }
 
 /** The live registry, or null when this is not a Metro web bundle. Never calls `__c`. */

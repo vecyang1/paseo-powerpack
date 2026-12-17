@@ -6,9 +6,12 @@ import {
   resolveLabelDigitAction,
 } from "../client/label-quick-pick";
 import {
+  annotateNativeWorkspaceMenusWithShortcuts,
   dismissNativeMenu,
+  ensurePaseoFocusMessageInputReboundToCmdI,
   installDesktopRevealHelpers,
   readInlineRenamePreferences,
+  readInstantThreadMetadataFromRuntimeStore,
   syncInlineRenamePreferences,
   triggerQuickThreadMetadataBar,
   type MinimalDocument,
@@ -70,8 +73,19 @@ function createFakeDom() {
       },
       appendChild: (child: MinimalElement) => {
         const c = child as MockEl;
+        const oldIdx = children.indexOf(c);
+        if (oldIdx !== -1) children.splice(oldIdx, 1);
         c.parentElement = el;
         children.push(c);
+      },
+      insertBefore: (newNode: MinimalElement, refNode: MinimalElement | null) => {
+        const c = newNode as MockEl;
+        const oldIdx = children.indexOf(c);
+        if (oldIdx !== -1) children.splice(oldIdx, 1);
+        c.parentElement = el;
+        const refIdx = refNode ? children.indexOf(refNode as MockEl) : -1;
+        if (refIdx !== -1) children.splice(refIdx, 0, c);
+        else children.push(c);
       },
       replaceChildren: (...nodes: unknown[]) => {
         children.length = 0;
@@ -506,10 +520,17 @@ test("3. Cmd+L followed by 1..4 toggles numbered chips, serializes rapid presses
     win,
   );
 
+  const waitUntil = async (pred: () => boolean, timeoutMs = 3_000): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (!pred() && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+
   // Open via Cmd+L
   const openRes = fireWinKeyDown({ key: "l", code: "KeyL", metaKey: true });
   assert.equal(openRes.defaultPrevented, true);
-  await new Promise((r) => setTimeout(r, 30));
+  await waitUntil(() => Boolean(body.querySelector?.('[data-testid="paseo-finder-quick-thread-bar"]')));
 
   const bar = body.querySelector?.('[data-testid="paseo-finder-quick-thread-bar"]') as
     | (MinimalElement & { children?: MinimalElement[] })
@@ -537,7 +558,13 @@ test("3. Cmd+L followed by 1..4 toggles numbered chips, serializes rapid presses
   const k1Repeat = fireWinKeyDown({ key: "1", code: "Digit1", repeat: true });
   assert.equal(k1Repeat.defaultPrevented, true);
 
-  await new Promise((r) => setTimeout(r, 70));
+  await waitUntil(
+    () =>
+      toggleOrder.length >= 2 &&
+      assigned.has("star") &&
+      assigned.has("feat") &&
+      (bar.querySelector?.('[data-testid="quick-label-chip-star"]')?.textContent ?? "").includes("star ✓"),
+  );
   assert.deepEqual(toggleOrder, ["star", "feat"]);
   assert.equal(assigned.has("star"), true);
   assert.equal(assigned.has("feat"), true);
@@ -569,7 +596,7 @@ test("3. Cmd+L followed by 1..4 toggles numbered chips, serializes rapid presses
     target: labelInput,
   });
   assert.equal(cmdDigitWhileTyping.defaultPrevented, true);
-  await new Promise((r) => setTimeout(r, 30));
+  await waitUntil(() => !assigned.has("think"));
   assert.equal(assigned.has("think"), false);
 
   // Clearing labelInput restores 1..9 hints
@@ -608,7 +635,7 @@ test("3. Cmd+L followed by 1..4 toggles numbered chips, serializes rapid presses
   assert.equal(plainInModOnly.defaultPrevented, false);
   const cmdInModOnly = fireWinKeyDown({ key: "1", code: "Digit1", metaKey: true });
   assert.equal(cmdInModOnly.defaultPrevented, true);
-  await new Promise((r) => setTimeout(r, 50));
+  await waitUntil(() => !assigned.has("star"));
   assert.equal(assigned.has("star"), false);
 
   cleanup();
@@ -809,4 +836,435 @@ test("5. dismissNativeMenu clicks MenuOverlay backdrop when open and cmd_shift_l
   assert.equal(fetchCalled, false);
 
   cleanup();
+});
+
+test("6. Context menu shortcut badges preserve label order (Pin to top) and eliminate double marginLeft:auto mid-row drift (Labels / Archive / Rename)", () => {
+  const { body, doc, win } = createFakeDom();
+
+  const makeRow = (testId: string, labelText: string, trailing?: MinimalElement) => {
+    const row = doc.createElement("div");
+    row.setAttribute?.("data-testid", testId);
+    const leading = doc.createElement("div");
+    const svg = doc.createElement("svg");
+    leading.appendChild?.(svg);
+    const content = doc.createElement("div");
+    const txt = doc.createElement("div");
+    txt.textContent = labelText;
+    content.appendChild?.(txt);
+    row.appendChild?.(leading);
+    row.appendChild?.(content);
+    if (trailing) {
+      if (trailing.style) trailing.style.marginLeft = "auto";
+      row.appendChild?.(trailing);
+    }
+    body.appendChild?.(row);
+    return { row, leading, content, trailing };
+  };
+
+  const rename = makeRow("sidebar-workspace-menu-rename-srv_1:wks_1", "Rename workspace");
+  const pin = makeRow("sidebar-workspace-menu-pin-srv_1:wks_1", "Pin to top");
+  const labelsChevron = doc.createElement("div");
+  labelsChevron.appendChild?.(doc.createElement("svg"));
+  const labels = makeRow("sidebar-workspace-menu-labels-srv_1:wks_1", "Labels", labelsChevron);
+  const archiveNativeShortcut = doc.createElement("div");
+  archiveNativeShortcut.textContent = "⇧⌘⌫";
+  const archive = makeRow("sidebar-workspace-menu-archive-srv_1:wks_1", "Archive", archiveNativeShortcut);
+
+  const prefs = readInlineRenamePreferences(win.localStorage);
+  const count = annotateNativeWorkspaceMenusWithShortcuts(doc, prefs, win);
+  assert.ok(count >= 4, "Should annotate all 4 workspace menu items");
+
+  // 1. Pin to top: [leading, content("Pin to top"), badge(⌘⌥P)] — badge MUST come AFTER text!
+  const pinChildren = Array.from(pin.row.children ?? []);
+  assert.equal(pinChildren.length, 3);
+  assert.equal(pinChildren[1], pin.content, "Pin text must stay in slot 1 (never pushed right of badge)");
+  assert.equal(
+    pinChildren[2]?.getAttribute?.("data-testid"),
+    "sidebar-workspace-menu-pin-shortcut-hint",
+    "Pin badge must sit AFTER 'Pin to top'",
+  );
+  assert.equal(pinChildren[2]?.textContent, "⌘⌥P");
+  assert.equal(pinChildren[2]?.style?.marginLeft, "auto");
+  assert.equal(pinChildren[2]?.style?.marginRight, "0px");
+
+  // 2. Labels: [leading, content("Labels"), badge(⌘L), chevron(>)] with chevron marginLeft reset to 0px!
+  const labelChildren = Array.from(labels.row.children ?? []);
+  assert.equal(labelChildren.length, 4);
+  assert.equal(labelChildren[1], labels.content);
+  assert.equal(
+    labelChildren[2]?.getAttribute?.("data-testid"),
+    "sidebar-workspace-menu-label-shortcut-hint",
+  );
+  assert.equal(labelChildren[2]?.textContent, "⌘L");
+  assert.equal(labelChildren[2]?.style?.marginLeft, "auto");
+  assert.equal(labelChildren[2]?.style?.marginRight, "-2px");
+  assert.equal(labelChildren[3], labelsChevron);
+  assert.equal(
+    labelsChevron.style?.marginLeft,
+    "0px",
+    "Trailing chevron marginLeft must be reset to 0px to prevent 50/50 mid-row split",
+  );
+
+  // 3. Archive: [leading, content("Archive"), badge(⌫), native(⇧⌘⌫)] flush right with compact gap!
+  const archiveChildren = Array.from(archive.row.children ?? []);
+  assert.equal(archiveChildren.length, 4);
+  assert.equal(
+    archiveChildren[2]?.getAttribute?.("data-testid"),
+    "sidebar-workspace-menu-archive-shortcut-hint",
+  );
+  assert.equal(archiveChildren[2]?.textContent, "⌫");
+  assert.equal(archiveChildren[2]?.style?.marginRight, "-4px");
+  assert.equal(archiveChildren[3], archiveNativeShortcut);
+  assert.equal(archiveNativeShortcut.style?.marginLeft, "0px");
+
+  // 4. Rename: [leading, content("Rename workspace"), badge(⌥R)] flush right!
+  const renameChildren = Array.from(rename.row.children ?? []);
+  assert.equal(renameChildren.length, 3);
+  assert.equal(renameChildren[2]?.textContent, "⌥R");
+  assert.equal(renameChildren[2]?.style?.marginRight, "0px");
+
+  // 5. Idempotency: re-running does not duplicate badges or create cycles
+  const secondRun = annotateNativeWorkspaceMenusWithShortcuts(doc, prefs, win);
+  assert.equal(secondRun, 0, "Re-running with unchanged prefs should make 0 mutations");
+  assert.equal(pin.row.children?.length, 3);
+  assert.equal(labels.row.children?.length, 4);
+  assert.equal(archive.row.children?.length, 4);
+
+  // 6. Disabling archive shortcut removes badge AND restores trailing slot marginLeft
+  annotateNativeWorkspaceMenusWithShortcuts(
+    doc,
+    { ...prefs, enableSidebarDeleteKeyArchive: false },
+    win,
+  );
+  assert.equal(
+    archive.row.querySelector?.('[data-testid="sidebar-workspace-menu-archive-shortcut-hint"]'),
+    null,
+  );
+  assert.equal(archiveNativeShortcut.style?.marginLeft, "");
+});
+
+test("7. Paseo 0.16.2 wrapped MenuOverlay backdrop dismissal + Cmd+L targets menu workspace before dismissing + instant Metro store open", async () => {
+  const { body, doc, win, fireWinKeyDown } = createFakeDom();
+  win.location = { pathname: "/h/srv_1/workspace/wks_active_A" };
+
+  // Build Paseo 0.16.2 wrapped overlay structure:
+  // #overlay-root > div > [ button[aria-label="Menu backdrop"], div > div[data-menu-surface="true"] > menuItem(wks_menu_B) ]
+  const overlayRoot = doc.createElement("div");
+  overlayRoot.setAttribute?.("id", "overlay-root");
+  const overlayLayer = doc.createElement("div");
+  const backdropBtn = doc.createElement("button");
+  backdropBtn.setAttribute?.("aria-label", "Menu backdrop");
+  backdropBtn.setAttribute?.("role", "button");
+  let backdropClicks = 0;
+  backdropBtn.addEventListener?.("click", () => {
+    backdropClicks += 1;
+    overlayLayer.remove?.();
+  });
+  const surfaceHolder = doc.createElement("div");
+  const menuSurface = doc.createElement("div");
+  menuSurface.setAttribute?.("data-menu-surface", "true");
+  const labelsMenuItem = doc.createElement("div");
+  labelsMenuItem.setAttribute?.("data-testid", "sidebar-workspace-menu-labels-srv_1:wks_menu_B");
+  menuSurface.appendChild?.(labelsMenuItem);
+  surfaceHolder.appendChild?.(menuSurface);
+  overlayLayer.appendChild?.(backdropBtn);
+  overlayLayer.appendChild?.(surfaceHolder);
+  overlayRoot.appendChild?.(overlayLayer);
+  body.appendChild?.(overlayRoot);
+
+  // Also test instant Metro store snapshot helper directly
+  const fakeMetroMap = new Map<number, unknown>([
+    [
+      1,
+      {
+        isInitialized: true,
+        publicModule: {
+          exports: {
+            useSessionStore: {
+              getState: () => ({
+                sessions: {
+                  srv_1: {
+                    workspaces: new Map([
+                      [
+                        "wks_menu_B",
+                        { id: "wks_menu_B", title: "Target Menu Workspace B", labels: ["feat"] },
+                      ],
+                    ]),
+                  },
+                },
+              }),
+            },
+          },
+        },
+      },
+    ],
+    [
+      2,
+      {
+        isInitialized: true,
+        publicModule: {
+          exports: {
+            useWorkspaceLabels: {
+              getState: () => ({
+                hosts: {
+                  srv_1: {
+                    labels: [
+                      { name: "feat", color: "emerald" },
+                      { name: "star", color: "amber" },
+                    ],
+                  },
+                },
+              }),
+            },
+          },
+        },
+      },
+    ],
+  ]);
+  (win as unknown as { __c?: Map<number, unknown> }).__c = fakeMetroMap;
+
+  const instant = readInstantThreadMetadataFromRuntimeStore("wks_menu_B", win);
+  assert.ok(instant, "Instant store reader should resolve workspace B synchronously");
+  assert.equal(instant.workspaceTitle, "Target Menu Workspace B");
+  assert.deepEqual(instant.assignedLabels, ["feat"]);
+  assert.equal(instant.catalog.length, 2);
+
+  // Trigger Cmd+L while Workspace B's context menu is open (even though route is Workspace A!)
+  const fetchedWsIds: Array<string | undefined> = [];
+  const cleanup = installDesktopRevealHelpers(
+    {
+      isEnabled: () => true,
+      onOpenTarget: async () => {},
+      onCopyPath: async () => {},
+      onFetchThreadMetadata: async (wsId) => {
+        fetchedWsIds.push(wsId);
+        return {
+          workspaceId: wsId ?? "wks_active_A",
+          workspaceTitle: wsId === "wks_menu_B" ? "Target Menu Workspace B" : "Wrong Workspace A",
+          assignedLabels: ["feat"],
+          catalog: [
+            { name: "feat", color: "emerald" as WorkspaceLabelColor },
+            { name: "star", color: "amber" as WorkspaceLabelColor },
+          ],
+        };
+      },
+    },
+    doc,
+    win,
+  );
+
+  fireWinKeyDown({ key: "l", code: "KeyL", metaKey: true, shiftKey: false, target: body });
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(backdropClicks, 1, "Paseo 0.16.2 Menu backdrop button must be clicked to close menu");
+  assert.equal(
+    doc.querySelector('[data-menu-surface="true"]'),
+    null,
+    "Native context menu must be dismissed when Cmd+L opens Quick Labels Bar",
+  );
+  assert.equal(
+    fetchedWsIds[0],
+    "wks_menu_B",
+    "Cmd+L must capture open menu workspace ID BEFORE dismissing the menu",
+  );
+  const bar = body.querySelector?.('[data-testid="paseo-finder-quick-thread-bar"]');
+  assert.ok(bar, "Quick Labels Bar must open immediately via Metro store snapshot");
+  assert.ok(
+    (bar?.textContent ?? "").includes("⌥R · ⌘L"),
+    `Header should reflect active shortcuts (got: ${bar?.textContent})`,
+  );
+
+  cleanup();
+});
+
+test("8. Paseo 0.16.2 attachDomKeyboardSource stopImmediatePropagation on Cmd+L yields cleanly to plugin Quick Labels Bar regardless of listener order", async () => {
+  const { body, doc, win } = createFakeDom();
+  win.location = { pathname: "/h/srv_1/workspace/wks_active" };
+
+  // Mock Paseo 0.16.2 Metro modules: `keyBelongsToDomPopover` (module 5180) + `useKeyboardShortcutsStore`
+  let capturingShortcut = false;
+  let commandCenterOpen = false;
+  const popoverModuleExports: Record<string, unknown> = {
+    keyBelongsToDomPopover: (ev: { key?: string }) => ev.key === "Escape" && false,
+  };
+  const fakeMetroMap = new Map<number, unknown>([
+    [
+      5180,
+      {
+        isInitialized: true,
+        publicModule: { exports: popoverModuleExports },
+      },
+    ],
+    [
+      4469,
+      {
+        isInitialized: true,
+        publicModule: {
+          exports: {
+            useKeyboardShortcutsStore: {
+              getState: () => ({ capturingShortcut, commandCenterOpen }),
+            },
+          },
+        },
+      },
+    ],
+  ]);
+  (win as unknown as { __c?: Map<number, unknown> }).__c = fakeMetroMap;
+
+  // Register Paseo's root `attachDomKeyboardSource` listener FIRST (before plugin mounts!)
+  // calling `stopImmediatePropagation()` whenever native Cmd+L matches!
+  let nativeFocusComposerCalls = 0;
+  const listeners: Array<(ev: unknown) => void> = [];
+  win.addEventListener = (type: string, fn: (ev: unknown) => void) => {
+    if (type === "keydown") listeners.push(fn);
+  };
+  win.removeEventListener = (type: string, fn: (ev: unknown) => void) => {
+    if (type === "keydown") {
+      const i = listeners.indexOf(fn);
+      if (i !== -1) listeners.splice(i, 1);
+    }
+  };
+  const dispatchWithStopImmediate = (ev: Record<string, unknown>) => {
+    let stoppedImmediate = false;
+    const fullEv = {
+      ...ev,
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {},
+      stopImmediatePropagation() {
+        stoppedImmediate = true;
+      },
+    };
+    for (const fn of [...listeners]) {
+      fn(fullEv);
+      if (stoppedImmediate) break;
+    }
+    return fullEv;
+  };
+
+  // Listener #1: Paseo 0.16.2 attachDomKeyboardSource
+  win.addEventListener(
+    "keydown",
+    (rawEv: unknown) => {
+      const ev = rawEv as {
+        key?: string;
+        metaKey?: boolean;
+        shiftKey?: boolean;
+        preventDefault: () => void;
+        stopImmediatePropagation: () => void;
+      };
+      // Live property read `(0, o.keyBelongsToDomPopover)(c)` just like Metro bundle module 5178
+      if ((popoverModuleExports.keyBelongsToDomPopover as (e: unknown) => boolean)(ev)) {
+        return;
+      }
+      if (ev.metaKey && !ev.shiftKey && ev.key?.toLowerCase() === "l") {
+        nativeFocusComposerCalls += 1;
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+      }
+    },
+    true,
+  );
+
+  // Listener #2: plugin mounts AFTER Paseo's root listener (same as real Paseo.app & post-reload)
+  const cleanup = installDesktopRevealHelpers(
+    {
+      isEnabled: () => true,
+      onOpenTarget: async () => {},
+      onCopyPath: async () => {},
+      onFetchThreadMetadata: async (wsId) => ({
+        workspaceId: wsId ?? "wks_active",
+        workspaceTitle: "Live Workspace",
+        assignedLabels: [],
+        catalog: [{ name: "star", color: "amber" as WorkspaceLabelColor }],
+      }),
+    },
+    doc,
+    win,
+  );
+
+  // A) Under default `both`, Cmd+L yields from Paseo's root listener and opens Quick Labels Bar!
+  dispatchWithStopImmediate({ key: "l", code: "KeyL", metaKey: true, shiftKey: false, target: body });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(nativeFocusComposerCalls, 0, "Paseo native Cmd+L must NOT steal or stopImmediatePropagation");
+  assert.ok(
+    body.querySelector?.('[data-testid="paseo-finder-quick-thread-bar"]'),
+    "Quick Labels Bar must open even when Paseo root listener is registered ahead of plugin",
+  );
+
+  // Close bar via 2nd Cmd+L
+  dispatchWithStopImmediate({ key: "l", code: "KeyL", metaKey: true, shiftKey: false, target: body });
+  assert.equal(body.querySelector?.('[data-testid="paseo-finder-quick-thread-bar"]'), null);
+
+  // B) When Paseo Settings is capturing a shortcut, yield bridge steps aside
+  capturingShortcut = true;
+  dispatchWithStopImmediate({ key: "l", code: "KeyL", metaKey: true, shiftKey: false, target: body });
+  assert.equal(nativeFocusComposerCalls, 1, "Yield bridge must not block Paseo shortcut recorder");
+  capturingShortcut = false;
+
+  // C) When user selects `cmd_shift_l`, native Cmd+L continues working untouched
+  syncInlineRenamePreferences({ labelShortcutCombo: "cmd_shift_l" }, win.localStorage);
+  dispatchWithStopImmediate({ key: "l", code: "KeyL", metaKey: true, shiftKey: false, target: body });
+  assert.equal(nativeFocusComposerCalls, 2, "Native Cmd+L must pass through under cmd_shift_l");
+
+  // D) Cleanup restores original keyBelongsToDomPopover cleanly (zero reload stacking)
+  cleanup();
+  assert.equal(
+    (popoverModuleExports.keyBelongsToDomPopover as (e: unknown) => boolean)({
+      key: "l",
+      code: "KeyL",
+      metaKey: true,
+    }),
+    false,
+    "Original keyBelongsToDomPopover must be restored after dispose",
+  );
+});
+
+test("9. ensurePaseoFocusMessageInputReboundToCmdI writes Paseo native Cmd+I override once, updates QueryClient, and respects later user edits", () => {
+  const { doc, win } = createFakeDom();
+  const writtenQueries: Array<{ key: unknown; data: unknown }> = [];
+  const fakeMetroMap = new Map<number, unknown>([
+    [
+      968,
+      {
+        isInitialized: true,
+        publicModule: {
+          exports: {
+            queryClient: {
+              setQueryData: (key: unknown, data: unknown) => {
+                writtenQueries.push({ key, data });
+              },
+            },
+          },
+        },
+      },
+    ],
+  ]);
+  (win as unknown as { __c?: Map<number, unknown> }).__c = fakeMetroMap;
+
+  // First run applies Cmd+I / Ctrl+I into Paseo's native override key and live QueryClient
+  const first = ensurePaseoFocusMessageInputReboundToCmdI(win, doc);
+  assert.equal(first.applied, true);
+  const stored = JSON.parse(
+    win.localStorage?.getItem("@paseo:keyboard-shortcut-overrides") ?? "{}",
+  ) as Record<string, string | null>;
+  assert.equal(stored["message-input-focus-cmd-l-mac"], "Cmd+I");
+  assert.equal(stored["message-input-focus-ctrl-l-non-mac"], "Ctrl+I");
+  assert.equal(writtenQueries.length, 1);
+  assert.deepEqual(writtenQueries[0]?.key, ["keyboard-shortcut-overrides"]);
+  assert.deepEqual(writtenQueries[0]?.data, stored);
+
+  // If user later edits or resets the binding in Paseo Settings, sentinel prevents overwriting
+  win.localStorage?.setItem(
+    "@paseo:keyboard-shortcut-overrides",
+    JSON.stringify({ "message-input-focus-cmd-l-mac": "Cmd+/" }),
+  );
+  const second = ensurePaseoFocusMessageInputReboundToCmdI(win, doc);
+  assert.equal(second.applied, false);
+  const afterUserEdit = JSON.parse(
+    win.localStorage?.getItem("@paseo:keyboard-shortcut-overrides") ?? "{}",
+  ) as Record<string, string | null>;
+  assert.equal(afterUserEdit["message-input-focus-cmd-l-mac"], "Cmd+/");
 });

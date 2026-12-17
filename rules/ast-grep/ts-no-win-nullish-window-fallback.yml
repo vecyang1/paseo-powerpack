@@ -1,0 +1,24 @@
+id: ts-no-win-nullish-window-fallback
+language: typescript
+severity: error
+files:
+  - "client/**/*.ts"
+  - "client/**/*.tsx"
+# Shrinking file-level burn-down override list for legacy non-install* DOM helper files only
+# (never add directory wildcards; remove entries as helpers migrate to resolveExplicitWebWindow).
+ignores:
+  - "client/file-path-bar-web.ts"
+  - "client/intake-decisions-web.ts"
+  - "client/schedule-runs-web.ts"
+  - "client/session-lineage-web.ts"
+  - "client/sidebar-grouping-shortcut-web.ts"
+  - "client/subagents-tree-web.ts"
+  - "client/thread-history-web.ts"
+  - "client/web.ts"
+message: "Never use `options.win ?? (typeof window !== 'undefined' ? window : null)` — on native mobile Hermes, `getWebWindow()` explicitly passes `null` while `globalThis.window` is defined, leaking desktop web hooks onto iOS/Android. Use `resolveExplicitWebWindow(...)` from `client/metro-registry.ts`."
+rule:
+  any:
+    - pattern: 'options.win ?? (typeof window !== "undefined" ? $WIN : null)'
+    - pattern: 'options?.win ?? (typeof window !== "undefined" ? $WIN : null)'
+    - pattern: 'win ?? (typeof window !== "undefined" ? $WIN : null)'
+    - pattern: 'win ?? (typeof window !== "undefined" ? $WIN : undefined)'

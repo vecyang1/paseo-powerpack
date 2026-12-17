@@ -85,7 +85,14 @@ export function resolveAntigravityAutoCompactCeilingTokens(
   const gptOssEff = limits?.gptOssMaxTokens ?? 80_000;
   if (id.startsWith("gpt-oss")) return gptOssEff;
   if (/claude-(?:opus|sonnet|haiku)-4/.test(id) && !id.includes("1m")) return claude4Eff;
-  if (raw.startsWith("gemini-api:") || id.startsWith("gemini-4-carbon") || id.startsWith("claude-")) {
+  if (
+    raw.startsWith("gemini-api:") ||
+    id.startsWith("gemini-4-hydrogen") ||
+    id.startsWith("gemini-4-neon") ||
+    id.startsWith("gemini-4-carbon") ||
+    id.startsWith("gemini-pro-orchestrator") ||
+    id.startsWith("claude-")
+  ) {
     return fallbackEff;
   }
   return geminiEff;

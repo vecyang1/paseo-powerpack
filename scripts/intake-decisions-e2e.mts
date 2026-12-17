@@ -133,22 +133,95 @@ async function main() {
       timeout: 20_000,
     });
     await page.locator('[data-testid="intake-decisions-settings-card"]').scrollIntoViewIfNeeded();
-    await sleep(500);
+    await page.waitForSelector('[data-testid="intake-signal-audit-summary"]', {
+      timeout: 12_000,
+    });
+    await sleep(300);
     check("Settings screen renders Task Decisions & In-Place Session Resume reconciler", true);
 
     const extStatusTxt = await page.textContent('[data-testid="intake-external-scan-status"]');
     check(
-      "Settings card shows auto email & GitHub scan status",
-      Boolean(extStatusTxt && /GitHub/i.test(extStatusTxt)),
+      "Settings card shows hydrated auto email & GitHub scan status (incl. live 30m/policy)",
+      Boolean(extStatusTxt && /GitHub/i.test(extStatusTxt) && !/Last scan: never|尚未运行/.test(extStatusTxt)),
       extStatusTxt ?? "",
+    );
+
+    const auditSummaryTxt = await page.textContent('[data-testid="intake-signal-audit-summary"]');
+    check(
+      "Settings card shows hydrated OSS signal quality audit summary",
+      Boolean(auditSummaryTxt && /\d+/.test(auditSummaryTxt)),
+      auditSummaryTxt ?? "",
+    );
+
+    await page.waitForSelector('[data-testid="intake-meta-evolution-summary"]', {
+      timeout: 12_000,
+    });
+    const metaSummaryTxt = await page.textContent('[data-testid="intake-meta-evolution-summary"]');
+    check(
+      "Settings card shows hydrated meta-evolution backpressure summary",
+      Boolean(metaSummaryTxt && /\d+\s*\/\s*\d+/.test(metaSummaryTxt)),
+      metaSummaryTxt ?? "",
     );
 
     const hasDryRunBtn = (await page.locator('[data-testid="intake-external-dryrun-btn"]').count()) > 0;
     const hasToggleBtn = (await page.locator('[data-testid="intake-external-toggle-btn"]').count()) > 0;
+    const hasAuditBtn = (await page.locator('[data-testid="intake-signal-audit-btn"]').count()) > 0;
+    const hasPolicyBtn = (await page.locator('[data-testid="intake-oss-policy-toggle-btn"]').count()) > 0;
+    const hasIntervalBtn = (await page.locator('[data-testid="intake-gh-interval-cycle-btn"]').count()) > 0;
+    const hasBotSevBtn = (await page.locator('[data-testid="intake-bot-sev-cycle-btn"]').count()) > 0;
+    const hasMetaDryRunBtn = (await page.locator('[data-testid="intake-meta-evolve-dryrun-btn"]').count()) > 0;
+    const hasMetaToggleBtn = (await page.locator('[data-testid="intake-meta-evolve-toggle-btn"]').count()) > 0;
+    const hasMetaSlotsBtn = (await page.locator('[data-testid="intake-meta-slots-cycle-btn"]').count()) > 0;
+    const hasMetaWindowBtn = (await page.locator('[data-testid="intake-meta-window-cycle-btn"]').count()) > 0;
     check(
-      "Settings card exposes external scan Try & Tune controls",
-      hasDryRunBtn && hasToggleBtn,
-      `dryRunBtn=${hasDryRunBtn} toggleBtn=${hasToggleBtn}`,
+      "Settings card exposes external scan, signal audit, meta-evolution & policy/frequency controls",
+      hasDryRunBtn &&
+        hasToggleBtn &&
+        hasAuditBtn &&
+        hasPolicyBtn &&
+        hasIntervalBtn &&
+        hasBotSevBtn &&
+        hasMetaDryRunBtn &&
+        hasMetaToggleBtn &&
+        hasMetaSlotsBtn &&
+        hasMetaWindowBtn,
+      `dryRun=${hasDryRunBtn} toggle=${hasToggleBtn} auditBtn=${hasAuditBtn} policyBtn=${hasPolicyBtn} intervalBtn=${hasIntervalBtn} botSevBtn=${hasBotSevBtn} metaDryRun=${hasMetaDryRunBtn} metaToggle=${hasMetaToggleBtn} metaSlots=${hasMetaSlotsBtn} metaWindow=${hasMetaWindowBtn}`,
+    );
+
+    // Click live Signal Audit button (`能试`) and verify it succeeds with zero console errors
+    await page.click('[data-testid="intake-signal-audit-btn"]');
+    await page.waitForSelector('[data-testid="intake-signal-audit-btn"]:not([aria-disabled="true"])', {
+      timeout: 20_000,
+    });
+    await sleep(300);
+    const auditAfterClick = await page.textContent('[data-testid="intake-signal-audit-summary"]');
+    check(
+      "Live Audit Signal Quality button refreshes OSS signal summary via RPC",
+      Boolean(auditAfterClick && /\d+/.test(auditAfterClick)),
+      auditAfterClick ?? "",
+    );
+
+    // Click live Dry-Run Meta-Evolution button (`能试`) and verify coalesced owner batches & backpressure headroom
+    await page.waitForSelector('[data-testid="intake-meta-evolve-dryrun-btn"]:not([aria-disabled="true"])', {
+      timeout: 15_000,
+    });
+    await page.click('[data-testid="intake-meta-evolve-dryrun-btn"]');
+    await page.waitForSelector('[data-testid="intake-meta-evolution-preview"]', {
+      timeout: 30_000,
+    });
+    await page.locator('[data-testid="intake-decisions-settings-card"]').scrollIntoViewIfNeeded();
+    await sleep(250);
+    const metaPreviewTxt = await page.textContent('[data-testid="intake-meta-evolution-preview"]');
+    const metaSummaryAfterClick = await page.textContent('[data-testid="intake-meta-evolution-summary"]');
+    check(
+      "Live Dry-Run Meta-Evolution button renders coalesced owner batches & backpressure headroom via RPC",
+      Boolean(
+        metaPreviewTxt &&
+          /\d+/.test(metaPreviewTxt) &&
+          metaSummaryAfterClick &&
+          !/Last scan: never|尚未运行/.test(metaSummaryAfterClick),
+      ),
+      metaPreviewTxt ?? "",
     );
 
     const settingsShot = path.join(SHOTS, "intake-decisions-settings.png");

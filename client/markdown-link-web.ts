@@ -330,12 +330,12 @@ export async function runMarkdownLinkSelfTest(
     codeProbe.text.includes("https://example.com/code。");
 
   const cjkUrlProbe = normalizeMarkdownLinksForPaseo(
-    "已上线至 https://docs.example.com/intake。",
+    "已上线至 https://docs.example.org/intake。",
     currentPrefs,
   );
   const cjkUrlBoundaryProtected =
     !currentPrefs.enableCjkUrlPunctuationBoundary ||
-    (cjkUrlProbe.text === "已上线至 <https://docs.example.com/intake>。" &&
+    (cjkUrlProbe.text === "已上线至 <https://docs.example.org/intake>。" &&
       cjkUrlProbe.cjkUrlBoundariesFixed === 1);
 
   // A link whose label is inline code is masked twice (code span, then the whole link); a leaked

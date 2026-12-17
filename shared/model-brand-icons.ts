@@ -37,6 +37,62 @@ export type SubsessionModelIconMode = "always" | "different" | "off";
 
 export const DEFAULT_SUBSESSION_MODEL_ICON_MODE: SubsessionModelIconMode = "always";
 
+/**
+ * Corner pip on a model-brand icon. `standby` = Swarm worker `waiting` / dot `standby`
+ * (rendered as a hollow ring, never a filled warning dot).
+ */
+export type ModelBrandStatusPip = "none" | "running" | "finished" | "attention" | "error" | "standby";
+
+export interface ModelBrandStatusPipInput {
+  /** Agent or dot state (`running`, `working`, `attention`, `error`, `failed`, `idle`, `done`, `standby`, `retired`, `waiting_permission`). */
+  state?: string | null;
+  /** Raw Paseo `requiresAttention` flag when caller has store fields instead of normalized state. */
+  requiresAttention?: boolean | null;
+  /** Raw Paseo `attentionReason` (`finished` | `error` | `permission`). Unread `finished` renders green, never amber warning. */
+  attentionReason?: string | null;
+  /**
+   * Caller renders the hollow `standby` ring, so `standby` / `waiting` may resolve to `"standby"`.
+   * Off by default: `client/model-brand-icon-web.ts` draws any unknown non-`none` pip as an
+   * amber warning dot, so a renderer must opt in once it handles `"standby"` (T-195 stage 2).
+   */
+  standbyRing?: boolean;
+}
+
+/**
+ * Single SSOT for mapping Paseo agent / subagent / Swarm state to a model-brand
+ * icon corner pip.
+ *
+ * Critical invariant: Paseo sets `requiresAttention: true` for normal unread
+ * finished replies (`attentionReason === "finished"`). That must resolve to
+ * `"finished"` (green `statusSuccess`), never `"attention"` (amber warning).
+ */
+export function resolveModelBrandStatusPip(
+  input: ModelBrandStatusPipInput | null | undefined,
+): ModelBrandStatusPip {
+  if (!input) return "none";
+  const state = cleanToken(input.state).toLowerCase();
+  const reason = cleanToken(input.attentionReason).toLowerCase();
+
+  if (state === "running" || state === "working" || state === "in_progress") {
+    return "running";
+  }
+  if (state === "error" || state === "failed") {
+    return "error";
+  }
+  if (state === "waiting_permission" || state === "permission") {
+    return "attention";
+  }
+  if (state === "attention" || input.requiresAttention === true) {
+    if (reason === "finished") return "finished";
+    if (reason === "error" || reason === "failed") return "error";
+    return "attention";
+  }
+  if (input.standbyRing === true && (state === "standby" || state === "waiting")) {
+    return "standby";
+  }
+  return "none";
+}
+
 export function normalizeSubsessionModelIconMode(
   raw: unknown,
 ): SubsessionModelIconMode {
@@ -76,6 +132,12 @@ export interface ResolvedSessionModelBrand {
   viaProviderLabel: string | null;
   /** Concise tooltip summary, e.g. `Claude · Opus 5.5` or `Claude · Opus 5.5 (via Antigravity)`. */
   summary: string;
+  /**
+   * Sidebar capsule text from `formatCompactSidebarModelBadge` (brand word and effort suffix
+   * dropped, because the brand icon sits next to it), e.g. `Neon`, `Opus 5.5`, `Astra 6.3`.
+   * Empty when the model is unknown / `default` / `inherit`.
+   */
+  compactModel: string;
 }
 
 export interface BrandComparisonResult {
@@ -88,6 +150,9 @@ export interface BrandComparisonResult {
   /** True when child and parent use different base models (even within the same company, e.g. Flash vs Neon). */
   differsModel: boolean;
 }
+
+/** Contract name used by the sidebar badge policy (same shape as `BrandComparisonResult`). */
+export type SessionBrandComparison = BrandComparisonResult;
 
 const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   antigravity: "Antigravity",
@@ -117,12 +182,39 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   openrouter: "OpenRouter",
 };
 
+/**
+ * WCAG AA floor for brand glyph/badge colours (DESIGN.md: text and icons >= 4.5:1). Light colours
+ * are graded on the lightest and the grey sidebar surface, dark colours on the dark sidebar.
+ * Brands with `null` colours draw in `currentColor` and inherit the theme text contrast.
+ * Pinned by `test/sidebar-child-sessions-pure.test.ts`.
+ */
+export const MODEL_BRAND_MIN_CONTRAST = 4.5;
+export const MODEL_BRAND_CONTRAST_SURFACES = {
+  light: ["#ffffff", "#f4f4f5"],
+  dark: ["#272a29"],
+} as const;
+
+function relativeLuminance(hex: string): number {
+  const n = Number.parseInt(hex.replace(/^#/, ""), 16);
+  const channel = (v: number): number => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * channel((n >> 16) & 255) + 0.7152 * channel((n >> 8) & 255) + 0.0722 * channel(n & 255);
+}
+
+/** WCAG 2.x contrast ratio of two `#rrggbb` colours (1..21). */
+export function wcagContrastRatio(a: string, b: string): number {
+  const [hi, lo] = [relativeLuminance(a), relativeLuminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
 export const MODEL_BRAND_CATALOG: Record<ModelBrandId, ModelBrandSpec> = {
   claude: {
     id: "claude",
     label: "Claude",
     company: "anthropic",
-    colorLight: "#c6613f",
+    colorLight: "#a84726",
     colorDark: "#e08262",
     viewBox: "0 0 24 24",
     svgInner:
@@ -152,7 +244,7 @@ export const MODEL_BRAND_CATALOG: Record<ModelBrandId, ModelBrandSpec> = {
     id: "gemini",
     label: "Gemini",
     company: "google",
-    colorLight: "#3b6fd8",
+    colorLight: "#3366cc",
     colorDark: "#7ba8ff",
     viewBox: "0 0 24 24",
     svgInner:
@@ -202,7 +294,7 @@ export const MODEL_BRAND_CATALOG: Record<ModelBrandId, ModelBrandSpec> = {
     id: "minimax",
     label: "MiniMax",
     company: "minimax",
-    colorLight: "#c44d56",
+    colorLight: "#b2434c",
     colorDark: "#e88289",
     viewBox: "0 0 24 24",
     svgInner:
@@ -232,7 +324,7 @@ export const MODEL_BRAND_CATALOG: Record<ModelBrandId, ModelBrandSpec> = {
     id: "mistral",
     label: "Mistral",
     company: "mistral",
-    colorLight: "#c7632a",
+    colorLight: "#a8521f",
     colorDark: "#eb8c54",
     viewBox: "0 0 24 24",
     svgInner:
@@ -397,7 +489,136 @@ export function normalizeModelBase(modelRaw: string | null | undefined): string 
   const clean = cleanToken(modelRaw).toLowerCase();
   if (!clean || clean === "default" || clean === "auto" || clean === "inherit") return "";
   const tail = clean.includes("/") ? (clean.split("/").pop() ?? clean) : clean;
-  return tail.replace(/-(xhigh|high|medium|low|thinking|fast)$/i, "");
+  return tail.replace(MODEL_EFFORT_SUFFIX_RE, "");
+}
+
+/**
+ * The one place that knows reasoning/effort suffixes. Gate
+ * `rules/ast-grep/ts-no-raw-model-badge-format.yml` forbids copies of this pattern in
+ * `client/` and `server/`; call `normalizeModelBase` / `formatCompactSidebarModelBadge`.
+ */
+const MODEL_EFFORT_SUFFIX_RE = /-(xhigh|high|medium|low|thinking|fast)$/i;
+const MODEL_RELEASE_SUFFIX_RE = /-(preview|exp|experimental|latest|instruct|\d{4}-\d{2}-\d{2}|\d{6,8})$/i;
+/** Size/variant words that follow the version (`5.4 Mini`), unlike codenames (`Astra 6.3`). */
+const GPT_VARIANT_WORDS = new Set(["mini", "nano", "pro", "turbo", "codex", "max", "chat", "oss"]);
+const INVOKE_SUBAGENT_ALIASES: Record<string, string> = {
+  pro: "Pro",
+  flash: "Flash",
+  flash_lite: "Flash Lite",
+  "flash-lite": "Flash Lite",
+  lite: "Lite",
+};
+
+function titleWord(word: string): string {
+  if (!word) return word;
+  if (/^\d/.test(word)) return word;
+  return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
+}
+
+function stripModelSuffixes(raw: string): string {
+  let out = raw;
+  for (let i = 0; i < 4; i += 1) {
+    const next = out.replace(MODEL_EFFORT_SUFFIX_RE, "").replace(MODEL_RELEASE_SUFFIX_RE, "");
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+/**
+ * Compact model text for the 220-280px sidebar capsule. The brand icon is already drawn to its
+ * left, so the brand word and the effort suffix are dropped:
+ * `gemini-4-neon-xhigh` -> `Neon`, `claude-opus-5-5-high` -> `Opus 5.5`,
+ * `codex/auto/gpt-6.3-astra` -> `Astra 6.3`, `gpt-5.4-mini` -> `5.4 Mini`, `pro` -> `Pro`.
+ * Returns `""` for empty / `default` / `auto` / `inherit` (nothing to show).
+ */
+export function formatCompactSidebarModelBadge(
+  modelRaw: string | null | undefined,
+  brand?: ModelBrandId | null,
+): string {
+  const clean = cleanToken(modelRaw);
+  if (!clean || /^(default|auto|inherit)$/i.test(clean)) return "";
+  const tailRaw = clean.includes("/") ? (clean.split("/").pop() ?? clean) : clean;
+  const alias = INVOKE_SUBAGENT_ALIASES[tailRaw.toLowerCase()];
+  if (alias) return alias;
+  const base = stripModelSuffixes(tailRaw.toLowerCase());
+  if (!base || /^(default|auto|inherit)$/.test(base)) return "";
+
+  const claude = /^claude-(opus|sonnet|haiku|fable)-(\d+)(?:[-.](\d+))?/.exec(base);
+  if (claude) {
+    const ver = claude[3] ? `${claude[2]}.${claude[3]}` : claude[2]!;
+    return `${titleWord(claude[1]!)} ${ver}`;
+  }
+  const claudeLegacy = /^claude-(\d+)(?:[-.](\d+))?-(opus|sonnet|haiku)/.exec(base);
+  if (claudeLegacy) {
+    const ver = claudeLegacy[2] ? `${claudeLegacy[1]}.${claudeLegacy[2]}` : claudeLegacy[1]!;
+    return `${titleWord(claudeLegacy[3]!)} ${ver}`;
+  }
+
+  const gemini = /^gemini(?:-(\d+(?:\.\d+)?))?(?:-(.+))?$/.exec(base);
+  if (gemini) {
+    const ver = gemini[1] ?? "";
+    const words = (gemini[2] ?? "").split("-").filter(Boolean);
+    if (words[0] === "flash" && words[1] === "lite") return "Flash Lite";
+    if (words.length === 1 && (words[0] === "flash" || words[0] === "pro")) {
+      return ver ? `${ver} ${titleWord(words[0])}` : titleWord(words[0]);
+    }
+    if (words.length > 0) return words.map(titleWord).join(" ");
+    return ver ? `Gemini ${ver}` : "Gemini";
+  }
+
+  const gpt = /^gpt-(\d+(?:\.\d+)?)(?:-(.+))?$/.exec(base);
+  if (gpt) {
+    const ver = gpt[1]!;
+    const words = (gpt[2] ?? "").split("-").filter(Boolean);
+    if (words.length === 0) return `GPT-${ver}`;
+    if (GPT_VARIANT_WORDS.has(words[0]!)) return `${ver} ${words.map(titleWord).join(" ")}`;
+    return `${words.map(titleWord).join(" ")} ${ver}`;
+  }
+  if (/^o\d/.test(base)) return base;
+
+  const grok = /^grok-(\d+(?:\.\d+)?)/.exec(base);
+  if (grok) return `Grok ${grok[1]}`;
+  const kimi = /(?:^|-)(k\d+(?:\.\d+)?)(?:-|$)/.exec(base);
+  if (/^kimi/.test(base) && kimi) return kimi[1]!.toUpperCase();
+  const glm = /^glm-(\d+(?:\.\d+)?)(?:-(.+))?$/.exec(base);
+  if (glm) return [`GLM ${glm[1]}`, ...(glm[2] ? glm[2].split("-").map(titleWord) : [])].join(" ");
+  const qwen = /^qwen(\d+(?:\.\d+)?)?/.exec(base);
+  if (qwen) return qwen[1] ? `Qwen${qwen[1]}` : "Qwen";
+  const mistral = /^(mistral|devstral|codestral|magistral)/.exec(base);
+  if (mistral) return titleWord(mistral[1]!);
+  const minimax = /^minimax-(m\d+(?:\.\d+)?)/.exec(base);
+  if (minimax) return minimax[1]!.toUpperCase();
+
+  const parts = base.split("-").filter(Boolean);
+  if (brand && parts.length > 1 && parts[0] === brand) parts.shift();
+  return parts.map(titleWord).join(" ");
+}
+
+/** Inline model text policy for sidebar sub-session rows (separate from the icon policy). */
+export type SubsessionModelBadgeMode = "always" | "different" | "off";
+
+export const DEFAULT_SUBSESSION_MODEL_BADGE_MODE: SubsessionModelBadgeMode = "always";
+
+export function normalizeSubsessionModelBadgeMode(raw: unknown): SubsessionModelBadgeMode {
+  if (raw === "always" || raw === "different" || raw === "off") return raw;
+  return DEFAULT_SUBSESSION_MODEL_BADGE_MODE;
+}
+
+/**
+ * Whether a sidebar row shows its model capsule. `different` compares base models, so a
+ * same-brand child on another model (`Hydrogen` under `Neon`) still shows it.
+ */
+export function shouldShowModelBadge(
+  mode: SubsessionModelBadgeMode,
+  comparison: SessionBrandComparison | null | undefined,
+  resolvedChild?: ResolvedSessionModelBrand | null,
+): boolean {
+  if (mode === "off") return false;
+  const compact = cleanToken(resolvedChild?.compactModel ?? comparison?.child.compactModel);
+  if (!compact) return false;
+  if (mode === "always") return true;
+  return Boolean(comparison?.differsModel);
 }
 
 /**
@@ -482,6 +703,7 @@ export function resolveSessionModelBrand(
     shortModel,
     viaProviderLabel,
     summary,
+    compactModel: formatCompactSidebarModelBadge(modelRaw, brand),
   };
 }
 
@@ -489,11 +711,28 @@ export function compareSessionBrands(
   childInput: SessionModelIdentityInput | null | undefined,
   parentInput: SessionModelIdentityInput | null | undefined,
 ): BrandComparisonResult {
-  const child = resolveSessionModelBrand(childInput);
   const hasParentSignal = Boolean(
     cleanToken(parentInput?.provider) || cleanToken(parentInput?.model),
   );
   const parent = hasParentSignal ? resolveSessionModelBrand(parentInput) : null;
+
+  // Antigravity Swarm / native subagent records (e.g. `members.json`) often omit
+  // `provider` while recording `model: "gemini-4-neon"`. Inherit the Antigravity
+  // host harness when `child.provider` is omitted and `child.model` is present so
+  // same-company Antigravity workers do not falsely diverge to Gemini CLI sparkle,
+  // while cross-company models (e.g. `claude-opus-5-5-high`) still resolve to
+  // `claude` with `(via Antigravity)` and empty children remain `unknown`.
+  const childProvider = cleanToken(childInput?.provider);
+  const childModel = cleanToken(childInput?.model);
+  const effectiveChildInput: SessionModelIdentityInput | null | undefined =
+    !childProvider &&
+    childModel &&
+    parent &&
+    (parent.provider === "antigravity" || parent.provider === "agy")
+      ? { provider: parent.provider, model: childModel }
+      : childInput;
+
+  const child = resolveSessionModelBrand(effectiveChildInput);
 
   const differsBrand = Boolean(
     parent &&

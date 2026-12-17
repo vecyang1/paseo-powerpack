@@ -33,6 +33,8 @@ export interface CommandCenterDedupeStatus {
   keptAgentRows: number;
   shownWorkspaceRows: number;
   atMs: number | null;
+  /** True on Paseo 0.16+ where upstream CommandCenter handles single-agent dedupe natively via buildCommandCenterSections. */
+  nativeUpstreamDedupe?: boolean;
 }
 
 function joinKey(serverId: unknown, workspaceId: unknown): string | null {
@@ -103,6 +105,18 @@ export function recordAgentPassReceipt(query: string, kept: number, hidden: numb
     keptAgentRows: kept,
     shownWorkspaceRows: shownWorkspaceKeysForQuery(query)?.size ?? 0,
     atMs: Date.now(),
+  };
+}
+
+export function markNativeUpstreamDedupe(query: string, shownCount?: number): void {
+  lastReceipt = {
+    lastQuery: query,
+    hiddenAgentRows: 0,
+    keptAgentRows: 0,
+    shownWorkspaceRows:
+      typeof shownCount === "number" ? shownCount : (shownWorkspaceKeysForQuery(query)?.size ?? 0),
+    atMs: Date.now(),
+    nativeUpstreamDedupe: true,
   };
 }
 

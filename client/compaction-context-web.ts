@@ -10,12 +10,18 @@
  *    after `/compact`, surviving Paseo Desktop auto-updates without touching `Paseo.app`.
  */
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
+import { createVisibilityAwareInterval } from "./dom-observer-bus";
 import {
   type AntigravityContextSnapshot,
   formatEnhancedCompactionLabel,
   inspectAntigravityContextRpc,
 } from "../shared/compaction-context-contracts";
-import { type MetroWindow, getMetroModuleMap, requireMetroExport } from "./metro-registry";
+import {
+  type MetroWindow,
+  getMetroModuleMap,
+  requireMetroExport,
+  resolveExplicitWebWindow,
+} from "./metro-registry";
 
 export interface CompactionContextPrefs {
   enrichCompactionTokens: boolean;
@@ -437,6 +443,7 @@ function collectAntigravityAgentIdsNeedingContext(
 }
 
 export function installCompactionAndContextEnhancer(options: {
+  win?: Window | MetroWindow | null;
   call: (
     def: typeof inspectAntigravityContextRpc,
     input: RpcInput<typeof inspectAntigravityContextRpc>,
@@ -446,7 +453,7 @@ export function installCompactionAndContextEnhancer(options: {
   runtimeState.prefs = loadCompactionContextPrefs();
   if (options.getLocale) runtimeState.getLocale = options.getLocale;
 
-  const win = (typeof window !== "undefined" ? window : null) as unknown as MetroWindow | null;
+  const win = resolveExplicitWebWindow<MetroWindow>(options.win as MetroWindow | null | undefined);
   if (!win) return () => {};
 
   patchMetroCompactionMarkerLabel(win, options.getLocale);
@@ -512,10 +519,26 @@ export function installCompactionAndContextEnhancer(options: {
   };
 
   tryBindStore();
-  const bootInterval = setInterval(() => {
-    patchMetroCompactionMarkerLabel(win, options.getLocale);
-    tryBindStore();
-  }, 2500);
+  let bootAttempts = 0;
+  const bootInterval = createVisibilityAwareInterval(
+    "compaction-context:boot",
+    () => {
+      bootAttempts += 1;
+      patchMetroCompactionMarkerLabel(win, options.getLocale);
+      tryBindStore();
+      if ((runtimeState.labelHook.installed && Boolean(storeUnsubscribe)) || bootAttempts >= 40) {
+        bootInterval.stop();
+      }
+    },
+    2_500,
+    {
+      win: win as never,
+      shouldRun: () => !disposed && (!runtimeState.labelHook.installed || !storeUnsubscribe),
+    },
+  );
+  if (runtimeState.labelHook.installed && Boolean(storeUnsubscribe)) {
+    bootInterval.stop();
+  }
 
   (globalThis as Record<string, unknown>).__paseoFinderCompactionContext = {
     status: getCompactionContextStatus,
@@ -531,7 +554,7 @@ export function installCompactionAndContextEnhancer(options: {
   return () => {
     disposed = true;
     if (timer !== null) clearTimeout(timer);
-    clearInterval(bootInterval);
+    bootInterval.stop();
     storeUnsubscribe?.();
   };
 }

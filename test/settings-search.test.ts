@@ -346,6 +346,54 @@ test("harvest reads rows, hints and groups, not values or buttons", () => {
   assert.equal(harvestSettingsDetailPane(null), null);
 });
 
+/**
+ * A plugin settings page as Paseo 0.16.1 renders it, measured 2026-11-18 on finder-settings: an 18px
+ * name behind a one-letter avatar (no leaf reaches 20px), and rows that sit left of the name.
+ */
+function pluginPane(): FakeEl {
+  const pane = new FakeEl("div", { "data-testid": "settings-detail-pane" }, { left: 340, width: 1300, height: 2400 });
+  const row = (title: string, hint: string) =>
+    box(980, 60).append(box(600).append(text(title, 14, FG, 397), text(hint, 12, MUTED, 397)), button(48, "switch"));
+  pane.append(
+    button(150).append(text("Back to plugins", 14, MUTED, 379, 110)),
+    text("P", 18, FG, 375, 28),
+    text("Paseo Powerpack", 18, FG, 416, 160),
+    text("file-inspector-finder", 12, MUTED, 416, 140),
+    text("Paseo Powerpack (formerly File Inspector & Finder) adds Finder actions.", 14, MUTED, 356, 900),
+    text("Behavior & Native Integration", 12, MUTED, 384, 220),
+    box(980, 60).append(
+      box(600).append(
+        text("Default primary action", 14, FG, 397),
+        text("Default action when running /reveal or clicking a file", 12, MUTED, 397),
+      ),
+      button(220).append(text("Reveal in Finder (select file)", 14, FG, 1146, 200)),
+    ),
+    text("Document link navigation", 12, MUTED, 384, 200),
+    row("Open site paths as web pages", "Local files win; then URLs earlier in the chat."),
+  );
+  return pane;
+}
+
+test("harvest reads a plugin page whose 18px name sits behind an avatar (Paseo 0.16.1)", () => {
+  const harvested = harvestSettingsDetailPane(pluginPane() as unknown as Element);
+  assert.ok(harvested, "the plugin page must not be skipped as 'no page title rendered'");
+  assert.equal(harvested.label, "Paseo Powerpack", "a one-letter avatar is never the title");
+  assert.deepEqual(harvested.entries, [
+    {
+      title: "Default primary action",
+      hint: "Default action when running /reveal or clicking a file",
+      group: "Behavior & Native Integration",
+    },
+    {
+      title: "Open site paths as web pages",
+      hint: "Local files win; then URLs earlier in the chat.",
+      group: "Document link navigation",
+    },
+  ]);
+  // The native Overview page still harvests exactly as before.
+  assert.equal(harvestSettingsDetailPane(overviewPane() as unknown as Element)?.label, "Overview");
+});
+
 test("learning a page stores it live; a still-loading page never erases known rows", () => {
   resetStorage();
   fakeWindow.location.pathname = "/settings/hosts/srv_A/host";

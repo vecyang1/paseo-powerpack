@@ -52,8 +52,10 @@ const recoveryCheckCache = new Map<
     resumeAtIso: string | null;
     holdReason: string;
     classification: string;
+    reasonCode: string;
   }
 >();
+const recoveryProbeInFlight = new Map<string, Promise<RecoveryProbeResult>>();
 
 export async function readQuotaQueueStore(stateFile: string): Promise<PersistedQuotaQueueStore> {
   try {
@@ -139,6 +141,22 @@ interface RecoveryProbeResult {
   resumeAtIso: string | null;
   holdReason: string;
   classification: string;
+  reasonCode: string;
+}
+
+function deriveReasonCodeFromProbe(probe: {
+  readyToDrain: boolean;
+  quotaRefreshed: boolean | null;
+  classification: string;
+}): string {
+  if (probe.readyToDrain) return "ok";
+  const cls = String(probe.classification ?? "");
+  if (cls === "WAITING_ON_SUBAGENT") return "waiting_on_subagent";
+  if (cls === "UNKNOWN") return "probe_unavailable";
+  if (cls === "RUNNING_ACTIVE") return "agent_running";
+  if (cls === "QUOTA_COOLDOWN_DEFERRED" || cls === "CREDIT_BLOCKED") return "quota_error_hold";
+  if (probe.quotaRefreshed === true) return "previous_turn_incomplete";
+  return "quota_error_hold";
 }
 
 async function probeAgentRecoveryState(
@@ -159,10 +177,44 @@ async function probeAgentRecoveryState(
         resumeAtIso: cached.resumeAtIso,
         holdReason: cached.holdReason,
         classification: cached.classification,
+        reasonCode: cached.reasonCode,
       };
     }
   }
 
+  // Coalesce concurrent probes for the same agent/mode when using the default execFn so rapid
+  // UI refreshes never pile up duplicate `antigravity-ops` subprocesses.
+  const canSingleflight = !deps.execFn && !bypassCache;
+  if (canSingleflight) {
+    const existing = recoveryProbeInFlight.get(cacheKey);
+    if (existing) return existing;
+  }
+
+  const runPromise = probeAgentRecoveryStateUncached(
+    agentId,
+    triggerRecoveryIfReady,
+    deps,
+    bypassCache,
+    nowMs,
+    cacheKey,
+  );
+  if (!canSingleflight) return runPromise;
+  recoveryProbeInFlight.set(cacheKey, runPromise);
+  return runPromise.finally(() => {
+    if (recoveryProbeInFlight.get(cacheKey) === runPromise) {
+      recoveryProbeInFlight.delete(cacheKey);
+    }
+  });
+}
+
+async function probeAgentRecoveryStateUncached(
+  agentId: string,
+  triggerRecoveryIfReady: boolean,
+  deps: QuotaQueueHandlerDeps,
+  bypassCache: boolean,
+  nowMs: number,
+  cacheKey: string,
+): Promise<RecoveryProbeResult> {
   const exec = deps.execFn ?? execCommand;
   const runOps = async (subAction: "status" | "heal"): Promise<Record<string, unknown> | null> => {
     try {
@@ -198,6 +250,7 @@ async function probeAgentRecoveryState(
       resumeAtIso: null,
       holdReason: "Unable to query antigravity-ops recovery state; keeping queue safe",
       classification: "UNKNOWN",
+      reasonCode: "probe_unavailable",
     };
   }
 
@@ -214,6 +267,7 @@ async function probeAgentRecoveryState(
       resumeAtIso: null,
       holdReason: parsed.proxyHealthy === false ? "Local proxy (:8045) is offline" : "",
       classification: "NOT_IN_RECOVERY_SCOPE",
+      reasonCode: parsed.proxyHealthy === false ? "quota_error_hold" : "ok",
     };
     recoveryCheckCache.set(cacheKey, { atMs: nowMs, ...res });
     return res;
@@ -270,8 +324,19 @@ async function probeAgentRecoveryState(
       resumeAtIso,
       holdReason: reason || "Waiting for quota refresh",
       classification: cls,
+      reasonCode: "quota_error_hold",
     };
-  } else if (cls === "INTERRUPTED_NEEDS_PULLUP" || liveStatus === "running" || cls === "RUNNING_ACTIVE" || cls === "WAITING_ON_SUBAGENT") {
+  } else if (cls === "WAITING_ON_SUBAGENT") {
+    result = {
+      quotaRefreshed: true,
+      previousTurnCompleted: false,
+      readyToDrain: false,
+      resumeAtIso: null,
+      holdReason: reason || "Waiting on active subagent(s)",
+      classification: cls,
+      reasonCode: "waiting_on_subagent",
+    };
+  } else if (cls === "INTERRUPTED_NEEDS_PULLUP" || liveStatus === "running" || cls === "RUNNING_ACTIVE") {
     result = {
       quotaRefreshed: true,
       previousTurnCompleted: false,
@@ -282,6 +347,7 @@ async function probeAgentRecoveryState(
           ? "Previous/current turn is still running; queued messages wait for completion"
           : reason || "Waiting for previous interrupted turn to complete recovery",
       classification: cls,
+      reasonCode: liveStatus === "running" || cls === "RUNNING_ACTIVE" ? "agent_running" : "previous_turn_incomplete",
     };
   } else if (cls === "CIRCUIT_BREAKER_SKIPPED" || cls === "NEEDS_HUMAN") {
     result = {
@@ -291,6 +357,7 @@ async function probeAgentRecoveryState(
       resumeAtIso: null,
       holdReason: reason || "Previous turn needs recovery/human intervention before queued messages",
       classification: cls,
+      reasonCode: "previous_turn_incomplete",
     };
   } else {
     // HEALTHY_COMPLETED or USER_CANCELLED and not running
@@ -301,6 +368,7 @@ async function probeAgentRecoveryState(
       resumeAtIso: null,
       holdReason: "",
       classification: cls || "HEALTHY_COMPLETED",
+      reasonCode: "ok",
     };
   }
 
@@ -314,7 +382,27 @@ export async function handleManageQuotaQueue(
   deps: QuotaQueueHandlerDeps = {},
 ) {
   const stateFile = deps.stateFile ?? defaultQuotaQueueStatePath();
-  return serializeStateFileOp(stateFile, () => handleManageQuotaQueueUnlocked(input, _context, deps, stateFile));
+  const action = input.action ?? "status";
+  const agentId = (input.agentId ?? "").trim();
+
+  // Execute external `antigravity-ops` recovery probes OUTSIDE the state-file serialization lock
+  // so a slow probe never stalls concurrent `sync`, `status`, or `release` RPCs across workspaces.
+  let prefetchedProbe: RecoveryProbeResult | null = null;
+  if (action === "check" && agentId) {
+    const bypassCache = input.source !== "runtime-guard";
+    prefetchedProbe = await probeAgentRecoveryState(
+      agentId,
+      Boolean(input.triggerRecoveryIfReady),
+      deps,
+      bypassCache,
+    );
+  } else if (action === "drain_one" && agentId && !input.force) {
+    prefetchedProbe = await probeAgentRecoveryState(agentId, true, deps, true);
+  }
+
+  return serializeStateFileOp(stateFile, () =>
+    handleManageQuotaQueueUnlocked(input, _context, deps, stateFile, prefetchedProbe),
+  );
 }
 
 async function handleManageQuotaQueueUnlocked(
@@ -322,6 +410,7 @@ async function handleManageQuotaQueueUnlocked(
   _context: PluginHandlerContext | undefined,
   deps: QuotaQueueHandlerDeps,
   stateFile: string,
+  prefetchedProbe: RecoveryProbeResult | null,
 ) {
   const startMs = Date.now();
   const nowMs = deps.nowFn ? deps.nowFn() : Date.now();
@@ -338,6 +427,7 @@ async function handleManageQuotaQueueUnlocked(
   let quotaRefreshed: boolean | null = null;
   let previousTurnCompleted: boolean | null = null;
   let resumeAtIso: string | null = null;
+  let reasonCode = "";
   let holdReason = "";
   let message = "";
 
@@ -397,13 +487,14 @@ async function handleManageQuotaQueueUnlocked(
         ? new Date(input.resumeAtMs).toISOString()
         : (prev?.resumeAtIso ?? null);
 
-    if (queued.length === 0 && !input.held) {
+    if (queued.length === 0) {
       if (prev || ledgerDirty) {
         delete store.agents[agentId];
         await writeQuotaQueueStore(stateFile, store);
         ledgerDirty = false;
       }
       readyToDrain = true;
+      reasonCode = "ok";
       message = `Synced empty queue for ${agentId.slice(0, 8)}`;
     } else {
       const heldFlag = Boolean(input.held);
@@ -449,25 +540,24 @@ async function handleManageQuotaQueueUnlocked(
     }
   } else if (action === "check" && agentId) {
     const bypassCache = input.source !== "runtime-guard";
-    const probe = await probeAgentRecoveryState(
-      agentId,
-      Boolean(input.triggerRecoveryIfReady),
-      deps,
-      bypassCache,
-    );
+    const probe =
+      prefetchedProbe ??
+      (await probeAgentRecoveryState(
+        agentId,
+        Boolean(input.triggerRecoveryIfReady),
+        deps,
+        bypassCache,
+      ));
     quotaRefreshed = probe.quotaRefreshed;
     previousTurnCompleted = probe.previousTurnCompleted;
     readyToDrain = probe.readyToDrain;
+    reasonCode = deriveReasonCodeFromProbe(probe);
     const existing = store.agents[agentId];
     resumeAtIso = probe.quotaRefreshed === true ? null : (probe.resumeAtIso ?? existing?.resumeAtIso ?? null);
     holdReason = probe.holdReason;
 
     if (existing) {
-      const nextReasonCode = probe.readyToDrain
-        ? "ok"
-        : probe.quotaRefreshed === true
-          ? (probe.classification === "RUNNING_ACTIVE" ? "agent_running" : "previous_turn_incomplete")
-          : "quota_error_hold";
+      const nextReasonCode = reasonCode;
       store.agents[agentId] = {
         ...existing,
         held: !probe.readyToDrain,
@@ -500,13 +590,25 @@ async function handleManageQuotaQueueUnlocked(
     const existing = store.agents[agentId];
     if (!existing || existing.queuedMessages.length === 0) {
       readyToDrain = false;
+      reasonCode = "empty";
       holdReason = "No queued messages for this agent";
       message = holdReason;
     } else {
-      const probe = await probeAgentRecoveryState(agentId, true, deps, true);
+      const probe: RecoveryProbeResult = input.force
+        ? {
+            quotaRefreshed: true,
+            previousTurnCompleted: true,
+            readyToDrain: true,
+            resumeAtIso: null,
+            holdReason: "",
+            classification: "FORCED_BY_USER",
+            reasonCode: "ok",
+          }
+        : (prefetchedProbe ?? (await probeAgentRecoveryState(agentId, true, deps, true)));
       quotaRefreshed = probe.quotaRefreshed;
       previousTurnCompleted = probe.previousTurnCompleted;
       readyToDrain = probe.readyToDrain;
+      reasonCode = deriveReasonCodeFromProbe(probe);
       resumeAtIso = probe.resumeAtIso;
       holdReason = probe.holdReason;
 
@@ -514,6 +616,7 @@ async function handleManageQuotaQueueUnlocked(
         store.agents[agentId] = {
           ...existing,
           held: true,
+          reasonCode,
           quotaRefreshed: probe.quotaRefreshed,
           previousTurnCompleted: probe.previousTurnCompleted,
           readyToDrain: false,
@@ -536,7 +639,7 @@ async function handleManageQuotaQueueUnlocked(
           throw new Error((sendRes.stderr || sendRes.stdout || `paseo send exited ${exitCode}`).trim());
         }
         const remaining = existing.queuedMessages.slice(1);
-        recordDrained(store, agentId, [nextMsg.id], nowIso, "server-drain_one");
+        recordDrained(store, agentId, [nextMsg.id], nowIso, input.force ? "user-force-drain_one" : "server-drain_one");
         if (remaining.length === 0) {
           delete store.agents[agentId];
         } else {
@@ -555,11 +658,11 @@ async function handleManageQuotaQueueUnlocked(
           agentId,
           action: "drained",
           queuedCount: remaining.length,
-          detail: `Sent 1 queued message (${nextMsg.text.slice(0, 60)}); ${remaining.length} remaining`,
+          detail: `${input.force ? "Force-sent" : "Sent"} 1 queued message (${nextMsg.text.slice(0, 60)}); ${remaining.length} remaining`,
           messageIds: [nextMsg.id],
         });
         await writeQuotaQueueStore(stateFile, store);
-        message = `Dispatched 1 queued message to ${agentId.slice(0, 8)} (${remaining.length} remaining)`;
+        message = `${input.force ? "Force-dispatched" : "Dispatched"} 1 queued message to ${agentId.slice(0, 8)} (${remaining.length} remaining)`;
       }
     }
   } else {
@@ -573,6 +676,7 @@ async function handleManageQuotaQueueUnlocked(
       quotaRefreshed = target.quotaRefreshed ?? null;
       previousTurnCompleted = target.previousTurnCompleted ?? null;
       resumeAtIso = target.resumeAtIso ?? null;
+      reasonCode = target.reasonCode || "";
       holdReason = target.holdReason;
     }
     message = `Quota Queue Guard: ${heldCount} held agent(s), ${totalQueued} queued message(s)`;
@@ -599,6 +703,7 @@ async function handleManageQuotaQueueUnlocked(
     quotaRefreshed,
     previousTurnCompleted,
     resumeAtIso,
+    reasonCode,
     holdReason,
     entries,
     receipts: store.receipts.slice(0, MAX_RECEIPTS),

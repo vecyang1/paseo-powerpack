@@ -6,9 +6,9 @@
  *     scripts/project-picker-shortcut-e2e.mts [--port 6798] [--shots <dir>]
  *
  * Checks:
- * 1. Navigate to New Workspace (/new), verify trigger & aria-keyshortcuts="Alt+P".
- * 2. Focus composer textarea, type prompt text, press Alt+P:
- *    - Combobox opens, Search projects input focused, no 'π' leaked into composer.
+ * 1. Navigate to New Workspace (/new), verify trigger & aria-keyshortcuts="Shift+Meta+/".
+ * 2. Focus composer textarea, type prompt text, press Cmd+Shift+/ (Meta+Shift+/):
+ *    - Combobox opens, Search projects input focused, no '?' leaked into composer.
  * 3. Select a different project from the open Combobox:
  *    - Combobox closes, trigger label changes, composer prompt intact, focus returns to composer.
  * 4. Close picker via Escape & toggle re-press:
@@ -18,7 +18,7 @@
  *    - Click 'Run self-test' and verify [OK] receipt renders.
  *    - Switch preset to Custom, click 'Record keys', press Control+Shift+Y, verify saved to finder-settings.json.
  *    - Return to /new, verify aria-keyshortcuts updated & Control+Shift+Y opens picker while typing.
- *    - Return to Settings, click 'Reset default' to restore Alt+P cleanly.
+ *    - Return to Settings, click 'Reset default' to restore Cmd+Shift+/ (cmd_shift_slash) cleanly.
  */
 import { createRequire } from "node:module";
 import fs from "node:fs";
@@ -73,6 +73,37 @@ async function findByTexts(page: Page, texts: string[]) {
     if (await loc.isVisible().catch(() => false)) return loc;
   }
   return null;
+}
+
+async function clickButtonInSection(
+  page: Page,
+  sectionLabels: string[],
+  buttonLabels: string[],
+): Promise<boolean> {
+  return page.evaluate(
+    ({ sections, buttons }: { sections: string[]; buttons: string[] }) => {
+      const anchor = Array.from(document.querySelectorAll("*")).find(
+        (el) => el.children.length === 0 && sections.includes((el.textContent ?? "").trim()),
+      );
+      if (!anchor) return false;
+      let box: Element | null = anchor;
+      for (let d = 0; d < 8 && box; d += 1, box = box.parentElement) {
+        const candidates = Array.from(box.querySelectorAll('[role="button"], button')) as HTMLElement[];
+        const hit = candidates.find((el) => {
+          const aria = (el.getAttribute("aria-label") ?? "").trim();
+          const txt = (el.textContent ?? "").trim();
+          return buttons.includes(aria) || buttons.includes(txt);
+        });
+        if (hit) {
+          hit.scrollIntoView({ block: "center" });
+          hit.click();
+          return true;
+        }
+      }
+      return false;
+    },
+    { sections: sectionLabels, buttons: buttonLabels },
+  );
 }
 
 async function selectPresetOption(
@@ -179,66 +210,58 @@ async function main() {
     const composerTextBefore = await composer.inputValue();
     check("3. Composer textarea focused with initial prompt", composerTextBefore === "Draft prompt in composer");
 
-    // 3. Press Alt+P while typing in composer
-    console.log("Pressing Alt+p while focused in composer...");
-    await page.keyboard.press("Alt+p");
+    // 3. Press Meta+Shift+/ (Cmd+Shift+/) while typing in composer
+    console.log("Pressing Meta+Shift+Slash while focused in composer...");
+    await page.keyboard.press("Meta+Shift+Slash");
     await page.waitForSelector(COMBOBOX, { timeout: 6_000 });
     await sleep(300);
 
     const afterShortcut = await page.evaluate(
-      ({ comboboxSel, searchSel, composerSel }: { comboboxSel: string; searchSel: string; composerSel: string }) => {
+      ({ comboboxSel, searchSel, composerSel, optSel }: { comboboxSel: string; searchSel: string; composerSel: string; optSel: string }) => {
         const combobox = document.querySelector(comboboxSel);
         const search = document.querySelector(searchSel);
         const comp = document.querySelector(composerSel) as HTMLTextAreaElement | null;
+        const rows = Array.from(document.querySelectorAll(optSel));
+        const hints = rows.slice(0, 9).map((el) => el.getAttribute("data-paseo-finder-project-index"));
         return {
           comboboxVisible: Boolean(combobox),
           searchPresent: Boolean(search),
           searchIsActive: document.activeElement === search,
           composerValue: comp?.value ?? "",
+          hints,
         };
       },
-      { comboboxSel: COMBOBOX, searchSel: SEARCH_INPUT, composerSel: COMPOSER },
+      { comboboxSel: COMBOBOX, searchSel: SEARCH_INPUT, composerSel: COMPOSER, optSel: OPTION_SELECTOR },
     );
 
-    check("4. Combobox desktop container opened via Alt+P", afterShortcut.comboboxVisible);
+    check("4. Combobox desktop container opened via Cmd+Shift+/", afterShortcut.comboboxVisible);
     check("5. Search projects input is focused", afterShortcut.searchIsActive);
     check(
-      "6. No Option-key character (π) leaked into composer text",
+      "6. No '?' character leaked into composer text",
       afterShortcut.composerValue === "Draft prompt in composer",
       `got="${afterShortcut.composerValue}"`,
+    );
+    check(
+      "6b. First 9 project options carry numbered 1-9 keycap badges",
+      afterShortcut.hints.length >= 2 && afterShortcut.hints[0] === "1" && afterShortcut.hints[1] === "2",
+      `hints=${JSON.stringify(afterShortcut.hints)}`,
     );
 
     const shot1 = path.join(SHOTS, "01-project-picker-open.png");
     await page.screenshot({ path: shot1 });
 
-    // 4. Select a DIFFERENT project option inside Combobox and confirm composer focus restores
-    const initialProjectName = triggerInfo?.text ?? "";
-    const otherOptionCount = await page.locator(OPTION_SELECTOR).count();
-    let pickedLabel = "";
-    if (otherOptionCount > 1) {
-      for (let i = 0; i < Math.min(otherOptionCount, 12); i += 1) {
-        const opt = page.locator(OPTION_SELECTOR).nth(i);
-        const rawText = ((await opt.innerText().catch(() => "")) || "").trim();
-        const lines = rawText
-          .split(/\r?\n/)
-          .map((s: string) => s.trim())
-          .filter(Boolean);
-        // Option text contains monogram + project name + path; compare lines against current trigger label.
-        const projectNameLine = lines.length >= 2 ? lines[1]! : lines[0] ?? "";
-        const isCurrent =
-          !projectNameLine ||
-          initialProjectName === projectNameLine ||
-          initialProjectName.endsWith(projectNameLine);
-        if (!isCurrent) {
-          pickedLabel = projectNameLine;
-          await opt.click();
-          break;
-        }
-      }
-    }
-    await sleep(450);
+    // 4. Press '2' right after Cmd+Shift+/ to fast-select project #2 and return focus to composer
+    const secondOptionLabel = await page.evaluate((optSel: string) => {
+      const second = document.querySelectorAll(optSel)[1];
+      if (!second) return "";
+      const lines = (second.textContent ?? "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      return lines.length >= 2 ? lines[1]! : lines[0] ?? "";
+    }, OPTION_SELECTOR);
+    await page.keyboard.press("2");
+    await page.waitForSelector(COMBOBOX, { state: "detached", timeout: 6_000 });
+    await sleep(300);
 
-    const afterPick = await page.evaluate(
+    const afterDigitPick = await page.evaluate(
       ({ triggerSel, comboboxSel, composerSel }: { triggerSel: string; comboboxSel: string; composerSel: string }) => {
         const trigger = document.querySelector(triggerSel);
         const combobox = document.querySelector(comboboxSel);
@@ -253,24 +276,21 @@ async function main() {
       { triggerSel: TRIGGER, comboboxSel: COMBOBOX, composerSel: COMPOSER },
     );
     check(
-      "7. Selecting project option updates project & returns focus to composer",
-      pickedLabel
-        ? afterPick.comboboxClosed &&
-            afterPick.newProject !== initialProjectName &&
-            afterPick.composerValue === "Draft prompt in composer" &&
-            afterPick.composerIsActive
-        : afterPick.comboboxClosed,
-      `picked="${pickedLabel}" -> trigger="${afterPick.newProject}" focused=${afterPick.composerIsActive}`,
+      "7. Pressing '2' after Cmd+Shift+/ picks project #2 & returns focus to composer",
+      afterDigitPick.comboboxClosed &&
+        afterDigitPick.composerValue === "Draft prompt in composer" &&
+        afterDigitPick.composerIsActive &&
+        (secondOptionLabel ? afterDigitPick.newProject.includes(secondOptionLabel) || afterDigitPick.newProject !== (triggerInfo?.text ?? "") : true),
+      `target="${secondOptionLabel}" -> trigger="${afterDigitPick.newProject}" focused=${afterDigitPick.composerIsActive}`,
     );
 
-    // 4b. Keyboard-Only Selection: type query -> ArrowDown -> Enter -> verify update & focus restored
-    const projectBeforeKeyboard = (await page.locator(TRIGGER).innerText()).trim();
-    const composerPromptKeyboard = "Draft prompt keep keyboard flow";
+    // 4b. Search + Cmd+1 fast-select: press Cmd+Shift+/, type query -> badges switch to ⌘1.. -> press Meta+1
+    const projectBeforeSearchPick = afterDigitPick.newProject;
     await composer.focus();
-    await composer.fill(composerPromptKeyboard);
+    await composer.fill("Draft prompt keep keyboard flow");
     await sleep(100);
 
-    await page.keyboard.press("Alt+p");
+    await page.keyboard.press("Meta+Shift+Slash");
     await page.waitForSelector(COMBOBOX, { timeout: 6_000 });
     await sleep(250);
 
@@ -279,7 +299,7 @@ async function main() {
     for (const optText of availableOptions) {
       const lines = optText.split(/\r?\n/).map((s: string) => s.trim()).filter(Boolean);
       const name = lines.length >= 2 ? lines[1]! : lines[0] ?? "";
-      if (name && projectBeforeKeyboard !== name && !projectBeforeKeyboard.endsWith(name)) {
+      if (name && projectBeforeSearchPick !== name && !projectBeforeSearchPick.endsWith(name)) {
         keyboardTargetName = name;
         break;
       }
@@ -288,9 +308,11 @@ async function main() {
     if (keyboardTargetName) {
       await page.keyboard.type(keyboardTargetName);
       await sleep(250);
-      await page.keyboard.press("ArrowDown");
-      await sleep(100);
-      await page.keyboard.press("Enter");
+      const searchHint = await page.evaluate(
+        (optSel: string) => document.querySelector(optSel)?.getAttribute("data-paseo-finder-project-index") ?? null,
+        OPTION_SELECTOR,
+      );
+      await page.keyboard.press("Meta+1");
       await page.waitForSelector(COMBOBOX, { state: "detached", timeout: 6_000 });
       await sleep(300);
 
@@ -310,17 +332,18 @@ async function main() {
       );
 
       check(
-        "7b. Keyboard-only selection (type query -> ArrowDown -> Enter) updates project & restores composer focus",
-        afterKeyboardPick.comboboxClosed &&
-          afterKeyboardPick.newProject !== projectBeforeKeyboard &&
-          afterKeyboardPick.composerValue === composerPromptKeyboard &&
+        "7b. Filtered search shows ⌘1 hint and Meta+1 selects filtered #1 & restores composer focus",
+        searchHint === "⌘1" &&
+          afterKeyboardPick.comboboxClosed &&
+          afterKeyboardPick.newProject !== projectBeforeSearchPick &&
+          afterKeyboardPick.composerValue === "Draft prompt keep keyboard flow" &&
           afterKeyboardPick.composerIsActive,
-        `target="${keyboardTargetName}" -> trigger="${afterKeyboardPick.newProject}" focused=${afterKeyboardPick.composerIsActive}`,
+        `hint="${searchHint}" target="${keyboardTargetName}" -> trigger="${afterKeyboardPick.newProject}" focused=${afterKeyboardPick.composerIsActive}`,
       );
     }
 
     // 5. Press Alt+P then Escape to close combobox and verify focus returns to composer
-    await page.keyboard.press("Alt+p");
+    await page.keyboard.press("Meta+Shift+Slash");
     await page.waitForSelector(COMBOBOX, { timeout: 6_000 });
     await sleep(250);
     await page.keyboard.press("Escape");
@@ -341,10 +364,10 @@ async function main() {
     check("8. Picker closed via Escape and focus returned to composer", afterClose.comboboxClosed && afterClose.composerIsActive);
 
     // 6. Re-open via Alt+P and close via re-pressing Alt+P
-    await page.keyboard.press("Alt+p");
+    await page.keyboard.press("Meta+Shift+Slash");
     await page.waitForSelector(COMBOBOX, { timeout: 6_000 });
     await sleep(200);
-    await page.keyboard.press("Alt+p");
+    await page.keyboard.press("Meta+Shift+Slash");
     await sleep(400);
 
     const afterToggle = await page.evaluate(
@@ -379,12 +402,12 @@ async function main() {
 
     if (diagHeading) {
       await sleep(500);
-      const selfTestBtn = await findByTexts(page, ["Run self-test", "运行自检"]);
-      if (selfTestBtn) {
-        await selfTestBtn.scrollIntoViewIfNeeded();
-        await selfTestBtn.click();
-        await sleep(300);
-      }
+      await clickButtonInSection(
+        page,
+        ["Choose the project shortcut", "选择项目快捷键"],
+        ["Run self-test", "运行自检"],
+      );
+      await sleep(300);
       const diagAfterSelfTest = await page.evaluate(() => document.body.innerText);
       const hasOkReceipt = diagAfterSelfTest.includes("[OK]") && diagAfterSelfTest.includes("[self-test]");
       check("11. Clicking Run self-test renders [OK] receipt", hasOkReceipt);
@@ -396,15 +419,17 @@ async function main() {
       check("12. Switched preset selector to Custom shortcut", customSelected);
       if (customSelected) {
         // 8a. Test manual TextInput entry: invalid shortcut error validation
-        const customInput = page.locator('input[placeholder="Alt+P / Mod+Shift+J"]').first();
+        const customInput = page.locator('input[placeholder="Mod+Shift+/ / Alt+P"]').first();
         if (await customInput.isVisible().catch(() => false)) {
           await customInput.scrollIntoViewIfNeeded();
           await customInput.click();
           await customInput.fill("invalidchord");
-          const applyBtn = await findByTexts(page, ["Apply", "应用"]);
-          if (applyBtn) {
-            await applyBtn.scrollIntoViewIfNeeded();
-            await applyBtn.click();
+          const clickedApply = await clickButtonInSection(
+            page,
+            ["Custom shortcut chord", "自定义按键组合"],
+            ["Apply", "应用"],
+          );
+          if (clickedApply) {
             await sleep(250);
             const invalidCheck = await page.evaluate(() => {
               const alerts = Array.from(document.querySelectorAll('[role="alert"]')).map((el) =>
@@ -436,10 +461,12 @@ async function main() {
           check("13b. Pressing Enter in Custom shortcut input saves Control+Shift+U", storedFromInput);
         }
 
-        const recordBtn = await findByTexts(page, ["Record keys", "录制按键"]);
-        if (recordBtn) {
-          await recordBtn.scrollIntoViewIfNeeded();
-          await recordBtn.click();
+        const clickedRecord = await clickButtonInSection(
+          page,
+          ["Custom shortcut chord", "自定义按键组合"],
+          ["Record keys", "录制按键"],
+        );
+        if (clickedRecord) {
           await sleep(150);
           await page.keyboard.press("Control+Shift+Y");
           await sleep(450);
@@ -524,14 +551,16 @@ async function main() {
           // Restore default via Settings Reset default button
           await page.goto(settingsUrl, { waitUntil: "domcontentloaded" });
           await sleep(1200);
-          const resetBtn = await findByTexts(page, ["Reset default", "恢复默认"]);
-          if (resetBtn) {
-            await resetBtn.scrollIntoViewIfNeeded();
-            await resetBtn.click();
+          const clickedReset = await clickButtonInSection(
+            page,
+            ["Choose the project shortcut", "选择项目快捷键"],
+            ["Reset default", "恢复默认"],
+          );
+          if (clickedReset) {
             switchedCustom = false;
           }
-          const restored = await waitForStored((v) => v?.projectPickerShortcutPreset === "alt_p");
-          check("16. Reset default restored alt_p preset cleanly", restored);
+          const restored = await waitForStored((v) => v?.projectPickerShortcutPreset === "cmd_shift_slash");
+          check("16. Reset default restored cmd_shift_slash preset cleanly", restored);
 
           // 8d. Test compact mobile viewport (width: 500, height: 800)
           const compactPage = await browser.newPage({ viewport: { width: 500, height: 800 } });
@@ -543,7 +572,7 @@ async function main() {
             await sleep(200);
 
             await compactPage.locator(COMPOSER).first().focus();
-            await compactPage.keyboard.press("Alt+p");
+            await compactPage.keyboard.press("Meta+Shift+Slash");
             const compactSearchInput = await compactPage
               .waitForSelector(SEARCH_INPUT, { timeout: 5_000 })
               .then(() => true, () => false);
@@ -556,7 +585,7 @@ async function main() {
             );
 
             // Toggle-close in compact mode
-            await compactPage.keyboard.press("Alt+p");
+            await compactPage.keyboard.press("Meta+Shift+Slash");
             await sleep(500);
             const compactClosed = await compactPage.$(SEARCH_INPUT) === null;
 
@@ -614,10 +643,13 @@ async function main() {
         const settingsUrl = `http://127.0.0.1:${PORT}/settings/hosts/${serverId}/plugins/file-inspector-finder/finder-settings`;
         await page.goto(settingsUrl, { waitUntil: "domcontentloaded" });
         await sleep(800);
-        const resetBtn = await findByTexts(page, ["Reset default", "恢复默认"]);
-        if (resetBtn) {
-          await resetBtn.click();
-          await waitForStored((v) => v?.projectPickerShortcutPreset === "alt_p");
+        const clickedCleanupReset = await clickButtonInSection(
+          page,
+          ["Choose the project shortcut", "选择项目快捷键"],
+          ["Reset default", "恢复默认"],
+        );
+        if (clickedCleanupReset) {
+          await waitForStored((v) => v?.projectPickerShortcutPreset === "cmd_shift_slash");
         }
       } catch {
         // Best-effort cleanup

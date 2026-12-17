@@ -11,6 +11,27 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ensureHarness, resolveHarnessSetup, sleep } from "./paseo-harness.mts";
+import {
+  SUBAGENTS_COMPOSER_BAR_TESTID,
+  SUBAGENTS_COMPOSER_PILL_PREFIX,
+  SUBAGENTS_INLINE_CHIP_TESTID,
+  SUBAGENTS_LEFT_SIDEBAR_BLOCK_TESTID,
+  SUBAGENTS_LEFT_SIDEBAR_ITEM_TESTID_PREFIX,
+  SUBAGENTS_LEFT_SIDEBAR_ROOT_TESTID,
+  SUBAGENTS_LEFT_SIDEBAR_TOGGLE_TESTID,
+  SUBAGENTS_LEFT_SIDEBAR_WS_ATTR,
+} from "../shared/subagents-tree-dom";
+
+const SUBAGENTS_DOM_IDS = {
+  composerBar: SUBAGENTS_COMPOSER_BAR_TESTID,
+  composerPillPrefix: SUBAGENTS_COMPOSER_PILL_PREFIX,
+  inlineChip: SUBAGENTS_INLINE_CHIP_TESTID,
+  leftBlock: SUBAGENTS_LEFT_SIDEBAR_BLOCK_TESTID,
+  leftItemPrefix: SUBAGENTS_LEFT_SIDEBAR_ITEM_TESTID_PREFIX,
+  leftRoot: SUBAGENTS_LEFT_SIDEBAR_ROOT_TESTID,
+  leftToggle: SUBAGENTS_LEFT_SIDEBAR_TOGGLE_TESTID,
+  leftWsAttr: SUBAGENTS_LEFT_SIDEBAR_WS_ATTR,
+};
 
 const args = process.argv.slice(2);
 const argValue = (flag: string) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
@@ -95,17 +116,17 @@ async function run(page: Page, shots: string[]): Promise<void> {
   // Wait for subagent bar + left sidebar subagent tree to mount
   let barReady = false;
   for (let i = 0; i < 40; i += 1) {
-    barReady = await page.evaluate(() => {
-      const bar = document.querySelector('[data-testid="paseo-finder-subagents-bar"]') as HTMLElement | null;
+    barReady = await page.evaluate((ids: typeof SUBAGENTS_DOM_IDS) => {
+      const bar = document.querySelector(`[data-testid="${ids.composerBar}"]`) as HTMLElement | null;
       return Boolean(bar && bar.getBoundingClientRect().height > 0);
-    });
+    }, SUBAGENTS_DOM_IDS);
     if (barReady) break;
     await sleep(300);
   }
   check("unified subagents bar mounted above composer", barReady);
 
   // 1. Check zero duplicate native `[1 subagent]` pill visible above our unified bar on L0
-  const composerState = await page.evaluate(() => {
+  const composerState = await page.evaluate((ids: typeof SUBAGENTS_DOM_IDS) => {
     const visibleHeaders = Array.from(
       document.querySelectorAll<HTMLElement>('[data-testid="subagents-track-header"]'),
     ).filter((el) => {
@@ -115,7 +136,7 @@ async function run(page: Page, shots: string[]): Promise<void> {
       return r.width > 0 && r.height > 0;
     });
     const unifiedBars = Array.from(
-      document.querySelectorAll<HTMLElement>('[data-testid="paseo-finder-subagents-bar"]'),
+      document.querySelectorAll<HTMLElement>(`[data-testid="${ids.composerBar}"]`),
     ).filter((el) => {
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0;
@@ -125,7 +146,7 @@ async function run(page: Page, shots: string[]): Promise<void> {
       unifiedBarsCount: unifiedBars.length,
       unifiedBarText: (unifiedBars[0]?.textContent || "").trim(),
     };
-  });
+  }, SUBAGENTS_DOM_IDS);
   check(
     "single composer bar on L0 (zero stacked duplicate `[1 subagent]` pill)",
     composerState.visibleNativeHeaders.length === 0 && composerState.unifiedBarsCount === 1,
@@ -133,14 +154,17 @@ async function run(page: Page, shots: string[]): Promise<void> {
   );
 
   // 2. Check left sidebar smart collapse on completed workspace + no redundant `↩ L0 Main Agent` when expanded on L0
-  const sidebarInitial = await page.evaluate((wsId: string) => {
-    const box = document.querySelector(
-      `[data-testid="paseo-finder-left-sidebar-subagents"][data-workspace-id="${wsId}"]`,
-    ) as HTMLElement | null;
-    if (!box) return { found: false, text: "", itemCount: 0 };
-    const items = box.querySelectorAll('[data-testid^="paseo-finder-left-sidebar-subagent-"]');
-    return { found: true, text: (box.textContent || "").trim(), itemCount: items.length };
-  }, WORKSPACE_ID);
+  const sidebarInitial = await page.evaluate(
+    ({ wsId, ids }: { wsId: string; ids: typeof SUBAGENTS_DOM_IDS }) => {
+      const box = document.querySelector(
+        `[data-testid="${ids.leftBlock}"][${ids.leftWsAttr}="${wsId}"]`,
+      ) as HTMLElement | null;
+      if (!box) return { found: false, text: "", itemCount: 0 };
+      const items = box.querySelectorAll(`[data-testid^="${ids.leftItemPrefix}"]`);
+      return { found: true, text: (box.textContent || "").trim(), itemCount: items.length };
+    },
+    { wsId: WORKSPACE_ID, ids: SUBAGENTS_DOM_IDS },
+  );
   check(
     "completed subagent tree auto-collapses to 1 summary line in left sidebar",
     sidebarInitial.found && sidebarInitial.itemCount === 0 && sidebarInitial.text.includes("▸"),
@@ -148,28 +172,36 @@ async function run(page: Page, shots: string[]): Promise<void> {
   );
 
   // Expand left sidebar tree for this workspace to verify `↩ L0 Main Agent` is hidden while on L0
-  await page.evaluate((wsId: string) => {
-    const toggle = document.querySelector(
-      `[data-testid="paseo-finder-left-sidebar-subagents-toggle"][data-workspace-id="${wsId}"]`,
-    ) as HTMLElement | null;
-    toggle?.click();
-  }, WORKSPACE_ID);
+  await page.evaluate(
+    ({ wsId, ids }: { wsId: string; ids: typeof SUBAGENTS_DOM_IDS }) => {
+      const toggle = document.querySelector(
+        `[data-testid="${ids.leftToggle}"][${ids.leftWsAttr}="${wsId}"]`,
+      ) as HTMLElement | null;
+      toggle?.click();
+    },
+    { wsId: WORKSPACE_ID, ids: SUBAGENTS_DOM_IDS },
+  );
   await sleep(250);
-  const sidebarExpandedOnL0 = await page.evaluate((wsId: string) => {
-    const box = document.querySelector(
-      `[data-testid="paseo-finder-left-sidebar-subagents"][data-workspace-id="${wsId}"]`,
-    ) as HTMLElement | null;
-    const rootBtn = box?.querySelector(
-      '[data-testid="paseo-finder-left-sidebar-subagent-root"]',
-    ) as HTMLElement | null;
-    const rootVisible = Boolean(
-      rootBtn && window.getComputedStyle(rootBtn).display !== "none" && rootBtn.getBoundingClientRect().height > 0,
-    );
-    const items = Array.from(
-      box?.querySelectorAll<HTMLElement>('[data-testid^="paseo-finder-left-sidebar-subagent-"]:not([data-testid="paseo-finder-left-sidebar-subagent-root"])') ?? [],
-    ).map((el) => (el.textContent || "").trim());
-    return { rootVisible, items };
-  }, WORKSPACE_ID);
+  const sidebarExpandedOnL0 = await page.evaluate(
+    ({ wsId, ids }: { wsId: string; ids: typeof SUBAGENTS_DOM_IDS }) => {
+      const box = document.querySelector(
+        `[data-testid="${ids.leftBlock}"][${ids.leftWsAttr}="${wsId}"]`,
+      ) as HTMLElement | null;
+      const rootBtn = box?.querySelector(
+        `[data-testid="${ids.leftRoot}"]`,
+      ) as HTMLElement | null;
+      const rootVisible = Boolean(
+        rootBtn && window.getComputedStyle(rootBtn).display !== "none" && rootBtn.getBoundingClientRect().height > 0,
+      );
+      const items = Array.from(
+        box?.querySelectorAll<HTMLElement>(
+          `[data-testid^="${ids.leftItemPrefix}"]:not([data-testid="${ids.leftRoot}"])`,
+        ) ?? [],
+      ).map((el) => (el.textContent || "").trim());
+      return { rootVisible, items };
+    },
+    { wsId: WORKSPACE_ID, ids: SUBAGENTS_DOM_IDS },
+  );
   check(
     "left sidebar hides redundant `↩ L0 Main Agent` row while already viewing L0 Main Agent",
     sidebarExpandedOnL0.rootVisible === false && sidebarExpandedOnL0.items.length === 3,
@@ -179,13 +211,13 @@ async function run(page: Page, shots: string[]): Promise<void> {
   shots.push(await shoot(page, "01-l0-bottom-composer-and-sidebar"));
 
   // 3. Click L1 DeepInvestigator pill (16 steps total) and expand `Used 2 other tools` so inline `tool-call-badge` rows render
-  await page.evaluate(() => {
+  await page.evaluate((ids: typeof SUBAGENTS_DOM_IDS) => {
     const pills = Array.from(
-      document.querySelectorAll<HTMLElement>('[data-testid^="paseo-finder-subagent-pill-"]'),
+      document.querySelectorAll<HTMLElement>(`[data-testid^="${ids.composerPillPrefix}"]`),
     );
     const l1Pill = pills.find((p) => /L1\s+DeepInvestigator/i.test(p.textContent || ""));
     l1Pill?.click();
-  });
+  }, SUBAGENTS_DOM_IDS);
   await sleep(900);
   const usedToolsPt = await page.evaluate(() => {
     const all = Array.from(document.querySelectorAll<HTMLElement>("div, span"));
@@ -202,11 +234,11 @@ async function run(page: Page, shots: string[]): Promise<void> {
     await sleep(600);
   }
 
-  const inlineBadgeAudit = await page.evaluate(() => {
+  const inlineBadgeAudit = await page.evaluate((ids: typeof SUBAGENTS_DOM_IDS) => {
     const badges = Array.from(document.querySelectorAll<HTMLElement>('[data-testid="tool-call-badge"]'));
     const target = badges.find((b) => /WorkerL0|ImprovementWorker|DeepInvestigator/i.test(b.textContent || ""));
     if (!target) return null;
-    const chip = target.querySelector('[data-testid="paseo-finder-inline-subagent-chip"]');
+    const chip = target.querySelector(`[data-testid="${ids.inlineChip}"]`);
     const leaves = Array.from(target.querySelectorAll<HTMLElement>("div, span"))
       .filter((el) => el.children.length === 0 && (!chip || !chip.contains(el)) && (el.textContent || "").trim().length > 0)
       .map((el) => (el.textContent || "").trim());
@@ -215,7 +247,7 @@ async function run(page: Page, shots: string[]): Promise<void> {
       chipText: (chip?.textContent || "").trim(),
       fullText: (target.textContent || "").trim(),
     };
-  });
+  }, SUBAGENTS_DOM_IDS);
   check(
     "inline tool-call-badge deduplicates subAgentType, role, and bracketed status text",
     Boolean(
@@ -230,34 +262,37 @@ async function run(page: Page, shots: string[]): Promise<void> {
   shots.push(await shoot(page, "02-inline-badge-deduped-l1-tab"));
 
   // 4. Click L2 WorkerL0 pill to open L2 subagent tab and verify tab label is `L2 WorkerL0` (not `L2 DeepInvestiga...`)
-  await page.evaluate(() => {
+  await page.evaluate((ids: typeof SUBAGENTS_DOM_IDS) => {
     const pills = Array.from(
-      document.querySelectorAll<HTMLElement>('[data-testid^="paseo-finder-subagent-pill-"]'),
+      document.querySelectorAll<HTMLElement>(`[data-testid^="${ids.composerPillPrefix}"]`),
     );
     const l2Pill = pills.find((p) => /WorkerL0/i.test(p.textContent || ""));
     l2Pill?.click();
-  });
+  }, SUBAGENTS_DOM_IDS);
   await sleep(700);
 
-  const l2TabAudit = await page.evaluate((wsId: string) => {
-    const tabs = Array.from(
-      document.querySelectorAll<HTMLElement>('[data-testid^="workspace-tab-provider_subagent_"]'),
-    ).map((t) => ({
-      text: (t.textContent || "").trim(),
-      selected: t.getAttribute("aria-selected"),
-      labelAttr: t.getAttribute("data-vec-tab-label"),
-    }));
-    const box = document.querySelector(
-      `[data-testid="paseo-finder-left-sidebar-subagents"][data-workspace-id="${wsId}"]`,
-    ) as HTMLElement | null;
-    const rootBtn = box?.querySelector(
-      '[data-testid="paseo-finder-left-sidebar-subagent-root"]',
-    ) as HTMLElement | null;
-    const rootVisibleOnL2 = Boolean(
-      rootBtn && window.getComputedStyle(rootBtn).display !== "none" && rootBtn.getBoundingClientRect().height > 0,
-    );
-    return { tabs, rootVisibleOnL2 };
-  }, WORKSPACE_ID);
+  const l2TabAudit = await page.evaluate(
+    ({ wsId, ids }: { wsId: string; ids: typeof SUBAGENTS_DOM_IDS }) => {
+      const tabs = Array.from(
+        document.querySelectorAll<HTMLElement>('[data-testid^="workspace-tab-provider_subagent_"]'),
+      ).map((t) => ({
+        text: (t.textContent || "").trim(),
+        selected: t.getAttribute("aria-selected"),
+        labelAttr: t.getAttribute("data-vec-tab-label"),
+      }));
+      const box = document.querySelector(
+        `[data-testid="${ids.leftBlock}"][${ids.leftWsAttr}="${wsId}"]`,
+      ) as HTMLElement | null;
+      const rootBtn = box?.querySelector(
+        `[data-testid="${ids.leftRoot}"]`,
+      ) as HTMLElement | null;
+      const rootVisibleOnL2 = Boolean(
+        rootBtn && window.getComputedStyle(rootBtn).display !== "none" && rootBtn.getBoundingClientRect().height > 0,
+      );
+      return { tabs, rootVisibleOnL2 };
+    },
+    { wsId: WORKSPACE_ID, ids: SUBAGENTS_DOM_IDS },
+  );
   check(
     "L2 subagent tab displays concise `L2 WorkerL0` (zero `L2 DeepInvestiga...` collision) and reveals `↩ L0 Main Agent` while on L2",
     l2TabAudit.tabs.some((t: any) => t.text.includes("L2 WorkerL0") && !t.text.includes("DeepInvestiga")) &&

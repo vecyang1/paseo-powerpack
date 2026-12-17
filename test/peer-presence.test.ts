@@ -593,6 +593,7 @@ test("search: the seeded row is the text the settings screen renders", () => {
   const page = SETTINGS_SEARCH_SEED.pages.find((entry) => entry.key === PLUGIN_PAGE);
   const titles = (page?.entries ?? []).map((entry) => entry.title);
   const at = titles.indexOf(SEARCH_ROW);
-  assert.ok(at > 0, "the plugin page seeds the row");
-  assert.match(titles[at - 1], /^Peer Agents/, "it sits under the Peer Agents section, as rendered");
+  assert.ok(at >= 0, "the plugin page seeds the row");
+  // Since the 0.16.1 re-crawl, section headings are read as groups rather than as rows.
+  assert.match(page?.entries[at]?.group ?? "", /^Peer Agents/, "it sits under the Peer Agents section, as rendered");
 });

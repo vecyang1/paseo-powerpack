@@ -40,7 +40,7 @@ export function ModelCatalogSettingsSection({ isZh, styles }: { isZh: boolean; s
     };
   }, [callCatalog]);
 
-  const runAction = (action: "status" | "sync" | "refresh") => {
+  const runAction = (action: "status" | "sync" | "refresh" | "enable_paid_routes") => {
     if (busy) return;
     setBusy(true);
     void callCatalog({ action })
@@ -56,30 +56,102 @@ export function ModelCatalogSettingsSection({ isZh, styles }: { isZh: boolean; s
       });
   };
 
+  const paidDisabled = snap?.paidProxyDisabledAccounts ?? [];
+  const formatSource = (raw?: string): string => {
+    const src = (raw || "").trim();
+    const ver = snap?.agyCliVersion ? ` ${snap.agyCliVersion}` : "";
+    if (src === "agy_cli_native_codeassist") {
+      return isZh ? `原生 agy${ver} (CodeAssist)` : `Native agy${ver} (CodeAssist)`;
+    }
+    if (src === "cloudcode_fetch_available_models") {
+      return isZh ? "Cloud Code 上游目录" : "Cloud Code upstream";
+    }
+    if (src === "antigravity_app_ls") {
+      return isZh ? "Antigravity 应用服务" : "Antigravity desktop service";
+    }
+    if (src === "proxy_v1_models") {
+      return isZh ? "本地代理池" : "Local proxy pool";
+    }
+    return isZh ? "读取中" : "Loading";
+  };
+  const formatReason = (raw: string): string => {
+    const trimmed = raw.trim();
+    if (isZh) {
+      if (trimmed === "manual" || trimmed === "manual_cli") return "手动禁用";
+      return trimmed || "手动禁用";
+    }
+    if (trimmed === "批量禁用") return "bulk disabled";
+    if (trimmed === "手动禁用") return "manual";
+    return trimmed || "manual";
+  };
+
   return (
     <SettingsSection
       title={isZh ? "全端模型目录自动发现与零重启同步" : "Multi-Harness Model Catalog Auto-Sync"}
     >
-      <View style={styles.diagBox}>
+      <View style={styles.diagBox} testID="model-catalog-settings-card">
         <Text style={styles.label}>
           {isZh
-            ? "实时联合扫描本地模型池、命令行工具与各提供商上游目录，自动补齐桥接路由并向宿主推送最新模型快照与常用画像，无需重启守护进程。"
-            : "Discovers new models across all active harnesses, provisions routing bridges automatically, and pushes live catalog and profile updates without restarting the host."}
+            ? "以原生 agy 目录为准自动同步各端模型名称、顺序与配额状态，更新后无需重启宿主。"
+            : "Syncs model names, order, and pool availability from native agy across active harnesses without restarting the host."}
         </Text>
 
-        <Text style={styles.detail}>
+        <Text style={styles.detail} testID="model-catalog-live-summary">
           {isZh
-            ? `对账状态：${snap ? (snap.ok ? "已全部对齐" : "存在待同步项") : "读取中"} · 目录指纹：${snap?.catalogSignature || "读取中"} · 活跃池模型：${snap?.antigravityTotal ?? 0} · 原生档位 ${snap?.nativeEffortCount ?? 0} · 动态桥接 ${snap?.bridgeCount ?? 0}`
-            : `Status: ${snap ? (snap.ok ? "All synced" : "Drift detected") : "Loading"} · Signature: ${snap?.catalogSignature || "loading"} · Active pool models: ${snap?.antigravityTotal ?? 0} · Native ${snap?.nativeEffortCount ?? 0} · Bridged ${snap?.bridgeCount ?? 0}`}
+            ? `对账状态：${snap ? (snap.ok ? "已全部对齐" : "存在待同步项") : "读取中"} · 目录真源：${formatSource(snap?.catalogSource)} · 目录指纹：${snap?.catalogSignature || "读取中"} · 活跃池模型：${snap?.antigravityTotal ?? 0}（可用 ${snap?.readyModelCount ?? snap?.antigravityTotal ?? 0} · 用尽 ${snap?.exhaustedModelCount ?? 0}） · 原生档位 ${snap?.nativeEffortCount ?? 0} · 动态桥接 ${snap?.bridgeCount ?? 0}`
+            : `Status: ${snap ? (snap.ok ? "All synced" : "Drift detected") : "Loading"} · Source: ${formatSource(snap?.catalogSource)} · Signature: ${snap?.catalogSignature || "loading"} · Pool models: ${snap?.antigravityTotal ?? 0} (ready ${snap?.readyModelCount ?? snap?.antigravityTotal ?? 0}, exhausted ${snap?.exhaustedModelCount ?? 0}) · Native ${snap?.nativeEffortCount ?? 0} · Bridged ${snap?.bridgeCount ?? 0}`}
         </Text>
 
-        {snap?.harnesses?.map((h) => (
-          <Text key={h.provider} style={styles.detail}>
+        {paidDisabled.length > 0 ? (
+          <Text style={styles.detail} testID="model-catalog-paid-disabled-summary">
             {isZh
-              ? `${h.provider}：在库 ${h.paseoModelCount}${h.upstreamCount !== null ? ` / 上游 ${h.upstreamCount}` : ""} · ${h.inSync ? "已同步" : `待同步 ${h.missingInPaseo.length} 项`} · 置顶：${h.topModels.slice(0, 3).join("、") || "无"}`
-              : `${h.provider}: active ${h.paseoModelCount}${h.upstreamCount !== null ? ` / upstream ${h.upstreamCount}` : ""} · ${h.inSync ? "Synced" : `${h.missingInPaseo.length} missing`} · Top: ${h.topModels.slice(0, 3).join(", ") || "none"}`}
+              ? `付费号反代已禁用（${paidDisabled.length}）：${paidDisabled.map((p) => `${p.email} · ${p.tier} · Gemini ${p.geminiPct}% · Claude ${p.claudePct}% · 原因：${formatReason(p.reason)}`).join("；")}`
+              : `Paid pool accounts with proxy disabled (${paidDisabled.length}): ${paidDisabled.map((p) => `${p.email} · ${p.tier} · Gemini ${p.geminiPct}% · Claude ${p.claudePct}% · reason: ${formatReason(p.reason)}`).join("; ")}`}
           </Text>
-        ))}
+        ) : null}
+
+        {snap?.harnesses?.map((h) => {
+          const driftCount = h.labelDrift?.length ?? 0;
+          const statusPart = h.inSync
+            ? isZh
+              ? "已同步"
+              : "Synced"
+            : [
+                h.missingInPaseo.length > 0
+                  ? isZh
+                    ? `缺失 ${h.missingInPaseo.length} 项`
+                    : `${h.missingInPaseo.length} missing`
+                  : "",
+                driftCount > 0
+                  ? isZh
+                    ? `名称漂移 ${driftCount} 项`
+                    : `${driftCount} stale names`
+                  : "",
+                h.orderDrift
+                  ? isZh
+                    ? "顺序待对齐"
+                    : "order drift"
+                  : "",
+              ]
+                .filter(Boolean)
+                .join("，") || (isZh ? "待同步" : "Drift");
+          return (
+            <View key={h.provider}>
+              <Text style={styles.detail}>
+                {isZh
+                  ? `${h.provider}：在库 ${h.paseoModelCount}${h.upstreamCount !== null ? ` / 上游 ${h.upstreamCount}` : ""} · ${statusPart} · 置顶：${h.topModels.slice(0, 3).join("、") || "无"}`
+                  : `${h.provider}: active ${h.paseoModelCount}${h.upstreamCount !== null ? ` / upstream ${h.upstreamCount}` : ""} · ${statusPart} · Top: ${h.topModels.slice(0, 3).join(", ") || "none"}`}
+              </Text>
+              {driftCount > 0 ? (
+                <Text style={styles.detail} testID={`model-catalog-label-drift-${h.provider}`}>
+                  {isZh
+                    ? `名称差异：${(h.labelDrift ?? []).slice(0, 3).map((d) => `${d.paseo} -> ${d.desired}`).join("；")}`
+                    : `Name changes: ${(h.labelDrift ?? []).slice(0, 3).map((d) => `${d.paseo} -> ${d.desired}`).join("; ")}`}
+                </Text>
+              ) : null}
+            </View>
+          );
+        })}
 
         <View style={styles.row}>
           <Pressable
@@ -87,6 +159,7 @@ export function ModelCatalogSettingsSection({ isZh, styles }: { isZh: boolean; s
             disabled={busy}
             onPress={() => runAction("status")}
             style={styles.secondaryBtn}
+            testID="model-catalog-check-btn"
           >
             <Text style={styles.secondaryBtnText}>
               {isZh ? "检查目录漂移" : "Check Drift"}
@@ -97,6 +170,7 @@ export function ModelCatalogSettingsSection({ isZh, styles }: { isZh: boolean; s
             disabled={busy}
             onPress={() => runAction("sync")}
             style={styles.btn}
+            testID="model-catalog-sync-btn"
           >
             <Text style={styles.btnText}>
               {isZh ? "同步最新模型" : "Sync Latest Models"}
@@ -107,11 +181,25 @@ export function ModelCatalogSettingsSection({ isZh, styles }: { isZh: boolean; s
             disabled={busy}
             onPress={() => runAction("refresh")}
             style={styles.secondaryBtn}
+            testID="model-catalog-refresh-btn"
           >
             <Text style={styles.secondaryBtnText}>
               {isZh ? "强制刷新全端快照" : "Refresh All Snapshots"}
             </Text>
           </Pressable>
+          {paidDisabled.length > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              disabled={busy}
+              onPress={() => runAction("enable_paid_routes")}
+              style={styles.secondaryBtn}
+              testID="model-catalog-enable-paid-btn"
+            >
+              <Text style={styles.secondaryBtnText}>
+                {isZh ? "启用付费号反代路由" : "Enable Paid Pool Routing"}
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
       </View>
     </SettingsSection>

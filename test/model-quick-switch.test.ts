@@ -155,11 +155,18 @@ test("model quick switch: settings schema, prefs default, chord and digit classi
   assert.equal(isModelQuickSwitchChord({ code: "Slash", key: "/", ctrlKey: true }, false), true);
   assert.equal(isModelQuickSwitchChord({ code: "Slash", key: "?", metaKey: true, shiftKey: true }, true), false);
   assert.equal(isModelQuickSwitchChord({ code: "Slash", key: "/" }, true), false);
-  assert.equal(isModelQuickSwitchChord({ code: "Slash", metaKey: true, isComposing: true }, true), false);
+  // Modifier chord ⌘/ must still pop the selector while typing with CJK IME active.
+  assert.equal(isModelQuickSwitchChord({ code: "Slash", metaKey: true, isComposing: true }, true), true);
+  assert.equal(
+    isModelQuickSwitchChord({ code: "Slash", key: "Process", keyCode: 229, metaKey: true, isComposing: true }, true),
+    true,
+  );
+  assert.equal(isModelQuickSwitchChord({ key: "、", metaKey: true }, true), true);
   assert.equal(isModelQuickSwitchChord({ code: "KeyK", key: "k", metaKey: true }, true), false);
 
   assert.equal(digitFromKeyEvent({ code: "Digit3", key: "3" }), 3);
   assert.equal(digitFromKeyEvent({ code: "Numpad9", key: "9" }), 9);
+  assert.equal(digitFromKeyEvent({ code: "Digit3", key: "3", isComposing: true }), null);
   assert.equal(digitFromKeyEvent({ code: "Digit0", key: "0" }), null);
   assert.equal(digitFromKeyEvent({ code: "KeyA", key: "a" }), null);
 
@@ -402,5 +409,97 @@ test("model quick switch: a stale trigger from an earlier ⌘/ never closes anot
   assert.equal(triggerA.clicks, 2, "pane A's trigger was not touched");
   assert.equal(triggerB.clicks, 2);
   assert.equal(findOpenModelPicker(screen.doc as never), null);
+  cleanup();
+});
+
+test("model quick switch: ⌘/ opens while composing text, ignores hidden/zero-size modals, and restores composer focus", () => {
+  const screen = buildScreen();
+  const { body, panes, dialog, triggerA, textareaA, rows } = screen;
+  textareaA.attrs.set("data-composer-input", "");
+  textareaA.value = "already typed prompt text";
+  let focusCalls = 0;
+  (textareaA as unknown as { focus?: () => void }).focus = () => {
+    focusCalls += 1;
+    screen.doc.activeElement = textareaA;
+  };
+  triggerA.onClick = () => {
+    const open = body.children.includes(dialog);
+    body.children = open ? [panes] : [panes, dialog];
+    dialog.parentElement = open ? null : body;
+    dialog.isConnected = !open;
+  };
+  rows[1]!.onClick = () => {
+    triggerA.textContent = "Gemini 4 Argon (High)";
+    triggerA.onClick?.();
+  };
+
+  // Hidden/exiting aria-modal nodes (aria-hidden or 0x0 rect) must not block ⌘/.
+  const hiddenModal = el({ "aria-modal": "true", "aria-hidden": "true" });
+  const zeroRectModal = el({ "aria-modal": "true" });
+  zeroRectModal.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
+  body.children = [...body.children, hiddenModal, zeroRectModal];
+  hiddenModal.parentElement = body;
+  zeroRectModal.parentElement = body;
+
+  const listeners = new Map<string, (e: unknown) => void>();
+  const timers: Array<() => void> = [];
+  const win = {
+    navigator: { platform: "MacIntel", userAgent: "Mac" },
+    addEventListener: (t: string, fn: (e: unknown) => void) => listeners.set(`win:${t}`, fn),
+    removeEventListener: (t: string) => listeners.delete(`win:${t}`),
+    setTimeout: (fn: () => void) => {
+      timers.push(fn);
+      return timers.length;
+    },
+    clearTimeout: () => {},
+  };
+  const doc = {
+    ...screen.doc,
+    defaultView: win,
+    head: null,
+    addEventListener: (t: string, fn: (e: unknown) => void) => listeners.set(`doc:${t}`, fn),
+    removeEventListener: (t: string) => listeners.delete(`doc:${t}`),
+    getElementById: () => null,
+  };
+  syncModelQuickSwitchPrefs({ enabled: true, digitMode: "empty-search" });
+  const cleanup = installModelQuickSwitch(doc as never);
+  const keydown = listeners.get("win:keydown")!;
+  const press = (init: Record<string, unknown>) => {
+    let stopped = false;
+    keydown({
+      target: screen.doc.activeElement,
+      preventDefault: () => {},
+      stopPropagation: () => {},
+      stopImmediatePropagation: () => {
+        stopped = true;
+      },
+      ...init,
+    });
+    return stopped;
+  };
+
+  // Active IME composition in composer with text + hidden modals present: ⌘/ still opens!
+  assert.equal(
+    press({ code: "Slash", key: "Process", keyCode: 229, metaKey: true, isComposing: true, target: textareaA }),
+    true,
+  );
+  assert.ok(findOpenModelPicker(screen.doc as never), "⌘/ opened picker during IME composition");
+  assert.equal(textareaA.value, "already typed prompt text", "existing composer text untouched");
+
+  // Picking row 2 applies model and restores focus back to composer textarea.
+  assert.equal(press({ code: "Digit2", key: "2", target: screen.search }), true);
+  assert.equal(findOpenModelPicker(screen.doc as never), null);
+  for (const fn of timers.splice(0)) fn();
+  assert.equal(focusCalls, 1, "composer focus restored after model pick");
+  assert.equal(textareaA.value, "already typed prompt text");
+
+  // Opening and toggling closed with ⌘/ also restores focus to composer.
+  assert.equal(press({ code: "Slash", key: "/", metaKey: true, target: textareaA }), true);
+  assert.ok(findOpenModelPicker(screen.doc as never));
+  assert.equal(press({ code: "Slash", key: "/", metaKey: true, target: screen.search }), true);
+  assert.equal(findOpenModelPicker(screen.doc as never), null);
+  for (const fn of timers.splice(0)) fn();
+  assert.equal(focusCalls, 2, "composer focus restored after ⌘/ toggle-close");
+
   cleanup();
 });

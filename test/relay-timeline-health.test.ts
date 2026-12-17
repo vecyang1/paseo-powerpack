@@ -88,6 +88,43 @@ describe("timeline wire sanitizer & mixed-provider recovery contracts", () => {
     };
     assert.deepEqual(parsed.message.payload.item.error, { message: "Tool call failed" });
     assert.equal(h1.getRepairedCount(), 1);
+
+    const leakedTimeline = JSON.stringify({
+      type: "session_message",
+      message: {
+        type: "fetch_agent_timeline_response",
+        requestId: "req-leak",
+        payload: {
+          entries: [
+            {
+              provider: "antigravity",
+              item: {
+                type: "assistant_message",
+                id: "m1",
+                text:
+                  "正在发送跟进邮件。\nuser\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-25T00:25:15Z sender=abc/task-624 priority=MESSAGE_PRIORITY_HIGH content=raw\n</SYSTEM_MESSAGE>",
+              },
+            },
+            {
+              provider: "antigravity",
+              item: {
+                type: "assistant_message",
+                id: "m2",
+                text:
+                  "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-25T00:25:15Z sender=abc/task-625 priority=MESSAGE_PRIORITY_HIGH content=only-leak\n</SYSTEM_MESSAGE>",
+              },
+            },
+          ],
+        },
+      },
+    });
+    const parsedLeak = fakeWin.JSON.parse(leakedTimeline) as {
+      message: { payload: { entries: Array<{ item: { id: string; text: string } }> } };
+    };
+    assert.equal(parsedLeak.message.payload.entries.length, 1);
+    assert.equal(parsedLeak.message.payload.entries[0]?.item.id, "m1");
+    assert.equal(parsedLeak.message.payload.entries[0]?.item.text, "正在发送跟进邮件。");
+    assert.equal(h1.getRepairedCount(), 3);
   });
 
   it("accepts Claude recovery items that omit Antigravity step counters and carry nullable waitSecs", () => {

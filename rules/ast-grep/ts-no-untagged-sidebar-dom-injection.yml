@@ -1,0 +1,44 @@
+id: ts-no-untagged-sidebar-dom-injection
+language: typescript
+severity: error
+files:
+  - "client/sidebar-child-sessions-web.ts"
+message: "Every sidebar DOM container, toggle, or stylesheet created by `sidebar-child-sessions-web.ts` (TAB_BLOCK_TESTID, MOVED_BRAND_BADGE_TESTID, MOVED_MODEL_TAG_TESTID, GROUP_STATUS_TESTID, COLLAPSE_TOGGLE_TESTID, CHILD_CONTEXT_MENU_ID, STYLE_ID) must be tagged via `markOwned(el, owner, key)` so `dom-observer-bus` suppresses self-mutation amplification and tracks ownership."
+rule:
+  kind: statement_block
+  all:
+    - any:
+        - has:
+            kind: expression_statement
+            has:
+              pattern: $EL.setAttribute("data-testid", $TID)
+        - has:
+            kind: expression_statement
+            has:
+              pattern: $EL.id = STYLE_ID
+    - not:
+        has:
+          pattern: markOwned($$$)
+          stopBy: end
+constraints:
+  TID:
+    regex: "^(TAB_BLOCK_TESTID|MOVED_BRAND_BADGE_TESTID|MOVED_MODEL_TAG_TESTID|GROUP_STATUS_TESTID|COLLAPSE_TOGGLE_TESTID|CHILD_CONTEXT_MENU_ID)$"
+---
+id: ts-no-sidebar-unguarded-pointerdown
+language: typescript
+severity: error
+files:
+  - "client/sidebar-child-sessions-web.ts"
+message: "Pointer suspend handling in `onPointerDown` must delegate through `evaluatePointerSuspendTransition` so non-primary mouse buttons (e.g. right-click) never latch `suspendedList` (T-196)."
+rule:
+  kind: lexical_declaration
+  has:
+    kind: variable_declarator
+    all:
+      - has:
+          field: name
+          regex: "^onPointerDown$"
+      - not:
+          has:
+            pattern: evaluatePointerSuspendTransition($$$)
+            stopBy: end

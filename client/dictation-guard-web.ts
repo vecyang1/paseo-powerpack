@@ -23,6 +23,8 @@
  * Settings screen can show what happened (能读 / 能试 / 能调).
  */
 
+import { subscribeDomMutations } from "./dom-observer-bus";
+
 export type DictationSendBehavior = "insert-only" | "native";
 
 export type DictationGuardTrigger =
@@ -446,9 +448,17 @@ export function installDictationSendGuard(
   for (const type of ["pointerdown", "pointerup", "mousedown", "mouseup", "click"]) {
     win.addEventListener(type, swallowSendPress, true);
   }
-  const observer =
-    typeof MutationObserver !== "undefined" ? new MutationObserver(() => reconcile()) : null;
-  observer?.observe(doc.body, { childList: true, subtree: true });
+  const domSub = subscribeDomMutations(
+    "dictation-guard",
+    () => {
+      reconcile();
+    },
+    {
+      doc,
+      win,
+      childListOnly: true,
+    },
+  );
   reconcile();
   guardInstalled = true;
 
@@ -458,7 +468,7 @@ export function installDictationSendGuard(
     for (const type of ["pointerdown", "pointerup", "mousedown", "mouseup", "click"]) {
       win.removeEventListener(type, swallowSendPress, true);
     }
-    observer?.disconnect();
+    domSub.unsubscribe();
     applySendButtonVisibility(doc, "native");
   };
   // Exposed for deterministic tests and manual diagnostics.

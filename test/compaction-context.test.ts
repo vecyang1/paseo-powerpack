@@ -445,3 +445,29 @@ test("inspectPromptBoundary & normalizePromptUserBoundary detect and repair syst
   );
   assert.equal(cleanedBubble, "record dear's freelancer url; /beeper-ops if need;");
 });
+
+test("resolveAntigravityAutoCompactCeilingTokens maps hydrogen/neon/carbon/claude-5 to fallbackMaxTokens and defaults 1M families to 600K", () => {
+  const lim600 = {
+    effectiveGeminiMaxTokens: 600_000,
+    fallbackMaxTokens: 600_000,
+    claude4MaxTokens: 160_000,
+    gptOssMaxTokens: 80_000,
+  };
+  assert.equal(resolveAntigravityAutoCompactCeilingTokens("gemini-4-hydrogen-xhigh", lim600), 600_000);
+  assert.equal(resolveAntigravityAutoCompactCeilingTokens("gemini-4-neon-high", lim600), 600_000);
+  assert.equal(resolveAntigravityAutoCompactCeilingTokens("gemini-4-carbon-high", lim600), 600_000);
+  assert.equal(resolveAntigravityAutoCompactCeilingTokens("gemini-pro-orchestrator-neon", lim600), 600_000);
+  assert.equal(resolveAntigravityAutoCompactCeilingTokens("claude-opus-5-5-high", lim600), 600_000);
+  assert.equal(resolveAntigravityAutoCompactCeilingTokens("claude-opus-4-6-thinking", lim600), 160_000);
+  assert.equal(resolveAntigravityAutoCompactCeilingTokens("gpt-oss-120b-medium", lim600), 80_000);
+
+  const splitLim = {
+    effectiveGeminiMaxTokens: 600_000,
+    fallbackMaxTokens: 580_000,
+    claude4MaxTokens: 160_000,
+    gptOssMaxTokens: 80_000,
+  };
+  assert.equal(resolveAntigravityAutoCompactCeilingTokens("gemini-4-hydrogen-xhigh", splitLim), 580_000);
+  assert.equal(resolveAntigravityAutoCompactCeilingTokens("gemini-4-neon-xhigh", splitLim), 580_000);
+  assert.equal(resolveAntigravityAutoCompactCeilingTokens("gemini-3.8-flash-high", splitLim), 600_000);
+});

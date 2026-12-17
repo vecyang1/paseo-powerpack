@@ -6,22 +6,70 @@ import {
   openFileTargetRpc,
   inspectSystemPromptRpc,
 } from "../shared/contracts";
+import {
+  createVisibilityAwareInterval,
+  recordFlap,
+  subscribeDomMutations,
+  type VisibilityAwareIntervalHandle,
+} from "./dom-observer-bus";
+import {
+  mountPluginModalPopover,
+  unmountPluginModalPopover,
+} from "./dom-overlay-guard";
 import { isChineseLocale } from "./i18n";
-import { compareSessionBrands } from "../shared/model-brand-icons";
+import {
+  compareSessionBrands,
+  resolveModelBrandStatusPip,
+} from "../shared/model-brand-icons";
 import {
   SIDEBAR_CHILD_SESSIONS_EVENT_NAME,
   createModelBrandIconElement,
   readSubsessionModelIconMode,
 } from "./model-brand-icon-web";
 import { syncPaseoThemeCssVariables, resolveActivePaseoTheme } from "./theme-web";
+import { requireMetroExport, type MetroWindow } from "./metro-registry";
 import { focusWorkspaceInApp, readQuickJumpPreferences } from "./web";
 import {
   dropAgentRowsCoveredByWorkspaceRows,
   getCommandCenterDedupeStatus,
+  markNativeUpstreamDedupe,
   recordAgentPassReceipt,
   recordShownWorkspaceRows,
   shownWorkspaceKeysForQuery,
 } from "./command-center-dedupe";
+import {
+  enhanceCommandCenterSectionsWithDeepSearch,
+  patchUseArchivedWorkspaceSearch,
+} from "./thread-search-web";
+import {
+  LEGACY_COEXISTENCE_FOREIGN_REMOVE_DETAIL,
+  LEGACY_SESSION_LINEAGE_BAR_TESTID,
+  SESSION_LINEAGE_BAR_FLAP_SURFACE,
+  SESSION_LINEAGE_BAR_TESTID,
+  SESSION_LINEAGE_COEXISTENCE_STYLE_ID,
+  SESSION_LINEAGE_FLAP_MODULE,
+  buildSessionLineageCoexistenceCss,
+} from "../shared/legacy-coexistence-dom";
+
+const LINEAGE_BAR_SKIP_SELECTORS = `[data-testid="${SESSION_LINEAGE_BAR_TESTID}"], [data-testid="${LEGACY_SESSION_LINEAGE_BAR_TESTID}"]`;
+
+function syncSessionLineageCoexistenceStyle(doc: Document, hasMountedBar: boolean): void {
+  const css = buildSessionLineageCoexistenceCss(hasMountedBar);
+  const existing = doc.getElementById(SESSION_LINEAGE_COEXISTENCE_STYLE_ID);
+  if (!css) {
+    existing?.remove?.();
+    return;
+  }
+  const styleEl = existing ?? doc.createElement("style");
+  if (!existing) {
+    styleEl.id = SESSION_LINEAGE_COEXISTENCE_STYLE_ID;
+    styleEl.setAttribute("data-paseo-finder-injected", "true");
+    (doc.head ?? doc.documentElement ?? doc.body)?.appendChild?.(styleEl);
+  }
+  if (styleEl.textContent !== css) {
+    styleEl.textContent = css;
+  }
+}
 
 export interface SessionLineageWebClient {
   call<
@@ -317,12 +365,20 @@ let jumpBreadcrumbStack: SessionJumpBreadcrumb[] = [];
 let metroNavigateToAgentFn:
   | ((opts: { serverId: string; agentId: string; workspaceId?: string }) => unknown)
   | null = null;
+let externalConversationDrawerOpenerFn: ((cid: string) => void) | null = null;
+
+export function registerExternalConversationDrawerOpener(
+  opener: ((cid: string) => void) | null,
+): void {
+  externalConversationDrawerOpenerFn = opener;
+}
 
 export function clearSessionDirectoryForTests(): void {
   globalSessionDirectoryByAgentId.clear();
   globalSessionDirectoryByWorkspaceId.clear();
   jumpBreadcrumbStack = [];
   metroNavigateToAgentFn = null;
+  externalConversationDrawerOpenerFn = null;
 }
 
 function upsertDirectoryNode(node: SessionLineageNode | null | undefined): void {
@@ -333,6 +389,7 @@ function upsertDirectoryNode(node: SessionLineageNode | null | undefined): void 
         ...existing,
         ...node,
         providerSessionId: node.providerSessionId ?? existing.providerSessionId ?? null,
+        externalSource: node.externalSource ?? existing.externalSource ?? null,
         relationKind: node.relationKind ?? existing.relationKind,
         routedByAgentId: node.routedByAgentId ?? existing.routedByAgentId ?? null,
         briefPath: node.briefPath ?? existing.briefPath ?? null,
@@ -372,6 +429,7 @@ export function ingestSessionLineageResponse(data: LineageRpcResponse | null | u
   for (const sb of data.siblings ?? []) upsertDirectoryNode(sb);
   for (const pp of data.projectPeers ?? []) upsertDirectoryNode(pp);
   for (const dn of data.directory ?? []) upsertDirectoryNode(dn);
+  for (const rn of data.referencedNodes ?? []) upsertDirectoryNode(rn);
 }
 
 let cachedLiveMetroMap: Map<
@@ -747,6 +805,29 @@ export function syncSessionDirectoryFromMetro(win?: Window | null): number {
             const briefMatch = rawBrief.match(/^intake-\d+-\d+-([0-9a-f]{8})-/i);
             const extractedNotionTaskId = briefMatch?.[1] ? briefMatch[1].toLowerCase() : null;
 
+            let extractedProviderSessionId: string | null =
+              typeof ag.persistence?.metadata?.pluginProviderPersistence?.data?.conversationId === "string"
+                ? ag.persistence.metadata.pluginProviderPersistence.data.conversationId.trim() || null
+                : null;
+            if (!extractedProviderSessionId) {
+              const rawSid = String(
+                ag.persistence?.sessionId ?? ag.runtimeInfo?.sessionId ?? "",
+              ).trim();
+              if (rawSid.startsWith("plugin:")) {
+                try {
+                  const parsed = JSON.parse(rawSid.slice("plugin:".length)) as {
+                    data?: { conversationId?: string };
+                  };
+                  const cid = String(parsed?.data?.conversationId ?? "").trim();
+                  if (cid) extractedProviderSessionId = cid;
+                } catch {
+                  // ignore
+                }
+              } else if (/^[0-9a-f-]{8,36}$/i.test(rawSid)) {
+                extractedProviderSessionId = rawSid;
+              }
+            }
+
             upsertDirectoryNode({
               agentId: aid,
               shortId: aid.slice(0, 8),
@@ -758,7 +839,7 @@ export function syncSessionDirectoryFromMetro(win?: Window | null): number {
               status,
               provider: String(ag.provider ?? "antigravity"),
               model: "default",
-              providerSessionId: null,
+              providerSessionId: extractedProviderSessionId,
               createdAt:
                 ag.createdAt instanceof Date
                   ? ag.createdAt.toISOString()
@@ -1001,6 +1082,7 @@ function isCommandCenterAgentDedupeEnabled(win?: Window | null): boolean {
 
 export function patchCommandCenterSearch(win?: Window | null): boolean {
   const w = win ?? (typeof window !== "undefined" ? window : null);
+  requireMetroExport("buildCommandCenterSections", w as MetroWindow | null);
   const modules = getMetroModuleList(w);
   if (modules.length === 0) return false;
 
@@ -1012,6 +1094,7 @@ export function patchCommandCenterSearch(win?: Window | null): boolean {
   }
 
   syncSessionDirectoryFromMetro(w);
+  patchUseArchivedWorkspaceSearch(w);
   let patchedAny = false;
 
   for (const mod of modules) {
@@ -1252,21 +1335,180 @@ export function patchCommandCenterSearch(win?: Window | null): boolean {
       exp.__paseoWorkspaceIdSearchPatched = COMMAND_CENTER_PATCH_INSTANCE;
       patchedAny = true;
     }
+
+    // 3. Patch CommandCenter sections builder on Paseo 0.16+ (`buildCommandCenterSections`)
+    if (
+      typeof exp.buildCommandCenterSections === "function" &&
+      exp.__paseoBuildCommandCenterSectionsPatched !== COMMAND_CENTER_PATCH_INSTANCE
+    ) {
+      const origBuildSections =
+        exp.__paseoBuildCommandCenterSectionsOriginal ?? exp.buildCommandCenterSections;
+      exp.__paseoBuildCommandCenterSectionsOriginal = origBuildSections;
+      exp.buildCommandCenterSections = function patchedBuildCommandCenterSections(spec: any) {
+        if (!spec || typeof spec !== "object" || typeof spec.rankWorkspaces !== "function") {
+          return origBuildSections.call(this, spec);
+        }
+        syncSessionDirectoryFromMetro(w);
+        const origRankWorkspaces = spec.rankWorkspaces;
+        const wrappedSpec = {
+          ...spec,
+          rankWorkspaces(workspaces: any[], query: string, opts?: any) {
+            const rawQuery = String(query ?? "");
+            if (!Array.isArray(workspaces)) {
+              const passthrough = origRankWorkspaces.call(this, workspaces, query, opts);
+              const rows = Array.isArray(passthrough) ? passthrough : [];
+              recordShownWorkspaceRows(rawQuery, rows);
+              markNativeUpstreamDedupe(rawQuery, rows.length);
+              return passthrough;
+            }
+            const qTrim = rawQuery.trim();
+            if (!qTrim) {
+              const plain = origRankWorkspaces.call(this, workspaces, query, opts);
+              const rows = Array.isArray(plain) ? plain : [];
+              recordShownWorkspaceRows(rawQuery, rows);
+              markNativeUpstreamDedupe(rawQuery, rows.length);
+              return plain;
+            }
+            const qTokens = qTrim
+              .toLowerCase()
+              .split(/\s+/)
+              .map((t) => t.replace(/^#/, ""))
+              .filter(Boolean);
+
+            const matchMetaByKey = new Map<
+              string,
+              {
+                origSubtitle: string;
+                badge: string;
+                matchedAgentId: string | null;
+                serverId: string;
+                workspaceId: string;
+                origWs: any;
+              }
+            >();
+
+            const preparedWorkspaces = workspaces.map((ws) => {
+              const wsId = String(ws?.workspaceId ?? "").trim();
+              if (!wsId) return ws;
+              const serverId = String(ws?.serverId ?? "").trim();
+              const rowKey = `${serverId}:${wsId}`;
+              const wsAgents = globalSessionDirectoryByWorkspaceId.get(wsId) ?? [];
+              const rawAgents: any[] = Array.isArray(ws?.agents) ? ws.agents : [];
+
+              let matchedBadge: string | null = null;
+              let matchedAgentId: string | null = null;
+
+              for (const tok of qTokens) {
+                if (tok.length < 4) continue;
+                if (
+                  wsId.toLowerCase() === tok ||
+                  wsId.toLowerCase().replace(/^wks_/, "").startsWith(tok)
+                ) {
+                  matchedBadge = wsId;
+                  break;
+                }
+                const liveAgent = rawAgents.find((a) =>
+                  String(a?.id ?? "").trim().toLowerCase().startsWith(tok),
+                );
+                if (liveAgent?.id) {
+                  matchedAgentId = String(liveAgent.id).trim();
+                  matchedBadge = `#${matchedAgentId.slice(0, 7)}`;
+                  break;
+                }
+                const dirAgent = wsAgents.find(
+                  (a) =>
+                    a.agentId.toLowerCase().startsWith(tok) ||
+                    (a.providerSessionId && a.providerSessionId.toLowerCase().startsWith(tok)),
+                );
+                if (dirAgent) {
+                  matchedAgentId = dirAgent.agentId;
+                  matchedBadge = `#${dirAgent.agentId.slice(0, 7)}`;
+                  break;
+                }
+              }
+
+              if (!matchedBadge) return ws;
+              const origSubtitle = String(ws?.subtitle ?? "").trim();
+              matchMetaByKey.set(rowKey, {
+                origSubtitle,
+                badge: matchedBadge,
+                matchedAgentId,
+                serverId: serverId || "local",
+                workspaceId: wsId,
+                origWs: ws,
+              });
+              // Feed matched token temporarily so upstream scoreSearchFields ranks ID hits cleanly.
+              const boostedSubtitle = origSubtitle ? `${origSubtitle} ${qTrim}` : qTrim;
+              return { ...ws, subtitle: boostedSubtitle };
+            });
+
+            const ranked = origRankWorkspaces.call(this, preparedWorkspaces, query, opts);
+            const finalRanked = Array.isArray(ranked)
+              ? ranked.map((row) => {
+                  const rowKey = `${String(row?.serverId ?? "").trim()}:${String(row?.workspaceId ?? "").trim()}`;
+                  const meta = matchMetaByKey.get(rowKey);
+                  if (!meta) return row;
+                  const cleanSubtitle = meta.origSubtitle.includes(meta.badge)
+                    ? meta.origSubtitle
+                    : meta.origSubtitle
+                      ? `${meta.origSubtitle} \u00b7 ${meta.badge}`
+                      : meta.badge;
+                  const origRun = row.run;
+                  const targetAgentId = meta.matchedAgentId ?? row.matchedAgent?.id ?? null;
+                  return {
+                    ...row,
+                    subtitle: cleanSubtitle,
+                    run:
+                      typeof origRun === "function"
+                        ? () => {
+                            const cur = extractCurrentWorkspaceAndAgent(w?.document, w);
+                            const fromNode =
+                              (cur.agentId ? globalSessionDirectoryByAgentId.get(cur.agentId) : null) ??
+                              (cur.workspaceId
+                                ? globalSessionDirectoryByWorkspaceId.get(cur.workspaceId)?.[0]
+                                : null);
+                            recordSessionJump(
+                              fromNode,
+                              {
+                                agentId: targetAgentId ?? "",
+                                workspaceId: meta.workspaceId,
+                              },
+                              w,
+                            );
+                            if (targetAgentId && typeof meta.origWs?.openAgent === "function") {
+                              return meta.origWs.openAgent(targetAgentId);
+                            }
+                            if (targetAgentId && typeof row.openAgent === "function") {
+                              return row.openAgent(targetAgentId);
+                            }
+                            if (targetAgentId && metroNavigateToAgentFn) {
+                              return metroNavigateToAgentFn({
+                                serverId: meta.serverId,
+                                agentId: targetAgentId,
+                                workspaceId: meta.workspaceId,
+                              });
+                            }
+                            return origRun();
+                          }
+                        : origRun,
+                  };
+                })
+              : ranked;
+            const finalRows = Array.isArray(finalRanked) ? finalRanked : [];
+            recordShownWorkspaceRows(rawQuery, finalRows);
+            markNativeUpstreamDedupe(rawQuery, finalRows.length);
+            return finalRanked;
+          },
+        };
+        const baseSections = origBuildSections.call(this, wrappedSpec);
+        return enhanceCommandCenterSectionsWithDeepSearch(wrappedSpec, baseSections, { win: w });
+      };
+      exp.__paseoBuildCommandCenterSectionsPatched = COMMAND_CENTER_PATCH_INSTANCE;
+      patchedAny = true;
+    }
   }
 
   return patchedAny;
-}
-
-export function openLineageTarget(
-  node: Pick<
-    SessionLineageNode,
-    "workspaceId" | "agentId" | "projectId" | "projectName"
-  >,
-  doc?: Document | null,
-  win?: Window | null,
-  fromOrigin?: SessionLineageNode | { recordBreadcrumb?: boolean } | null,
-): boolean {
-  return navigateToLineageNode(node, doc, win, fromOrigin);
 }
 
 export function navigateToLineageNode(
@@ -1404,6 +1646,127 @@ export function cleanSessionDisplayTitle(raw: string | null | undefined): string
   return trimmed.replace(/^(?:d\s+|done:\s*)/i, "").trim() || trimmed;
 }
 
+export function openLineageTarget(
+  node: SessionLineageNode,
+  doc?: Document | null,
+  win?: Window | null,
+  fromOrigin?: SessionLineageNode | { recordBreadcrumb?: boolean } | null,
+): boolean {
+  if (node.externalSource && !node.workspaceId && externalConversationDrawerOpenerFn) {
+    externalConversationDrawerOpenerFn(node.providerSessionId || node.agentId);
+    return true;
+  }
+  return navigateToLineageNode(node, doc, win, fromOrigin);
+}
+
+const COLLECT_MESSAGE_SELECTOR =
+  '[data-testid="assistant-message"], [data-testid^="assistant-message-"], [data-testid="user-message"], [data-testid^="user-message-"], [data-testid="agent-timeline"]';
+
+export function collectVisibleMessageReferencedTokens(
+  doc?: Document | null,
+  win?: Window | null,
+  currentId?: string | null,
+): string[] {
+  const d = doc ?? (typeof document !== "undefined" ? document : null);
+  const w = win ?? (typeof window !== "undefined" ? window : null);
+  if (!d || typeof d.querySelectorAll !== "function") return [];
+
+  const tokensOut: string[] = [];
+  const seen = new Set<string>();
+  const addToken = (raw: string | null | undefined) => {
+    const cleaned = (raw ?? "").trim();
+    if (!cleaned || cleaned.length < 6) return;
+    const norm = cleaned
+      .replace(/^conversation:\/\//i, "")
+      .replace(/^paseo:\/\/(?:agent|workspace)\//i, "")
+      .replace(/^#/, "")
+      .toLowerCase();
+    if (!norm || norm.length < 6) return;
+    if (currentId && (norm === currentId.toLowerCase() || currentId.toLowerCase().startsWith(norm))) {
+      return;
+    }
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      tokensOut.push(norm);
+    }
+  };
+
+  const hasMessageContainers = Boolean(d.querySelector(COLLECT_MESSAGE_SELECTOR));
+  const anchorEls = Array.from(d.querySelectorAll<HTMLAnchorElement>("a[href]")).filter(
+    (el) =>
+      isElementInVisibleBranch(el, w) &&
+      (!hasMessageContainers || Boolean(el.closest(COLLECT_MESSAGE_SELECTOR))),
+  );
+  for (const anchor of anchorEls) {
+    const href = (anchor.getAttribute("href") ?? "").trim();
+    if (
+      href.startsWith("conversation://") ||
+      href.startsWith("paseo://agent/") ||
+      href.startsWith("paseo://workspace/")
+    ) {
+      addToken(href);
+    }
+  }
+
+  const codeEls = Array.from(d.querySelectorAll<HTMLElement>("code")).filter(
+    (el) =>
+      isElementInVisibleBranch(el, w) &&
+      (!hasMessageContainers || Boolean(el.closest(COLLECT_MESSAGE_SELECTOR))),
+  );
+  for (const codeEl of codeEls) {
+    if (codeEl.closest?.("pre")) continue;
+    if (
+      codeEl.closest?.(
+        `[data-testid="agent-composer"], [data-testid="message-input-root"], ${LINEAGE_BAR_SKIP_SELECTORS}, [data-testid="command-center-panel"]`,
+      )
+    ) {
+      continue;
+    }
+    const raw = codeEl.getAttribute("data-vec-raw-token") ?? (codeEl.textContent ?? "").trim();
+    if (
+      /^(?:wks_[0-9a-zA-Z_-]{4,}|#?[0-9a-f]{7,16}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(
+        raw,
+      )
+    ) {
+      addToken(raw);
+    }
+  }
+
+  if (typeof d.createTreeWalker === "function") {
+    const msgRoots = Array.from(d.querySelectorAll<HTMLElement>(COLLECT_MESSAGE_SELECTOR)).filter(
+      (el) => isElementInVisibleBranch(el, w),
+    );
+    const tokenRe =
+      /\b(wks_[0-9a-zA-Z_-]{4,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{7,8})\b/gi;
+    for (const root of msgRoots) {
+      const walker = d.createTreeWalker(root, 4 /* NodeFilter.SHOW_TEXT */);
+      let cur = walker.nextNode();
+      while (cur) {
+        const parentEl = cur.parentElement;
+        if (
+          parentEl &&
+          !parentEl.closest(
+            `code, pre, a, button, [role="button"], ${LINEAGE_BAR_SKIP_SELECTORS}, [data-testid="agent-composer"], [data-testid="message-input-root"]`,
+          )
+        ) {
+          const text = cur.nodeValue ?? "";
+          if (text.length >= 7) {
+            tokenRe.lastIndex = 0;
+            let m: RegExpExecArray | null = null;
+            while ((m = tokenRe.exec(text)) !== null) {
+              addToken(m[1]);
+              if (tokensOut.length >= 40) return tokensOut;
+            }
+          }
+        }
+        cur = walker.nextNode();
+      }
+    }
+  }
+
+  return tokensOut.slice(0, 40);
+}
+
 export function enhanceTimelineAgentMentions(
   data: RpcOutput<typeof manageSessionLineageRpc> | null,
   doc?: Document | null,
@@ -1522,7 +1885,7 @@ export function enhanceTimelineAgentMentions(
     if (codeEl.closest("pre")) continue;
     if (
       codeEl.closest(
-        '[data-testid="agent-composer"], [data-testid="message-input-root"], [data-testid="paseo-finder-session-lineage-bar"], [data-testid="command-center-panel"]',
+        `[data-testid="agent-composer"], [data-testid="message-input-root"], ${LINEAGE_BAR_SKIP_SELECTORS}, [data-testid="command-center-panel"]`,
       )
     ) {
       continue;
@@ -1584,21 +1947,13 @@ export function enhanceTimelineAgentMentions(
       });
 
       codeEl.innerHTML = "";
-      const normCodeStatus = (matched.status ?? "").toLowerCase();
       const brandEl = createModelBrandIconElement({
         doc: d,
         comparison: codeBrandCmp,
         mode: codeModelIconsMode,
         theme: tokens,
         sizePx: 12,
-        statusPip:
-          normCodeStatus === "running"
-            ? "running"
-            : normCodeStatus === "error" || normCodeStatus === "failed"
-              ? "error"
-              : normCodeStatus === "attention" || normCodeStatus === "waiting_permission"
-                ? "attention"
-                : "none",
+        statusPip: resolveModelBrandStatusPip({ state: matched.status }),
         pipCutoutBg: tokens.surface1,
       });
 
@@ -1648,7 +2003,7 @@ export function enhanceTimelineAgentMentions(
       const triggerJump = (ev: Event) => {
         ev.preventDefault();
         ev.stopPropagation();
-        navigateToLineageNode(targetNode, d, w, currentNode);
+        openLineageTarget(targetNode, d, w, currentNode);
       };
       codeEl.addEventListener("click", triggerJump);
       codeEl.addEventListener("keydown", (ke: KeyboardEvent) => {
@@ -1667,6 +2022,13 @@ export function enhanceTimelineAgentMentions(
       (!hasMessageContainers || Boolean(el.closest(MESSAGE_CONTAINER_SELECTOR))),
   );
   for (const anchor of anchorEls) {
+    if (
+      anchor.closest(
+        `[data-testid="agent-composer"], [data-testid="message-input-root"], ${LINEAGE_BAR_SKIP_SELECTORS}, [data-testid="command-center-panel"]`,
+      )
+    ) {
+      continue;
+    }
     const href = (anchor.getAttribute("href") ?? "").trim();
     if (
       !href.startsWith("conversation://") &&
@@ -1675,15 +2037,162 @@ export function enhanceTimelineAgentMentions(
     ) {
       continue;
     }
+    // Keep current-session subagent links owned by subagents-tree-web
+    if (anchor.hasAttribute("data-vec-subagent-cid")) continue;
+
     const matched = resolveSessionReference(href, currentId);
     if (!matched) continue;
     referencedById.set(matched.agentId, matched);
 
     const short7 = matched.agentId.slice(0, 7);
+    const rawDisplayTitle = matched.agentTitle || matched.workspaceTitle || short7;
+    const displayTitle = cleanSessionDisplayTitle(rawDisplayTitle) || short7;
+    const shortPreview =
+      displayTitle.length > 26 ? `${displayTitle.slice(0, 26)}\u2026` : displayTitle;
+    const modelIconsMode = readSubsessionModelIconMode(w);
+    const brandCmp = compareSessionBrands(
+      { provider: matched.provider, model: matched.model },
+      currentNode ? { provider: currentNode.provider, model: currentNode.model } : null,
+    );
+    const pillSig = `link:${matched.agentId}:${matched.status}:${matched.provider}:${matched.model}:${modelIconsMode}:${shortPreview}:${tokens.name}:${zh ? "zh" : "en"}`;
+
     anchor.setAttribute("data-testid", `paseo-finder-inline-session-link-${short7}`);
-    anchor.title = zh
-      ? `\u70b9\u51fb\u8df3\u8f6c\u81f3\u4f1a\u8bdd: ${matched.agentTitle} (#${short7})`
-      : `Click to jump to session: ${matched.agentTitle} (#${short7})`;
+    anchor.setAttribute("data-vec-session-pill", matched.agentId);
+    if (brandCmp.child.brand !== "unknown") {
+      anchor.setAttribute("data-brand", brandCmp.child.brand);
+    }
+
+    const projPart = matched.projectName ? ` \u00b7 ${matched.projectName}` : "";
+    const modelPart =
+      brandCmp.child.brand !== "unknown" ? ` \u00b7 ${brandCmp.child.summary}` : "";
+    const statusLabel = statusWordFor(matched.status);
+    anchor.title = matched.externalSource && !matched.workspaceId
+      ? zh
+        ? `\u70b9\u51fb\u67e5\u770b\u4f1a\u8bdd\u8bb0\u5f55 (${matched.projectName ?? matched.externalSource}): ${displayTitle} (#${short7})${modelPart}`
+        : `Click to view conversation (${matched.projectName ?? matched.externalSource}): ${displayTitle} (#${short7})${modelPart}`
+      : zh
+        ? `\u70b9\u51fb\u8df3\u8f6c\u81f3\u4f1a\u8bdd: ${displayTitle} (#${short7})${modelPart}${projPart} \u00b7 \u72b6\u6001: ${statusLabel}`
+        : `Click to jump to session: ${displayTitle} (#${short7})${modelPart}${projPart} \u00b7 Status: ${statusLabel}`;
+
+    if (anchor.getAttribute("data-vec-pill-sig") !== pillSig) {
+      anchor.setAttribute("data-vec-pill-sig", pillSig);
+
+      if (typeof anchor.querySelector === "function") {
+        const legacyBadge = anchor.querySelector('[data-testid="paseo-finder-conv-link-badge"]');
+        legacyBadge?.remove?.();
+      }
+
+      let rawLabel = anchor.getAttribute("data-vec-raw-label");
+      if (!rawLabel) {
+        let extracted = "";
+        if (typeof anchor.childNodes !== "undefined" && anchor.childNodes.length > 0) {
+          for (const ch of Array.from(anchor.childNodes)) {
+            if (ch.nodeType === 3) {
+              extracted += ch.nodeValue ?? "";
+            } else if (
+              ch.nodeType === 1 &&
+              !(ch as HTMLElement).hasAttribute?.("data-vec-session-pill-dot") &&
+              !(ch as HTMLElement).hasAttribute?.("data-vec-session-pill-brand") &&
+              !(ch as HTMLElement).hasAttribute?.("data-vec-session-pill-meta") &&
+              (ch as HTMLElement).getAttribute?.("data-testid") !== "paseo-finder-conv-link-badge"
+            ) {
+              extracted += (ch as HTMLElement).textContent ?? "";
+            }
+          }
+        } else {
+          extracted = anchor.textContent ?? "";
+        }
+        rawLabel = extracted.replace(/\s*\u2197\s*$/, "").trim();
+        anchor.setAttribute("data-vec-raw-label", rawLabel);
+      }
+
+      const isRawTokenLabel =
+        !rawLabel ||
+        /^(?:#?[0-9a-f]{6,16}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|wks_[0-9a-zA-Z_-]+|conversation:\/\/.+)$/i.test(
+          rawLabel,
+        );
+
+      Object.assign(anchor.style, {
+        display: "inline-flex",
+        alignItems: "center",
+        gap: "5px",
+        padding: "1px 7px",
+        margin: "0 2px",
+        borderRadius: "5px",
+        border: `1px solid ${tokens.border}`,
+        backgroundColor: tokens.surface1,
+        color: tokens.foreground,
+        cursor: "pointer",
+        verticalAlign: "baseline",
+        textDecoration: "none",
+        lineHeight: "1.4",
+        fontSize: "0.92em",
+        fontWeight: "500",
+      });
+
+      if (typeof anchor.insertBefore === "function" && typeof anchor.appendChild === "function") {
+        let dot =
+          typeof anchor.querySelector === "function"
+            ? anchor.querySelector<HTMLElement>("[data-vec-session-pill-dot]")
+            : null;
+        if (!dot) {
+          dot = d.createElement("span");
+          dot.setAttribute("data-vec-session-pill-dot", "1");
+          Object.assign(dot.style, {
+            width: "5px",
+            height: "5px",
+            borderRadius: "999px",
+            flexShrink: "0",
+          });
+          anchor.insertBefore(dot, anchor.firstChild ?? null);
+        }
+        dot.style.backgroundColor = statusColorFor(matched.status);
+
+        const existingBrand =
+          typeof anchor.querySelector === "function"
+            ? anchor.querySelector<HTMLElement>("[data-vec-session-pill-brand]")
+            : null;
+        existingBrand?.remove?.();
+
+        const brandEl = createModelBrandIconElement({
+          doc: d,
+          comparison: brandCmp,
+          mode: modelIconsMode,
+          theme: tokens,
+          sizePx: 12,
+          statusPip: resolveModelBrandStatusPip({ state: matched.status }),
+          pipCutoutBg: tokens.surface1,
+        });
+        if (brandEl) {
+          brandEl.setAttribute("data-vec-session-pill-brand", "1");
+          dot.style.display = "none";
+          anchor.insertBefore(brandEl, dot.nextSibling ?? null);
+        } else {
+          dot.style.display = "";
+        }
+
+        let metaSpan =
+          typeof anchor.querySelector === "function"
+            ? anchor.querySelector<HTMLElement>("[data-vec-session-pill-meta]")
+            : null;
+        if (!metaSpan) {
+          metaSpan = d.createElement("span");
+          metaSpan.setAttribute("data-vec-session-pill-meta", "1");
+          Object.assign(metaSpan.style, {
+            fontFamily:
+              'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+            fontSize: "0.88em",
+            fontWeight: "400",
+            color: tokens.foregroundMuted,
+          });
+          anchor.appendChild(metaSpan);
+        }
+        metaSpan.textContent = isRawTokenLabel
+          ? `\u00b7 ${shortPreview} \u2197`
+          : " \u2197";
+      }
+    }
+
     if (anchor.getAttribute("data-vec-link-bound") !== matched.agentId) {
       anchor.setAttribute("data-vec-link-bound", matched.agentId);
       const targetNode = matched;
@@ -1692,10 +2201,43 @@ export function enhanceTimelineAgentMentions(
         (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
-          navigateToLineageNode(targetNode, d, w, currentNode);
+          openLineageTarget(targetNode, d, w, currentNode);
         },
         true,
       );
+    }
+  }
+
+  // 3. Index plain-text session IDs in visible message bubbles into referencedById (read-only; click/highlight owned by session-ref-text-web.ts)
+  if (typeof d.createTreeWalker === "function") {
+    const visibleMsgRoots = Array.from(
+      d.querySelectorAll<HTMLElement>(COLLECT_MESSAGE_SELECTOR),
+    ).filter((el) => isElementInVisibleBranch(el, w));
+    const plainRe =
+      /\b(wks_[0-9a-zA-Z_-]{4,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{7,8})\b/gi;
+    for (const msgRoot of visibleMsgRoots) {
+      const walker = d.createTreeWalker(msgRoot, 4 /* NodeFilter.SHOW_TEXT */);
+      let curText = walker.nextNode();
+      while (curText) {
+        const parentEl = curText.parentElement;
+        if (
+          parentEl &&
+          !parentEl.closest(
+            `code, pre, a, button, [role="button"], ${LINEAGE_BAR_SKIP_SELECTORS}, [data-testid="agent-composer"], [data-testid="message-input-root"]`,
+          )
+        ) {
+          const val = curText.nodeValue ?? "";
+          if (val.length >= 7) {
+            plainRe.lastIndex = 0;
+            let m: RegExpExecArray | null = null;
+            while ((m = plainRe.exec(val)) !== null) {
+              const hit = resolveSessionReference(m[1], currentId);
+              if (hit) referencedById.set(hit.agentId, hit);
+            }
+          }
+        }
+        curText = walker.nextNode();
+      }
     }
   }
 
@@ -2195,7 +2737,10 @@ export function openSystemPromptViewer(
     color: theme.foregroundMuted,
     lineHeight: "1",
   });
-  closeBtn.addEventListener("click", () => root.remove());
+  let closePromptModal = () => {
+    unmountPluginModalPopover(root);
+  };
+  closeBtn.addEventListener("click", () => closePromptModal());
   header.appendChild(closeBtn);
   dialog.appendChild(header);
 
@@ -2240,11 +2785,24 @@ export function openSystemPromptViewer(
   footer.appendChild(footerRight);
   dialog.appendChild(footer);
 
+  closePromptModal = () => {
+    doc.defaultView?.removeEventListener("keydown", onPromptModalKeyDown, true);
+    unmountPluginModalPopover(root);
+  };
+  const onPromptModalKeyDown = (ev: KeyboardEvent) => {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closePromptModal();
+    }
+  };
+  doc.defaultView?.addEventListener("keydown", onPromptModalKeyDown, true);
+
   root.appendChild(dialog);
   root.addEventListener("click", (e) => {
-    if (e.target === root) root.remove();
+    if (e.target === root) closePromptModal();
   });
-  doc.body.appendChild(root);
+  mountPluginModalPopover(root, doc.body);
 
   void client
     .call(inspectSystemPromptRpc, { action: "inspect" })
@@ -2352,11 +2910,23 @@ export function installDesktopSessionLineageEnhancer(
   let lastActiveSessionNode: SessionLineageNode | null = null;
   let activePopoverSection: "children" | "colleagues" | "refs" | null = null;
   let rafId: number | null = null;
-  let pollId: ReturnType<typeof setInterval> | null = null;
+  let pollId: VisibilityAwareIntervalHandle | null = null;
   let initialReconcileDone = false;
+  const attemptedRefTokens = new Map<string, number>();
 
   const isZh = (): boolean =>
     isChineseLocale(client.getLocale?.() ?? window.navigator?.language);
+
+  const collectUnresolvedVisibleRefTokens = (agentId: string | null): string[] => {
+    const allTokens = collectVisibleMessageReferencedTokens(document, window, agentId);
+    const out: string[] = [];
+    for (const tok of allTokens) {
+      if (!resolveSessionReference(tok, agentId)) {
+        out.push(tok);
+      }
+    }
+    return out;
+  };
 
   const fetchLineage = async (
     workspaceId: string | null,
@@ -2367,13 +2937,23 @@ export function installDesktopSessionLineageEnhancer(
     const key = `${workspaceId ?? ""}:${agentId ?? ""}`;
     if (!workspaceId && !agentId && action !== "reconcile") return null;
 
-    const cached = cacheByKey.get(key);
+    const unresolvedRefs = collectUnresolvedVisibleRefTokens(agentId);
     const now = Date.now();
-    if (!force && action === "inspect" && cached && now - cached.fetchedAtMs < 6_000) {
+    const hasFreshUnresolved = unresolvedRefs.some((tok) => {
+      const prev = attemptedRefTokens.get(`${key}:${tok}`);
+      return !prev || now - prev > 30_000;
+    });
+
+    const cached = cacheByKey.get(key);
+    if (!force && !hasFreshUnresolved && action === "inspect" && cached && now - cached.fetchedAtMs < 6_000) {
       return cached.data;
     }
-    if (!force && action === "inspect" && cached?.inFlight) {
+    if (!force && !hasFreshUnresolved && action === "inspect" && cached?.inFlight) {
       return cached.inFlight;
+    }
+
+    for (const tok of unresolvedRefs) {
+      attemptedRefTokens.set(`${key}:${tok}`, now);
     }
 
     const promise = client
@@ -2382,6 +2962,7 @@ export function installDesktopSessionLineageEnhancer(
         workspaceId: workspaceId ?? undefined,
         agentId: agentId ?? undefined,
         autoFixTitles: true,
+        referencedIds: unresolvedRefs.length > 0 ? unresolvedRefs : undefined,
         source: "lineage-bar",
       })
       .then((res) => {
@@ -2463,6 +3044,8 @@ export function installDesktopSessionLineageEnhancer(
     return zh ? "已完成" : "Done";
   };
 
+  let mountedBarState: { node: HTMLElement; hostParent: HTMLElement } | null = null;
+
   const renderLineageBar = (data: LineageRpcResponse | null) => {
     patchCommandCenterSearch(window);
     ingestSessionLineageResponse(data);
@@ -2470,7 +3053,7 @@ export function installDesktopSessionLineageEnhancer(
     const referencedPeers = enhanceTimelineAgentMentions(data, document, window);
 
     const allExistingBars = Array.from(
-      document.querySelectorAll<HTMLElement>('[data-testid="paseo-finder-session-lineage-bar"]'),
+      document.querySelectorAll<HTMLElement>(`[data-testid="${SESSION_LINEAGE_BAR_TESTID}"]`),
     );
     const hasParent = Boolean(data?.parent);
     const hasRoutedOrigin = Boolean(data?.routedOrigin);
@@ -2538,7 +3121,9 @@ export function installDesktopSessionLineageEnhancer(
         !hasBriefOrReport &&
         !hasReturnOrPeerMentions)
     ) {
+      mountedBarState = null;
       for (const b of allExistingBars) b.remove();
+      syncSessionLineageCoexistenceStyle(document, false);
       return;
     }
 
@@ -2549,8 +3134,30 @@ export function installDesktopSessionLineageEnhancer(
     );
     const hostParent = composer?.parentElement ?? null;
     if (!hostParent || !composer) {
+      mountedBarState = null;
       for (const b of allExistingBars) b.remove();
+      syncSessionLineageCoexistenceStyle(document, false);
       return;
+    }
+
+    // E4: Detect unexpected external removal while the same hostParent stays connected
+    if (
+      mountedBarState &&
+      mountedBarState.hostParent === hostParent &&
+      mountedBarState.hostParent.isConnected &&
+      (!mountedBarState.node.isConnected || mountedBarState.node.parentElement !== hostParent)
+    ) {
+      recordFlap(
+        {
+          module: SESSION_LINEAGE_FLAP_MODULE,
+          surface: SESSION_LINEAGE_BAR_FLAP_SURFACE,
+          kind: "remove",
+          writer: "foreign",
+          detail: LEGACY_COEXISTENCE_FOREIGN_REMOVE_DETAIL,
+        },
+        window,
+      );
+      mountedBarState = null;
     }
 
     const displayLabelFor = (node: SessionLineageNode): string => {
@@ -2573,6 +3180,7 @@ export function installDesktopSessionLineageEnhancer(
 
     const zh = isZh();
     const tokens = syncPaseoThemeCssVariables(document as never, window as never);
+    const modelIconsMode = readSubsessionModelIconMode(window);
 
     let bar = allExistingBars.find((b) => b.parentElement === hostParent) ?? null;
     for (const b of allExistingBars) {
@@ -2580,11 +3188,13 @@ export function installDesktopSessionLineageEnhancer(
     }
     if (!bar || bar.parentElement !== hostParent) {
       bar = document.createElement("div");
-      bar.setAttribute("data-testid", "paseo-finder-session-lineage-bar");
+      bar.setAttribute("data-testid", SESSION_LINEAGE_BAR_TESTID);
+      bar.setAttribute("data-paseo-finder-injected", "true");
       hostParent.insertBefore(bar, composer);
     }
+    mountedBarState = { node: bar, hostParent };
+    syncSessionLineageCoexistenceStyle(document, true);
 
-    const modelIconsMode = readSubsessionModelIconMode(window);
     const sig = JSON.stringify({
       cur: current?.agentId ?? curAgentId,
       curBrand: `${current?.provider ?? ""}:${current?.model ?? ""}`,
@@ -2690,21 +3300,13 @@ export function installDesktopSessionLineageEnhancer(
         { provider: node.provider, model: node.model },
         current ? { provider: current.provider, model: current.model } : null,
       );
-      const normStatus = (node.status ?? "").toLowerCase();
       const brandEl = createModelBrandIconElement({
         doc: document,
         comparison: cmp,
         mode: modelIconsMode,
         theme: tokens,
         sizePx: 12,
-        statusPip:
-          normStatus === "running"
-            ? "running"
-            : normStatus === "error" || normStatus === "failed"
-              ? "error"
-              : normStatus === "attention" || normStatus === "waiting_permission"
-                ? "attention"
-                : "none",
+        statusPip: resolveModelBrandStatusPip({ state: node.status }),
         pipCutoutBg: cutoutBg,
       });
       return brandEl ?? createDot(node.status);
@@ -2735,8 +3337,8 @@ export function installDesktopSessionLineageEnhancer(
       returnBtn.type = "button";
       returnBtn.setAttribute("data-testid", "paseo-finder-lineage-return-btn");
       returnBtn.title = zh
-        ? `点击一键返回刚才浏览的会话 · ⌘[ · ${returnDisplay} · #${returnBreadcrumb.shortId}`
-        : `Click to jump back to previous session · ⌘[ · ${returnDisplay} · #${returnBreadcrumb.shortId}`;
+        ? `点击一键返回刚才浏览的会话 · ⌘[ · ${returnDisplay} · #${returnBreadcrumb.shortId}${nodeModelSuffix(returnBreadcrumb)}`
+        : `Click to jump back to previous session · ⌘[ · ${returnDisplay} · #${returnBreadcrumb.shortId}${nodeModelSuffix(returnBreadcrumb)}`;
 
       const textSpan = document.createElement("span");
       const truncatedReturnTitle =
@@ -2778,8 +3380,8 @@ export function installDesktopSessionLineageEnhancer(
       parentBtn.type = "button";
       parentBtn.setAttribute("data-testid", "paseo-finder-lineage-parent-btn");
       parentBtn.title = zh
-        ? `点击一键返回父智能体: ${parentDisplay} · #${parentNode.shortId}`
-        : `Click to jump back to parent agent: ${parentDisplay} · #${parentNode.shortId}`;
+        ? `点击一键返回父智能体: ${parentDisplay} · #${parentNode.shortId}${nodeModelSuffix(parentNode)}`
+        : `Click to jump back to parent agent: ${parentDisplay} · #${parentNode.shortId}${nodeModelSuffix(parentNode)}`;
 
       const textSpan = document.createElement("span");
       const truncatedParentTitle =
@@ -2816,8 +3418,8 @@ export function installDesktopSessionLineageEnhancer(
       originBtn.setAttribute("data-testid", "paseo-finder-lineage-origin-btn");
       const isIntakeOrigin = current?.relationKind === "intake-routed";
       originBtn.title = zh
-        ? `点击跳转至${isIntakeOrigin ? "队列触发来源会话" : "协作发起同伴"}: ${originDisplay} · #${originNode.shortId}`
-        : `Click to jump to ${isIntakeOrigin ? "routing trigger session" : "collaborating peer"}: ${originDisplay} · #${originNode.shortId}`;
+        ? `点击跳转至${isIntakeOrigin ? "队列触发来源会话" : "协作发起同伴"}: ${originDisplay} · #${originNode.shortId}${nodeModelSuffix(originNode)}`
+        : `Click to jump to ${isIntakeOrigin ? "routing trigger session" : "collaborating peer"}: ${originDisplay} · #${originNode.shortId}${nodeModelSuffix(originNode)}`;
 
       const textSpan = document.createElement("span");
       const truncatedOriginTitle =
@@ -2978,9 +3580,13 @@ export function installDesktopSessionLineageEnhancer(
           peerDisplay.length > 28
             ? `${peerDisplay.slice(0, 28)}\u2026`
             : peerDisplay;
-        peerChip.title = zh
-          ? `文中提及关联会话 · 点击一键跳转: ${peerDisplay} · #${peer.shortId}`
-          : `Referenced session · Click to jump: ${peerDisplay} · #${peer.shortId}`;
+        peerChip.title = peer.externalSource && !peer.workspaceId
+          ? zh
+            ? `文中提及外部会话 (${peer.projectName ?? peer.externalSource}) · 点击查看记录: ${peerDisplay} · #${peer.shortId}${nodeModelSuffix(peer)}`
+            : `Referenced external conversation (${peer.projectName ?? peer.externalSource}) · Click to view: ${peerDisplay} · #${peer.shortId}${nodeModelSuffix(peer)}`
+          : zh
+            ? `文中提及关联会话 · 点击一键跳转: ${peerDisplay} · #${peer.shortId}${nodeModelSuffix(peer)}`
+            : `Referenced session · Click to jump: ${peerDisplay} · #${peer.shortId}${nodeModelSuffix(peer)}`;
         const textSpan = document.createElement("span");
         textSpan.textContent = zh
           ? `引用 · ${shortPeerTitle} ↗`
@@ -2991,7 +3597,7 @@ export function installDesktopSessionLineageEnhancer(
         peerChip.addEventListener("click", (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
-          navigateToLineageNode(peer, document, window, current);
+          openLineageTarget(peer, document, window, current);
         });
         leftGroup.appendChild(peerChip);
       } else {
@@ -3199,7 +3805,13 @@ export function installDesktopSessionLineageEnhancer(
         }
 
         const metaSpan = document.createElement("span");
-        metaSpan.textContent = `#${itemNode.shortId} · ${formatNodeStatusWord(itemNode.status, zh)} ↗`;
+        const sourceTag =
+          itemNode.externalSource && !itemNode.workspaceId
+            ? itemNode.externalSource === "antigravity-ide"
+              ? "IDE"
+              : "CLI"
+            : formatNodeStatusWord(itemNode.status, zh);
+        metaSpan.textContent = `#${itemNode.shortId} · ${sourceTag} ↗`;
         Object.assign(metaSpan.style, {
           color: tokens.foregroundMuted,
           fontSize: "11px",
@@ -3212,7 +3824,7 @@ export function installDesktopSessionLineageEnhancer(
           ev.preventDefault();
           ev.stopPropagation();
           activePopoverSection = null;
-          navigateToLineageNode(itemNode, document, window, current);
+          openLineageTarget(itemNode, document, window, current);
         });
 
         listGrid.appendChild(itemBtn);
@@ -3272,21 +3884,32 @@ export function installDesktopSessionLineageEnhancer(
   };
   externalSyncLineageFn = syncLineageForCurrentRoute;
 
-  const observer = new MutationObserver(() => {
-    if (rafId !== null) return;
-    rafId = window.requestAnimationFrame(() => {
-      rafId = null;
-      syncLineageForCurrentRoute(false);
-    });
-  });
+  const domSub = subscribeDomMutations(
+    "session-lineage",
+    () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        syncLineageForCurrentRoute(false);
+      });
+    },
+    {
+      doc: document,
+      win: window,
+      childListOnly: true,
+      ignoreSelectors: '[data-testid="agent-timeline"],[data-testid="agent-composer"]',
+      minIntervalMs: 250,
+    },
+  );
 
-  if (document.body) {
-    observer.observe(document.body, { childList: true, subtree: true });
-  }
-
-  pollId = setInterval(() => {
-    syncLineageForCurrentRoute(true);
-  }, 10_000);
+  pollId = createVisibilityAwareInterval(
+    "session-lineage:poll",
+    () => {
+      syncLineageForCurrentRoute(true);
+    },
+    10_000,
+    { doc: document, win: window },
+  );
 
   const onKeyDown = (ev: KeyboardEvent) => {
     // ⌘[ or Cmd+Shift+Up jumps back to the Return Breadcrumb or Initiating (parent) session
@@ -3330,22 +3953,29 @@ export function installDesktopSessionLineageEnhancer(
     enhanceTimelineAgentMentions(cached ?? null, document, window);
   };
 
+  const onPopState = () => syncLineageForCurrentRoute(true);
   window.addEventListener("keydown", onKeyDown, true);
-  window.addEventListener("popstate", () => syncLineageForCurrentRoute(true), false);
+  window.addEventListener("popstate", onPopState, false);
   window.addEventListener(SIDEBAR_CHILD_SESSIONS_EVENT_NAME, onModelIconPrefsChange);
-  setTimeout(() => syncLineageForCurrentRoute(true), 120);
+  const initialSyncTimer = window.setTimeout(() => syncLineageForCurrentRoute(true), 120);
 
   return () => {
+    mountedBarState = null;
     externalJumpToParentFn = null;
     externalReconcileTitlesFn = null;
     externalSyncLineageFn = null;
-    observer.disconnect();
-    if (pollId) clearInterval(pollId);
+    window.clearTimeout(initialSyncTimer);
+    domSub.unsubscribe();
+    if (pollId) pollId.stop();
     if (rafId !== null) window.cancelAnimationFrame(rafId);
     window.removeEventListener("keydown", onKeyDown, true);
+    window.removeEventListener("popstate", onPopState, false);
     window.removeEventListener(SIDEBAR_CHILD_SESSIONS_EVENT_NAME, onModelIconPrefsChange);
-    document
-      .querySelector('[data-testid="paseo-finder-session-lineage-bar"]')
-      ?.remove();
+    for (const b of Array.from(
+      document.querySelectorAll<HTMLElement>(`[data-testid="${SESSION_LINEAGE_BAR_TESTID}"]`),
+    )) {
+      b.remove();
+    }
+    syncSessionLineageCoexistenceStyle(document, false);
   };
 }

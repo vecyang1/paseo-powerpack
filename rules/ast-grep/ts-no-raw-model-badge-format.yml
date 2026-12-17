@@ -1,0 +1,30 @@
+id: ts-no-raw-model-badge-format
+language: typescript
+severity: error
+files:
+  - "client/**/*.ts"
+  - "server/**/*.ts"
+  - "index.server.ts"
+ignores:
+  - "shared/model-brand-icons.ts"
+message: "Do not hand-write model effort-suffix stripping (`-(xhigh|high|medium|low|thinking)`) outside `shared/model-brand-icons.ts`. Use `normalizeModelBase(...)` for comparisons and `formatCompactSidebarModelBadge(...)` / `resolveSessionModelBrand(...).compactModel` for sidebar text, so every surface shows the same model name."
+rule:
+  any:
+    - kind: regex
+      regex: "(xhigh|high|medium|low|thinking)\\|(xhigh|high|medium|low|thinking)"
+    - kind: string_fragment
+      regex: "(xhigh|high|medium|low|thinking)\\|(xhigh|high|medium|low|thinking)"
+---
+id: tsx-no-raw-model-badge-format
+language: tsx
+severity: error
+files:
+  - "client/**/*.tsx"
+  - "index.client.tsx"
+message: "Do not hand-write model effort-suffix stripping (`-(xhigh|high|medium|low|thinking)`) outside `shared/model-brand-icons.ts`. Use `normalizeModelBase(...)` / `formatCompactSidebarModelBadge(...)`."
+rule:
+  any:
+    - kind: regex
+      regex: "(xhigh|high|medium|low|thinking)\\|(xhigh|high|medium|low|thinking)"
+    - kind: string_fragment
+      regex: "(xhigh|high|medium|low|thinking)\\|(xhigh|high|medium|low|thinking)"

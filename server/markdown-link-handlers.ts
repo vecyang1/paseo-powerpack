@@ -805,52 +805,101 @@ export async function handleResolveMarkdownLink(
       winner = await probeCandidate(path.resolve(workspaceRoot, expandedTarget), "workspace-root");
     }
 
-    // 4. Optional sibling / configured extra vault roots (via PASEO_EXTRA_VAULT_ROOTS) and other active Paseo workspaces (when not explicit ./ or ../)
+    // 4. Sibling vault roots (sibling directories with VAULT.md or PASEO_MARKDOWN_EXTRA_ROOTS),
+    // global memory-vault, and other active Paseo workspaces (when not explicit ./ or ../)
     if (!parsed.isExplicitRelative) {
+      const siblingVaultRoots: string[] = [];
+      const seenExtraRoots = new Set<string>();
+      const addExtraVaultRoot = (candidateDir: string) => {
+        const resolvedDir = path.resolve(candidateDir);
+        if (!resolvedDir || resolvedDir === workspaceRoot || seenExtraRoots.has(resolvedDir)) return;
+        seenExtraRoots.add(resolvedDir);
+        siblingVaultRoots.push(resolvedDir);
+      };
+
       if (workspaceRoot) {
         const parentRoot = path.dirname(workspaceRoot);
         if (parentRoot && parentRoot !== workspaceRoot && parentRoot !== "/") {
           if (!winner) {
             winner = await probeCandidate(path.resolve(parentRoot, expandedTarget), "parent-root");
           }
+          try {
+            const entries = await fs.readdir(parentRoot, { withFileTypes: true });
+            const sortedNames = entries
+              .map((ent) => ent.name)
+              .filter((name) => name && !name.startsWith("."))
+              .sort();
+            for (const name of sortedNames) {
+              const candidateDir = path.join(parentRoot, name);
+              if (candidateDir === workspaceRoot) continue;
+              const vaultMarker = await statSafe(path.join(candidateDir, "VAULT.md"));
+              if (vaultMarker?.isFile) {
+                addExtraVaultRoot(candidateDir);
+              }
+            }
+          } catch {
+            // Ignore unreadable parent directories
+          }
         }
       }
 
-      const configuredExtraVaultRoots = String(process.env.PASEO_EXTRA_VAULT_ROOTS ?? "")
-        .split(path.delimiter)
-        .map((entry) => entry.trim())
-        .filter(Boolean);
-      for (const rawVaultRoot of configuredExtraVaultRoots) {
-        const extraVaultRoot = rawVaultRoot.startsWith("~/")
-          ? path.join(homeDir, rawVaultRoot.slice(2))
-          : path.resolve(rawVaultRoot);
-        if (extraVaultRoot === workspaceRoot) continue;
-        const vaultStat = await statSafe(extraVaultRoot);
-        if (!vaultStat?.isDirectory) continue;
-        let coveredByWorkspace = false;
-        const normHome = path.normalize(homeDir).replace(/[\\/]+$/, "");
-        const normWs = workspaceRoot ? path.normalize(workspaceRoot).replace(/[\\/]+$/, "") : "";
-        if (workspaceRoot && normWs !== normHome && normWs !== "/") {
-          try {
-            const [realVault, realWs] = await Promise.all([
-              fs.realpath(extraVaultRoot),
-              fs.realpath(workspaceRoot),
-            ]);
-            if (realVault === realWs || realVault.startsWith(`${realWs}${path.sep}`)) {
-              coveredByWorkspace = true;
-            }
-          } catch {
-            // Keep fallbackVaultRoots behavior on realpath errors
+      const envExtraRootsRaw = process.env.PASEO_MARKDOWN_EXTRA_ROOTS ?? "";
+      if (envExtraRootsRaw.trim()) {
+        for (const rawPart of envExtraRootsRaw.split(path.delimiter)) {
+          const trimmed = rawPart.trim();
+          if (!trimmed) continue;
+          const expandedRoot =
+            trimmed === "~"
+              ? homeDir
+              : trimmed.startsWith("~/")
+                ? path.join(homeDir, trimmed.slice(2))
+                : trimmed;
+          const rootStat = await statSafe(expandedRoot);
+          if (rootStat?.isDirectory) {
+            addExtraVaultRoot(expandedRoot);
           }
         }
-        if (!coveredByWorkspace) {
-          fallbackVaultRoots.push(extraVaultRoot);
-        }
+      }
+
+      for (const extraRoot of siblingVaultRoots) {
+        fallbackVaultRoots.push(extraRoot);
         if (!winner) {
           winner = await probeCandidate(
-            path.resolve(extraVaultRoot, expandedTarget),
+            path.resolve(extraRoot, expandedTarget),
             "sibling-vault",
           );
+        }
+      }
+
+      const globalMemoryVault = path.join(homeDir, ".gemini", "memory-vault");
+      if (globalMemoryVault !== workspaceRoot) {
+        const mvStat = await statSafe(globalMemoryVault);
+        if (mvStat?.isDirectory) {
+          let coveredByWorkspace = false;
+          const normHome = path.normalize(homeDir).replace(/[\\/]+$/, "");
+          const normWs = workspaceRoot ? path.normalize(workspaceRoot).replace(/[\\/]+$/, "") : "";
+          if (workspaceRoot && normWs !== normHome && normWs !== "/") {
+            try {
+              const [realMv, realWs] = await Promise.all([
+                fs.realpath(globalMemoryVault),
+                fs.realpath(workspaceRoot),
+              ]);
+              if (realMv === realWs || realMv.startsWith(`${realWs}${path.sep}`)) {
+                coveredByWorkspace = true;
+              }
+            } catch {
+              // Keep fallbackVaultRoots behavior on realpath errors
+            }
+          }
+          if (!coveredByWorkspace) {
+            fallbackVaultRoots.push(globalMemoryVault);
+          }
+          if (!winner) {
+            winner = await probeCandidate(
+              path.resolve(globalMemoryVault, expandedTarget),
+              "memory-vault",
+            );
+          }
         }
       }
 

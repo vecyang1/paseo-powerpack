@@ -26,7 +26,7 @@ import {
   resolveNotionWebFallbackUrl,
   selectNotionTargetUrl,
 } from "../shared/entity-link-contracts";
-import { createVisibilityAwareInterval, subscribeDomMutations } from "./dom-observer-bus";
+import { createVisibilityAwareInterval, recordFlap, subscribeDomMutations } from "./dom-observer-bus";
 import {
   type ResolveMarkdownLinkInput,
   type ResolveMarkdownLinkOutput,
@@ -42,32 +42,69 @@ import {
 } from "./session-lineage-web";
 import { syncPaseoThemeCssVariables } from "./theme-web";
 import { getWebWindow, resolveCurrentActiveWorkspaceId, showFinderNoticeToast } from "./web";
+import {
+  CADENCE_PILL_V2_ATTR,
+  CADENCE_PILL_V2_BOUND_ATTR,
+  CADENCE_PILL_V2_META_ATTR,
+  CADENCE_PILL_V2_TESTID_PREFIX,
+  COMMIT_PILL_V2_ATTR,
+  ENTITY_LINK_FLAP_MODULE,
+  ENTITY_LINK_V2_STYLE_ID,
+  ENTITY_PILL_V2_CHECKED_ATTR,
+  ENTITY_PILL_V2_DOT_VAR,
+  ENTITY_LINK_PILL_FLAP_SURFACE,
+  GITHUB_REPO_PILL_V2_ATTR,
+  GITHUB_REPO_PILL_V2_BOUND_ATTR,
+  GITHUB_REPO_PILL_V2_META_ATTR,
+  GITHUB_REPO_PILL_V2_TESTID_PREFIX,
+  LEGACY_CADENCE_PILL_ATTR,
+  LEGACY_COEXISTENCE_FOREIGN_REMOVE_DETAIL,
+  LEGACY_COMMIT_PILL_ATTR,
+  LEGACY_GITHUB_REPO_PILL_ATTR,
+  LEGACY_NOTION_PILL_ATTR,
+  LEGACY_SESSION_LINEAGE_BAR_TESTID,
+  NOTION_PILL_V2_ATTR,
+  NOTION_PILL_V2_BOUND_ATTR,
+  NOTION_PILL_V2_META_ATTR,
+  NOTION_PILL_V2_TESTID_PREFIX,
+  SESSION_LINEAGE_BAR_TESTID,
+  ensureSharedChatPillAttributes,
+} from "../shared/legacy-coexistence-dom";
 
 export const ENTITY_LINK_STORAGE_KEY = "paseo:finder-plugin:entity-link-prefs";
 export const ENTITY_LINK_EVENT = "paseo:finder-entity-link-event";
 export const NOTION_REF_HIGHLIGHT = "paseo-finder-notion-ref";
 export const ENTITY_REF_HIGHLIGHT = "paseo-finder-entity-ref";
-export const NOTION_PILL_ATTR = "data-vec-notion-pill";
-export const CADENCE_PILL_ATTR = "data-vec-cadence-pill";
-export const GITHUB_REPO_PILL_ATTR = "data-vec-github-repo-pill";
+export const NOTION_PILL_ATTR = NOTION_PILL_V2_ATTR;
+export const CADENCE_PILL_ATTR = CADENCE_PILL_V2_ATTR;
+export const GITHUB_REPO_PILL_ATTR = GITHUB_REPO_PILL_V2_ATTR;
 
-const STYLE_ID = "paseo-finder-entity-link-style";
+const STYLE_ID = ENTITY_LINK_V2_STYLE_ID;
 const TOOLTIP_ID = "paseo-finder-entity-ref-tooltip";
 const CONTEXT_MENU_ID = "paseo-finder-entity-context-menu";
 const HOVER_ATTR = "data-paseo-finder-entity-ref-hover";
 const LAST_CLICK_ATTR = "data-paseo-finder-entity-ref-last-click";
-const CHECKED_ATTR = "data-vec-notion-checked";
-const BOUND_ATTR = "data-vec-notion-bound";
-const META_ATTR = "data-vec-notion-meta";
-const CADENCE_BOUND_ATTR = "data-vec-cadence-bound";
-const CADENCE_META_ATTR = "data-vec-cadence-meta";
-const GITHUB_REPO_BOUND_ATTR = "data-vec-github-repo-bound";
-const GITHUB_REPO_META_ATTR = "data-vec-github-repo-meta";
+const CHECKED_ATTR = ENTITY_PILL_V2_CHECKED_ATTR;
+const BOUND_ATTR = NOTION_PILL_V2_BOUND_ATTR;
+const META_ATTR = NOTION_PILL_V2_META_ATTR;
+const CADENCE_BOUND_ATTR = CADENCE_PILL_V2_BOUND_ATTR;
+const CADENCE_META_ATTR = CADENCE_PILL_V2_META_ATTR;
+const GITHUB_REPO_BOUND_ATTR = GITHUB_REPO_PILL_V2_BOUND_ATTR;
+const GITHUB_REPO_META_ATTR = GITHUB_REPO_PILL_V2_META_ATTR;
+const handledEntityPillEvents = new WeakSet<Event>();
+
+function hasAnyLegacyEntityPill(el: { hasAttribute(name: string): boolean }): boolean {
+  return (
+    el.hasAttribute(LEGACY_NOTION_PILL_ATTR) ||
+    el.hasAttribute(LEGACY_CADENCE_PILL_ATTR) ||
+    el.hasAttribute(LEGACY_GITHUB_REPO_PILL_ATTR)
+  );
+}
 
 const CONTAINER_SELECTOR =
   '[data-testid="assistant-message"], [data-testid="user-message"], [data-testid="markdown-preview-frame"], [data-testid="provider-subagent-panel"]';
 const SKIP_ANCESTORS =
-  'code, pre, a, button, [role="button"], textarea, input, [contenteditable="true"], [data-testid="paseo-finder-session-lineage-bar"], [data-testid="message-input-root"], [data-paseo-finder-injected="true"]';
+  `code, pre, a, button, [role="button"], textarea, input, [contenteditable="true"], [data-testid="${SESSION_LINEAGE_BAR_TESTID}"], [data-testid="${LEGACY_SESSION_LINEAGE_BAR_TESTID}"], [data-testid="message-input-root"], [data-paseo-finder-injected="true"]`;
 const FULL_REFRESH_MS = 15_000;
 const LOOKUP_DEBOUNCE_MS = 220;
 const BATCH_MAX = 40;
@@ -104,9 +141,9 @@ html[${HOVER_ATTR}] ${CONTAINER_SELECTOR.split(", ").join(`, html[${HOVER_ATTR}]
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
   white-space: pre-line;
 }
-code[${NOTION_PILL_ATTR}],
-code[${CADENCE_PILL_ATTR}],
-code[${GITHUB_REPO_PILL_ATTR}] {
+body code[${NOTION_PILL_ATTR}],
+body code[${CADENCE_PILL_ATTR}],
+body code[${GITHUB_REPO_PILL_ATTR}] {
   display: inline-flex !important;
   align-items: center;
   gap: 5px;
@@ -121,46 +158,46 @@ code[${GITHUB_REPO_PILL_ATTR}] {
   vertical-align: baseline;
   cursor: pointer;
 }
-code[${NOTION_PILL_ATTR}]::before,
-code[${CADENCE_PILL_ATTR}]::before,
-code[${GITHUB_REPO_PILL_ATTR}]::before {
-  content: "";
+body code[${NOTION_PILL_ATTR}]::before,
+body code[${CADENCE_PILL_ATTR}]::before,
+body code[${GITHUB_REPO_PILL_ATTR}]::before {
+  content: "" !important;
   width: 5px;
   height: 5px;
   border-radius: 999px;
   flex-shrink: 0;
-  background-color: var(--vec-notion-dot, var(--paseo-finder-accent));
+  background-color: var(${ENTITY_PILL_V2_DOT_VAR}, var(--paseo-finder-accent)) !important;
 }
-code[${NOTION_PILL_ATTR}]::after {
-  content: attr(${META_ATTR});
+body code[${NOTION_PILL_ATTR}]::after {
+  content: attr(${META_ATTR}) !important;
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   font-size: 0.88em;
   font-weight: 400;
   color: var(--paseo-finder-fg-muted);
 }
-code[${CADENCE_PILL_ATTR}]::after {
-  content: attr(${CADENCE_META_ATTR});
+body code[${CADENCE_PILL_ATTR}]::after {
+  content: attr(${CADENCE_META_ATTR}) !important;
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   font-size: 0.88em;
   font-weight: 400;
   color: var(--paseo-finder-fg-muted);
 }
-code[${GITHUB_REPO_PILL_ATTR}]::after {
-  content: attr(${GITHUB_REPO_META_ATTR});
+body code[${GITHUB_REPO_PILL_ATTR}]::after {
+  content: attr(${GITHUB_REPO_META_ATTR}) !important;
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   font-size: 0.88em;
   font-weight: 400;
   color: var(--paseo-finder-fg-muted);
 }
-code[${NOTION_PILL_ATTR}]:hover,
-code[${CADENCE_PILL_ATTR}]:hover,
-code[${GITHUB_REPO_PILL_ATTR}]:hover {
+body code[${NOTION_PILL_ATTR}]:hover,
+body code[${CADENCE_PILL_ATTR}]:hover,
+body code[${GITHUB_REPO_PILL_ATTR}]:hover {
   border-color: var(--paseo-finder-border-accent) !important;
   background-color: var(--paseo-finder-surface-2) !important;
 }
-code[${NOTION_PILL_ATTR}]:focus-visible,
-code[${CADENCE_PILL_ATTR}]:focus-visible,
-code[${GITHUB_REPO_PILL_ATTR}]:focus-visible {
+body code[${NOTION_PILL_ATTR}]:focus-visible,
+body code[${CADENCE_PILL_ATTR}]:focus-visible,
+body code[${GITHUB_REPO_PILL_ATTR}]:focus-visible {
   outline: 2px solid var(--paseo-finder-accent);
   outline-offset: 1px;
 }
@@ -308,20 +345,23 @@ export function clearInlineEntityPill(
         : GITHUB_REPO_META_ATTR;
   const testIdPrefix =
     kind === "notion"
-      ? "paseo-finder-inline-notion-pill-"
+      ? NOTION_PILL_V2_TESTID_PREFIX
       : kind === "cadence"
-        ? "paseo-finder-inline-cadence-pill-"
-        : "paseo-finder-inline-github-pill-";
+        ? CADENCE_PILL_V2_TESTID_PREFIX
+        : GITHUB_REPO_PILL_V2_TESTID_PREFIX;
   code.removeAttribute(pillAttr);
   code.removeAttribute(metaAttr);
   code.removeAttribute(CHECKED_ATTR);
-  code.removeAttribute("role");
-  code.removeAttribute("tabindex");
-  code.removeAttribute("title");
-  if ((code.getAttribute("data-testid") ?? "").startsWith(testIdPrefix)) {
-    code.removeAttribute("data-testid");
+  code.style.removeProperty(ENTITY_PILL_V2_DOT_VAR);
+  // E10: Preserve shared attributes when an older copy also holds a pill on this element.
+  if (!hasAnyLegacyEntityPill(code)) {
+    code.removeAttribute("role");
+    code.removeAttribute("tabindex");
+    code.removeAttribute("title");
+    if ((code.getAttribute("data-testid") ?? "").startsWith(testIdPrefix)) {
+      code.removeAttribute("data-testid");
+    }
   }
-  code.style.removeProperty("--vec-notion-dot");
   return true;
 }
 
@@ -1440,15 +1480,57 @@ export function installEntityLinkEnhancer(client: EntityLinkWebClient): () => vo
     }
   };
 
+  const mountedEntityPills = new WeakMap<
+    HTMLElement,
+    { kind: "notion" | "cadence" | "github"; text: string }
+  >();
+
+  const checkEntityPillForeignRemoval = (
+    code: HTMLElement,
+    expectedKind: "notion" | "cadence" | "github",
+    rawText: string,
+    expectedAttr: string,
+  ) => {
+    const prev = mountedEntityPills.get(code);
+    if (
+      prev &&
+      prev.kind === expectedKind &&
+      prev.text === rawText &&
+      code.isConnected !== false &&
+      !code.hasAttribute(expectedAttr)
+    ) {
+      mountedEntityPills.delete(code);
+      recordFlap(
+        {
+          module: ENTITY_LINK_FLAP_MODULE,
+          surface: ENTITY_LINK_PILL_FLAP_SURFACE,
+          kind: "remove",
+          writer: "foreign",
+          detail: LEGACY_COEXISTENCE_FOREIGN_REMOVE_DETAIL,
+        },
+        win,
+      );
+    }
+  };
+
   const removeNotionPill = (code: HTMLElement) => {
+    if (mountedEntityPills.get(code)?.kind === "notion") {
+      mountedEntityPills.delete(code);
+    }
     clearInlineEntityPill(code, "notion");
   };
 
   const removeCadencePill = (code: HTMLElement) => {
+    if (mountedEntityPills.get(code)?.kind === "cadence") {
+      mountedEntityPills.delete(code);
+    }
     clearInlineEntityPill(code, "cadence");
   };
 
   const removeGitHubRepoPill = (code: HTMLElement) => {
+    if (mountedEntityPills.get(code)?.kind === "github") {
+      mountedEntityPills.delete(code);
+    }
     clearInlineEntityPill(code, "github");
   };
 
@@ -1463,50 +1545,68 @@ export function installEntityLinkEnhancer(client: EntityLinkWebClient): () => vo
       removeGitHubRepoPill(code);
       return false;
     }
+    const rawText = (code.textContent ?? "").trim();
+    checkEntityPillForeignRemoval(code, "github", rawText, GITHUB_REPO_PILL_ATTR);
     const canonicalName = verified.canonicalId!;
     const canonicalSlug = ghRepo.issueNumber ? `${canonicalName}#${ghRepo.issueNumber}` : canonicalName;
     const verifiedUrl = buildGitHubRepoUrl(canonicalSlug);
     const meta = "· GitHub ↗";
     const sig = `gh:${canonicalSlug}:${verified.parentLabel ?? ""}:${tokens.name}:${isZh}:${instanceId}`;
     githubPillTargets.set(canonicalSlug, verifiedUrl);
-    if (code.getAttribute(CHECKED_ATTR) !== sig) {
+    const expectedTitle = describeEntityTooltip(
+      {
+        start: 0,
+        end: ghRepo.slug.length,
+        token: canonicalSlug,
+        kind: "github-repo",
+        compactNotionId: null,
+        surroundingText: canonicalSlug,
+      },
+      verified,
+      null,
+      isZh,
+    );
+    const expectedSharedAttrs = {
+      testId: `${GITHUB_REPO_PILL_V2_TESTID_PREFIX}${canonicalSlug}`,
+      role: "link",
+      tabIndex: 0,
+      title: expectedTitle,
+    };
+    const legacyPresent = hasAnyLegacyEntityPill(code);
+    if (code.getAttribute(CHECKED_ATTR) !== sig || !code.hasAttribute(GITHUB_REPO_PILL_ATTR)) {
       code.setAttribute(CHECKED_ATTR, sig);
       code.setAttribute(GITHUB_REPO_PILL_ATTR, canonicalSlug);
       code.setAttribute(GITHUB_REPO_META_ATTR, meta);
-      code.setAttribute("data-testid", `paseo-finder-inline-github-pill-${canonicalSlug}`);
-      code.setAttribute("role", "link");
-      code.tabIndex = 0;
-      code.style.setProperty("--vec-notion-dot", tokens.accent);
-      code.title = describeEntityTooltip(
-        {
-          start: 0,
-          end: ghRepo.slug.length,
-          token: canonicalSlug,
-          kind: "github-repo",
-          compactNotionId: null,
-          surroundingText: canonicalSlug,
-        },
-        verified,
-        null,
-        isZh,
-      );
+      code.style.setProperty(ENTITY_PILL_V2_DOT_VAR, tokens.accent);
+      ensureSharedChatPillAttributes(code, expectedSharedAttrs, legacyPresent);
       if (code.getAttribute(GITHUB_REPO_BOUND_ATTR) !== instanceId) {
         code.setAttribute(GITHUB_REPO_BOUND_ATTR, instanceId);
         const owner = instanceId;
         const onGitHubOpen = (ev: MouseEvent | KeyboardEvent) => {
+          if (handledEntityPillEvents.has(ev)) return;
           if (code.getAttribute(GITHUB_REPO_BOUND_ATTR) !== owner) return;
           const targetSlug = code.getAttribute(GITHUB_REPO_PILL_ATTR);
           if (!targetSlug) return;
+          handledEntityPillEvents.add(ev);
           ev.preventDefault();
           ev.stopPropagation();
+          ev.stopImmediatePropagation?.();
           void openGitHubRepoTarget(targetSlug, githubPillTargets.get(targetSlug) ?? null);
         };
-        code.addEventListener("click", onGitHubOpen as EventListener);
-        code.addEventListener("keydown", (ke: KeyboardEvent) => {
-          if (ke.key === "Enter" || ke.key === " ") onGitHubOpen(ke);
-        });
+        code.addEventListener("click", onGitHubOpen as EventListener, true);
+        code.addEventListener(
+          "keydown",
+          (ke: KeyboardEvent) => {
+            if (ke.key === "Enter" || ke.key === " ") onGitHubOpen(ke);
+          },
+          true,
+        );
       }
+    } else {
+      // E15 (G2): Restore stripped shared attrs / heal overwritten title before skipping.
+      ensureSharedChatPillAttributes(code, expectedSharedAttrs, legacyPresent);
     }
+    mountedEntityPills.set(code, { kind: "github", text: rawText });
     return true;
   };
 
@@ -1521,59 +1621,88 @@ export function installEntityLinkEnhancer(client: EntityLinkWebClient): () => vo
     let count = 0;
     const codes = Array.from(doc.querySelectorAll<HTMLElement>("code"));
     for (const code of codes) {
-      if (code.closest("pre, a, button, [data-testid=\"agent-composer\"], [data-testid=\"message-input-root\"], [data-testid=\"paseo-finder-session-lineage-bar\"]")) {
+      if (
+        code.closest(
+          `pre, a, button, [data-testid="agent-composer"], [data-testid="message-input-root"], [data-testid="${SESSION_LINEAGE_BAR_TESTID}"], [data-testid="${LEGACY_SESSION_LINEAGE_BAR_TESTID}"]`,
+        )
+      ) {
         continue;
       }
       if (!code.closest(CONTAINER_SELECTOR)) continue;
-      if (code.hasAttribute("data-vec-session-pill") || code.hasAttribute("data-vec-commit-pill")) {
+      if (
+        code.hasAttribute("data-vec-session-pill") ||
+        code.hasAttribute(COMMIT_PILL_V2_ATTR) ||
+        code.hasAttribute(LEGACY_COMMIT_PILL_ATTR)
+      ) {
         continue;
       }
 
       const raw = (code.textContent ?? "").trim();
+      const prevTracked = mountedEntityPills.get(code);
+      if (prevTracked && prevTracked.text !== raw) {
+        mountedEntityPills.delete(code);
+      }
       const cadenceId = currentPrefs.enableCadenceLinks ? extractCadenceId(raw) : null;
       if (cadenceId) {
         removeNotionPill(code);
+        checkEntityPillForeignRemoval(code, "cadence", raw, CADENCE_PILL_ATTR);
         const meta = isZh ? "· 调度 ↗" : "· Schedule ↗";
         const sig = `cad:${cadenceId}:${tokens.name}:${isZh}:${instanceId}`;
         count += 1;
-        if (code.getAttribute(CHECKED_ATTR) !== sig) {
+        const expectedCadenceTitle = describeEntityTooltip(
+          {
+            start: 0,
+            end: raw.length,
+            token: cadenceId,
+            kind: "cadence-id",
+            compactNotionId: null,
+            surroundingText: raw,
+          },
+          null,
+          null,
+          isZh,
+        );
+        const expectedCadenceAttrs = {
+          testId: `${CADENCE_PILL_V2_TESTID_PREFIX}${cadenceId}`,
+          role: "link",
+          tabIndex: 0,
+          title: expectedCadenceTitle,
+        };
+        const legacyCadencePresent = hasAnyLegacyEntityPill(code);
+        if (code.getAttribute(CHECKED_ATTR) !== sig || !code.hasAttribute(CADENCE_PILL_ATTR)) {
           code.setAttribute(CHECKED_ATTR, sig);
           code.setAttribute(CADENCE_PILL_ATTR, cadenceId);
           code.setAttribute(CADENCE_META_ATTR, meta);
-          code.setAttribute("data-testid", `paseo-finder-inline-cadence-pill-${cadenceId}`);
-          code.setAttribute("role", "link");
-          code.tabIndex = 0;
-          code.style.setProperty("--vec-notion-dot", tokens.accent);
-          code.title = describeEntityTooltip(
-            {
-              start: 0,
-              end: raw.length,
-              token: cadenceId,
-              kind: "cadence-id",
-              compactNotionId: null,
-              surroundingText: raw,
-            },
-            null,
-            null,
-            isZh,
-          );
+          code.style.setProperty(ENTITY_PILL_V2_DOT_VAR, tokens.accent);
+          ensureSharedChatPillAttributes(code, expectedCadenceAttrs, legacyCadencePresent);
           if (code.getAttribute(CADENCE_BOUND_ATTR) !== instanceId) {
             code.setAttribute(CADENCE_BOUND_ATTR, instanceId);
             const owner = instanceId;
             const onCadenceOpen = (ev: MouseEvent | KeyboardEvent) => {
+              if (handledEntityPillEvents.has(ev)) return;
               if (code.getAttribute(CADENCE_BOUND_ATTR) !== owner) return;
               const targetCadId = code.getAttribute(CADENCE_PILL_ATTR);
               if (!targetCadId) return;
+              handledEntityPillEvents.add(ev);
               ev.preventDefault();
               ev.stopPropagation();
+              ev.stopImmediatePropagation?.();
               void openCadenceTarget(targetCadId, Boolean(ev.altKey));
             };
-            code.addEventListener("click", onCadenceOpen as EventListener);
-            code.addEventListener("keydown", (ke: KeyboardEvent) => {
-              if (ke.key === "Enter" || ke.key === " ") onCadenceOpen(ke);
-            });
+            code.addEventListener("click", onCadenceOpen as EventListener, true);
+            code.addEventListener(
+              "keydown",
+              (ke: KeyboardEvent) => {
+                if (ke.key === "Enter" || ke.key === " ") onCadenceOpen(ke);
+              },
+              true,
+            );
           }
+        } else {
+          // E15 (G2): Restore stripped shared attrs / heal overwritten title before skipping.
+          ensureSharedChatPillAttributes(code, expectedCadenceAttrs, legacyCadencePresent);
         }
+        mountedEntityPills.set(code, { kind: "cadence", text: raw });
         continue;
       }
       removeCadencePill(code);
@@ -1640,21 +1769,13 @@ export function installEntityLinkEnhancer(client: EntityLinkWebClient): () => vo
         continue;
       }
 
+      checkEntityPillForeignRemoval(code, "notion", raw, NOTION_PILL_ATTR);
       const label = res.title ? truncateText(res.title, 24) : resolvedCompactId.slice(0, 8);
       const meta = `· ${res.icon ? `${res.icon} ` : ""}${label} ↗`;
       const testIdSuffix = shortCode ?? resolvedCompactId.slice(0, 8);
       const sig = `${resolvedCompactId}:${testIdSuffix}:${meta}:${tokens.name}:${isZh}:${instanceId}`;
       count += 1;
-      if (code.getAttribute(CHECKED_ATTR) === sig) continue;
-
-      code.setAttribute(CHECKED_ATTR, sig);
-      code.setAttribute(NOTION_PILL_ATTR, resolvedCompactId);
-      code.setAttribute(META_ATTR, meta);
-      code.setAttribute("data-testid", `paseo-finder-inline-notion-pill-${testIdSuffix}`);
-      code.setAttribute("role", "link");
-      code.tabIndex = 0;
-      code.style.setProperty("--vec-notion-dot", tokens.accent);
-      code.title = describeEntityTooltip(
+      const expectedNotionTitle = describeEntityTooltip(
         {
           start: 0,
           end: raw.length,
@@ -1668,24 +1789,51 @@ export function installEntityLinkEnhancer(client: EntityLinkWebClient): () => vo
         null,
         isZh,
       );
+      const expectedNotionAttrs = {
+        testId: `${NOTION_PILL_V2_TESTID_PREFIX}${testIdSuffix}`,
+        role: "link",
+        tabIndex: 0,
+        title: expectedNotionTitle,
+      };
+      const legacyNotionPresent = hasAnyLegacyEntityPill(code);
+      if (code.getAttribute(CHECKED_ATTR) === sig && code.hasAttribute(NOTION_PILL_ATTR)) {
+        // E15 (G2): Restore stripped shared attrs / heal overwritten title before skipping.
+        ensureSharedChatPillAttributes(code, expectedNotionAttrs, legacyNotionPresent);
+        mountedEntityPills.set(code, { kind: "notion", text: raw });
+        continue;
+      }
+
+      code.setAttribute(CHECKED_ATTR, sig);
+      code.setAttribute(NOTION_PILL_ATTR, resolvedCompactId);
+      code.setAttribute(META_ATTR, meta);
+      code.style.setProperty(ENTITY_PILL_V2_DOT_VAR, tokens.accent);
+      ensureSharedChatPillAttributes(code, expectedNotionAttrs, legacyNotionPresent);
 
       pillTargets.set(resolvedCompactId, { resolution: res, rawToken: shortCode ?? raw });
+      mountedEntityPills.set(code, { kind: "notion", text: raw });
       if (code.getAttribute(BOUND_ATTR) !== instanceId) {
         code.setAttribute(BOUND_ATTR, instanceId);
         const owner = instanceId;
         const onPillOpen = (ev: MouseEvent | KeyboardEvent) => {
+          if (handledEntityPillEvents.has(ev)) return;
           if (code.getAttribute(BOUND_ATTR) !== owner) return;
           const cid = code.getAttribute(NOTION_PILL_ATTR);
           const stored = cid ? pillTargets.get(cid) : undefined;
           if (!stored || !cid) return;
+          handledEntityPillEvents.add(ev);
           ev.preventDefault();
           ev.stopPropagation();
+          ev.stopImmediatePropagation?.();
           void openNotionTarget(stored.rawToken, cid, stored.resolution, Boolean(ev.altKey));
         };
-        code.addEventListener("click", onPillOpen as EventListener);
-        code.addEventListener("keydown", (ke: KeyboardEvent) => {
-          if (ke.key === "Enter" || ke.key === " ") onPillOpen(ke);
-        });
+        code.addEventListener("click", onPillOpen as EventListener, true);
+        code.addEventListener(
+          "keydown",
+          (ke: KeyboardEvent) => {
+            if (ke.key === "Enter" || ke.key === " ") onPillOpen(ke);
+          },
+          true,
+        );
       }
     }
     return count;
@@ -1952,6 +2100,56 @@ export function installEntityLinkEnhancer(client: EntityLinkWebClient): () => vo
     });
   };
 
+  // E10: Document capture-phase handler for our Wave-5 inline entity pills so our copy always
+  // handles activation first and blocks any legacy listener attached to the same `<code>`.
+  const handleCapturedEntityPillActivation = (ev: MouseEvent | KeyboardEvent): boolean => {
+    if (handledEntityPillEvents.has(ev) || !currentPrefs.enabled) return false;
+    const targetEl = ev.target instanceof Element ? ev.target : null;
+    if (!targetEl) return false;
+
+    const ghPill = targetEl.closest<HTMLElement>(`code[${GITHUB_REPO_PILL_ATTR}]`);
+    if (ghPill && ghPill.getAttribute(GITHUB_REPO_BOUND_ATTR) === instanceId) {
+      const targetSlug = ghPill.getAttribute(GITHUB_REPO_PILL_ATTR);
+      if (targetSlug) {
+        handledEntityPillEvents.add(ev);
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation?.();
+        void openGitHubRepoTarget(targetSlug, githubPillTargets.get(targetSlug) ?? null);
+        return true;
+      }
+    }
+
+    const notionPill = targetEl.closest<HTMLElement>(`code[${NOTION_PILL_ATTR}]`);
+    if (notionPill && notionPill.getAttribute(BOUND_ATTR) === instanceId) {
+      const cid = notionPill.getAttribute(NOTION_PILL_ATTR);
+      const stored = cid ? pillTargets.get(cid) : undefined;
+      if (cid && stored) {
+        handledEntityPillEvents.add(ev);
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation?.();
+        void openNotionTarget(stored.rawToken, cid, stored.resolution, Boolean(ev.altKey));
+        return true;
+      }
+    }
+
+    const cadencePill = targetEl.closest<HTMLElement>(`code[${CADENCE_PILL_ATTR}]`);
+    if (cadencePill && cadencePill.getAttribute(CADENCE_BOUND_ATTR) === instanceId) {
+      const targetCadId = cadencePill.getAttribute(CADENCE_PILL_ATTR);
+      if (targetCadId) {
+        handledEntityPillEvents.add(ev);
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation?.();
+        void openCadenceTarget(targetCadId, Boolean(ev.altKey));
+        return true;
+      }
+    }
+
+    return false;
+  };
+
   const onClickCapture = (ev: MouseEvent) => {
     const clickTargetEl = ev.target instanceof Element ? ev.target : null;
     if (clickTargetEl?.closest(`#${CONTEXT_MENU_ID}`)) {
@@ -1959,6 +2157,10 @@ export function installEntityLinkEnhancer(client: EntityLinkWebClient): () => vo
     }
     closeContextMenu();
     if (!currentPrefs.enabled || ev.button !== 0) return;
+
+    if (handleCapturedEntityPillActivation(ev)) {
+      return;
+    }
 
     // 1. Capture-phase handling for <a href="...notion..."> links when configured
     const anchorEl = ev.target instanceof Element ? ev.target.closest("a[href]") : null;
@@ -2046,7 +2248,13 @@ export function installEntityLinkEnhancer(client: EntityLinkWebClient): () => vo
   };
 
   const onKeyDown = (ke: KeyboardEvent) => {
-    if (ke.key === "Escape") closeContextMenu();
+    if (ke.key === "Escape") {
+      closeContextMenu();
+      return;
+    }
+    if (ke.key === "Enter" || ke.key === " ") {
+      handleCapturedEntityPillActivation(ke);
+    }
   };
 
   const domSub = subscribeDomMutations(
@@ -2149,7 +2357,9 @@ export function installEntityLinkEnhancer(client: EntityLinkWebClient): () => vo
       el.removeAttribute(CADENCE_BOUND_ATTR);
       el.removeAttribute(GITHUB_REPO_BOUND_ATTR);
       el.removeAttribute(CHECKED_ATTR);
-      el.removeAttribute("title");
+      if (!hasAnyLegacyEntityPill(el)) {
+        el.removeAttribute("title");
+      }
     }
     clearHover();
     closeContextMenu();

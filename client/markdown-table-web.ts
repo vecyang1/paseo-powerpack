@@ -1,5 +1,7 @@
 import bundledKaTeX from "katex";
-import { getMetroModuleMap } from "./metro-registry";
+import { scanAndEnhanceChartWidths, isDraggingNow } from "./chart-width-web";
+import { subscribeDomMutations } from "./dom-observer-bus";
+import { getMetroModuleMap, resolveExplicitWebWindow } from "./metro-registry";
 import { syncPaseoThemeCssVariables } from "./theme-web";
 
 export interface MarkdownTablePreferences {
@@ -693,13 +695,9 @@ export function repairMarkdownAstTables(ast: unknown): {
  * `parseMarkdownSync`, `parseMarkdown`) in memory without touching `app.asar` or `app-dist`.
  */
 export function installMetroMarkdownTableHooks(
-  win?: Window & { __r?: unknown; __c?: unknown },
+  win?: (Window & { __r?: unknown; __c?: unknown }) | null,
 ): boolean {
-  const targetWin =
-    win ??
-    (typeof window !== "undefined"
-      ? (window as Window & { __r?: unknown; __c?: unknown })
-      : undefined);
+  const targetWin = resolveExplicitWebWindow<Window & { __r?: unknown; __c?: unknown }>(win);
   if (!targetWin || typeof targetWin.__r !== "function") return false;
 
   const req = targetWin.__r as (id: number) => unknown;
@@ -971,15 +969,19 @@ export function installMetroMarkdownTableHooks(
       typeof exp.prepareMarkdownSource === "function" &&
       !(exp.prepareMarkdownSource as { __vecTableHooked?: boolean }).__vecTableHooked
     ) {
-      const origPrepare = exp.prepareMarkdownSource as (input: string) => string;
-      const wrappedPrepare = function (input: string): string {
+      const origPrepare = (
+        (exp.prepareMarkdownSource as { __vecTableOrigPrepare?: unknown }).__vecTableOrigPrepare ??
+        exp.prepareMarkdownSource
+      ) as (input: string, ...rest: unknown[]) => unknown;
+      const wrappedPrepare = function (input: string, ...rest: unknown[]): unknown {
         if (!currentPrefs.enabled || typeof input !== "string") {
-          return origPrepare(input);
+          return origPrepare(input, ...rest);
         }
         const res = normalizeMarkdownTablesForPaseo(input, currentPrefs);
-        return origPrepare(res.text);
+        return origPrepare(res.text, ...rest);
       };
-      (wrappedPrepare as { __vecTableHooked?: boolean }).__vecTableHooked = true;
+      (wrappedPrepare as { __vecTableHooked?: boolean; __vecTableOrigPrepare?: unknown }).__vecTableHooked = true;
+      (wrappedPrepare as { __vecTableOrigPrepare?: unknown }).__vecTableOrigPrepare = origPrepare;
       try {
         exp.prepareMarkdownSource = wrappedPrepare;
         hookedExportsSet.add("prepareMarkdownSource");
@@ -1656,6 +1658,8 @@ export function injectMarkdownTableStyles(doc?: Document): void {
 .enrm-text table {
   border-collapse: separate !important;
   border-spacing: 0 !important;
+}
+.enrm-text table:not([data-paseo-table-anti-crush="true"]):not([data-paseo-table-resized="true"]) {
   width: 100% !important;
   max-width: 100% !important;
 }
@@ -1664,14 +1668,14 @@ export function injectMarkdownTableStyles(doc?: Document): void {
   vertical-align: top !important;
   line-height: 1.55 !important;
 }
-.enrm-text th:nth-child(1),
-.enrm-text td:nth-child(1) {
+.enrm-text table:not([data-paseo-table-anti-crush="true"]):not([data-paseo-table-resized="true"]) th:nth-child(1),
+.enrm-text table:not([data-paseo-table-anti-crush="true"]):not([data-paseo-table-resized="true"]) td:nth-child(1) {
   min-width: 108px;
   word-break: keep-all;
   overflow-wrap: normal;
 }
-.enrm-text th:nth-child(2),
-.enrm-text td:nth-child(2) {
+.enrm-text table:not([data-paseo-table-anti-crush="true"]):not([data-paseo-table-resized="true"]) th:nth-child(2),
+.enrm-text table:not([data-paseo-table-anti-crush="true"]):not([data-paseo-table-resized="true"]) td:nth-child(2) {
   min-width: 112px;
   word-break: keep-all;
   overflow-wrap: break-word;
@@ -1954,35 +1958,56 @@ export function registerMarkdownTableEnhancer(): () => void {
   injectMarkdownTableStyles(document);
   installMetroMarkdownTableHooks(window as Window & { __r?: unknown });
   repairRenderedDomTables(document);
+  scanAndEnhanceChartWidths(document);
 
   let rafId: number | null = null;
   const scheduleRepair = (): void => {
-    if (!currentPrefs.enabled || rafId !== null) return;
+    if (rafId !== null || isDraggingNow) return;
     rafId = window.requestAnimationFrame(() => {
       rafId = null;
-      if (!metroHookInstalled) {
-        installMetroMarkdownTableHooks(window as Window & { __r?: unknown });
+      if (isDraggingNow) return;
+      if (currentPrefs.enabled) {
+        if (!metroHookInstalled) {
+          installMetroMarkdownTableHooks(window as Window & { __r?: unknown });
+        }
+        repairRenderedDomTables(document);
       }
-      repairRenderedDomTables(document);
+      scanAndEnhanceChartWidths(document);
     });
   };
 
-  const observer = new MutationObserver((mutations) => {
-    if (!currentPrefs.enabled) return;
-    for (const m of mutations) {
-      if (m.addedNodes.length > 0) {
+  const domSub = subscribeDomMutations(
+    "markdown-table",
+    (ctx) => {
+      if (ctx.fromVisibilityCatchup || ctx.truncated) {
         scheduleRepair();
-        break;
+        return;
       }
-    }
-  });
-
-  if (document.body) {
-    observer.observe(document.body, { childList: true, subtree: true });
-  }
+      for (const m of ctx.records) {
+        const added = m.addedNodes;
+        const addedLen = added ? added.length : 0;
+        for (let i = 0; i < addedLen; i += 1) {
+          const node = added![i] as { nodeType?: number; hasAttribute?(name: string): boolean } | null;
+          if (node && node.nodeType === 1 && node.hasAttribute?.("data-paseo-chart-ui")) {
+            return;
+          }
+        }
+        if (addedLen > 0) {
+          scheduleRepair();
+          break;
+        }
+      }
+    },
+    {
+      doc: document,
+      win: window,
+      addedNodesOnly: true,
+      minIntervalMs: 150,
+    },
+  );
 
   return () => {
-    observer.disconnect();
+    domSub.unsubscribe();
     if (rafId !== null) {
       window.cancelAnimationFrame(rafId);
       rafId = null;

@@ -12,6 +12,10 @@ import {
   isSupportedCompareExtension,
   sanitizePreviewHtml,
 } from "../shared/doc-preview-contracts";
+import {
+  computeWheelZoomFactor,
+  resolveGestureScaleRatio,
+} from "../shared/image-zoom-math";
 import { requireMetroExport } from "./metro-registry";
 import { syncPaseoThemeCssVariables } from "./theme-web";
 import { cleanExtractedFilePath, getWebWindow } from "./web";
@@ -485,13 +489,40 @@ export function bindInteractiveDocViewport(options: BindDocViewportOptions): () 
     const onWheel = (ev: WheelEvent) => {
       if (!(ev.ctrlKey || ev.metaKey)) return;
       ev.preventDefault();
+      const factor = computeWheelZoomFactor(ev.deltaY, ev.deltaMode, Boolean(ev.ctrlKey));
+      if (factor === 1) return;
       const now = Date.now();
       if (now - lastWheelZoomAt < 85) return;
       lastWheelZoomAt = now;
       runtimeCounters.wheelZoomCount += 1;
-      const dir = ev.deltaY < 0 ? "in" : "out";
+      const dir = factor > 1 ? "in" : "out";
       options.onZoomChange(computeNextZoomStep(options.zoom, dir));
       emitStatusChanged();
+    };
+
+    let gestureLastScale: number | null = null;
+    const onGestureStart = (ev: Event) => {
+      ev.preventDefault();
+      const s = (ev as { scale?: number }).scale;
+      gestureLastScale = typeof s === "number" && s > 0 ? s : 1;
+    };
+    const onGestureChange = (ev: Event) => {
+      ev.preventDefault();
+      const s = (ev as { scale?: number }).scale;
+      const rawScale = typeof s === "number" && s > 0 ? s : 1;
+      const ratio = resolveGestureScaleRatio(gestureLastScale ?? 1, rawScale);
+      gestureLastScale = rawScale;
+      if (Math.abs(ratio - 1) < 0.03) return;
+      const now = Date.now();
+      if (now - lastWheelZoomAt < 85) return;
+      lastWheelZoomAt = now;
+      runtimeCounters.wheelZoomCount += 1;
+      options.onZoomChange(computeNextZoomStep(options.zoom, ratio > 1 ? "in" : "out"));
+      emitStatusChanged();
+    };
+    const onGestureEnd = (ev: Event) => {
+      ev.preventDefault();
+      gestureLastScale = null;
     };
 
     const onScroll = () => {
@@ -567,6 +598,9 @@ export function bindInteractiveDocViewport(options: BindDocViewportOptions): () 
     el.addEventListener("pointercancel", finishDrag);
     el.addEventListener("dragstart", onDragStart);
     el.addEventListener("wheel", onWheel, { passive: false });
+    el.addEventListener("gesturestart", onGestureStart, { passive: false } as AddEventListenerOptions);
+    el.addEventListener("gesturechange", onGestureChange, { passive: false } as AddEventListenerOptions);
+    el.addEventListener("gestureend", onGestureEnd, { passive: false } as AddEventListenerOptions);
     el.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("paseo:finder-doc-space-key", onKeyChange);
 
@@ -579,6 +613,9 @@ export function bindInteractiveDocViewport(options: BindDocViewportOptions): () 
       el.removeEventListener("pointercancel", finishDrag);
       el.removeEventListener("dragstart", onDragStart);
       el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("gesturestart", onGestureStart);
+      el.removeEventListener("gesturechange", onGestureChange);
+      el.removeEventListener("gestureend", onGestureEnd);
       el.removeEventListener("scroll", onScroll);
       window.removeEventListener("paseo:finder-doc-space-key", onKeyChange);
       el.style.cursor = "";
@@ -908,7 +945,7 @@ export function installDesktopDocPreviewEnhancer(options: {
       overlayEl.style.justifyContent = "center";
       overlayEl.style.borderRadius = "10px";
       overlayEl.style.border = "1.5px dashed var(--paseo-finder-accent, #71717a)";
-      overlayEl.style.background = "color-mix(in srgb, var(--paseo-finder-surface0, #ffffff) 88%, transparent)";
+      overlayEl.style.background = "color-mix(in srgb, var(--paseo-finder-surface-0, #ffffff) 88%, transparent)";
       overlayEl.style.color = "var(--paseo-finder-fg, #18181b)";
       overlayEl.style.fontSize = "13px";
       overlayEl.style.fontWeight = "600";

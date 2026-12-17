@@ -280,6 +280,8 @@ export type QuotaQueueDrainReasonCode =
   | "pending_permission"
   | "quota_error_hold"
   | "previous_turn_incomplete"
+  | "waiting_on_subagent"
+  | "probe_unavailable"
   | "quota_not_refreshed"
   | "drain_cooldown";
 
@@ -488,6 +490,7 @@ export const manageQuotaQueueRpc = defineRpc({
     queuedMessages: z.array(QuotaQueueItemSchema).optional(),
     dispatchedMessageIds: z.array(z.string()).optional(),
     triggerRecoveryIfReady: z.boolean().optional(),
+    force: z.boolean().optional(),
     source: z
       .enum(["runtime-guard", "settings-ui", "slash-command", "command-center", "agent-tool"])
       .optional(),
@@ -502,6 +505,7 @@ export const manageQuotaQueueRpc = defineRpc({
     quotaRefreshed: z.boolean().nullable(),
     previousTurnCompleted: z.boolean().nullable(),
     resumeAtIso: z.string().nullable(),
+    reasonCode: z.string().optional(),
     holdReason: z.string(),
     entries: z.array(QuotaQueueAgentEntrySchema),
     receipts: z.array(QuotaQueueReceiptSchema),

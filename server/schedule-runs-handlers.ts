@@ -8,7 +8,11 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 import {
+  type ScheduleRunArtifactFile,
+  type ScheduleRunArtifactMetric,
+  type ScheduleRunCoverageLedger,
   type ScheduleRunEntry,
+  type ScheduleRunResolutionSource,
   type ScheduleRunStatus,
   type ScheduleRunTimelineMessage,
   type ScheduleRunsSummary,
@@ -16,9 +20,35 @@ import {
   type openScheduleRunSessionRpc,
 } from "../shared/schedule-runs-contracts";
 import {
+  classifyScheduleRunOutputQuality,
+  classifyScheduleRunSource,
+  extractStructuredRunPointers,
+  isWritebackOnlyText,
+  matchesScheduleFilter,
+} from "../shared/schedule-filter";
+import { sanitizeLeakedAntigravitySystemMessages } from "../shared/timeline-message-sanitizer";
+import {
+  cleanAntigravityReplayPromptText,
+  extractConversationId,
+  findAntigravityAgentRecordFast,
+  parseAntigravityTranscriptForReplay,
+  resolveBestAntigravityTranscriptPath,
+} from "./agent-history-handlers";
+import { getAgentIndex } from "./agent-index-cache";
+import {
+  extractCadenceIdentity,
+  foldDuplicateSyntheticRuns,
+  loadCadenceArtifactsForRun,
+  loadRotatedTranscriptFromDbs,
+  pickSubstantiveAssistantSummary,
+  readScheduleJsonCached,
+  resetCadenceEnrichmentCacheForTesting,
+} from "./cadence-run-enrichment";
+import {
   normalizeDaemonListenAddress,
   resolveDaemonClientModuleHref,
 } from "./handlers";
+import { readTranscriptTailChunk } from "./transcript-tail";
 
 const STANDBY_MARKER_RE =
   /^\[ag-standby slug=(?<slug>[^\s\]]+)\s+sha=(?<sha>[0-9a-f]{12})\]/;
@@ -39,11 +69,17 @@ export interface DaemonScheduleBridge {
     workspaceId?: string;
     workspaceName?: string | null;
     action?: string;
+    reason?: string;
+    message?: string;
   }>;
   restoreWorkspace?(workspaceId: string): Promise<void>;
   fetchAgentTimeline?(
     agentId: string,
-    options?: { limit?: number },
+    options?: {
+      limit?: number;
+      direction?: "head" | "tail";
+      projection?: string;
+    },
   ): Promise<{
     entries?: Array<{
       timestamp?: string | null;
@@ -52,6 +88,7 @@ export interface DaemonScheduleBridge {
         role?: string;
         text?: string;
         message?: string;
+        content?: unknown;
         messageId?: string;
       };
     }>;
@@ -220,10 +257,12 @@ async function readSchedulesFromDisk(
   const results = await Promise.all(
     jsonFiles.map(async (fileName) => {
       try {
-        const raw = await fs.readFile(path.join(schedulesDir, fileName), "utf-8");
-        const parsed = JSON.parse(raw) as RawScheduleOnDisk;
+        const parsed = await readScheduleJsonCached<RawScheduleOnDisk>(
+          path.join(schedulesDir, fileName),
+        );
+        if (!parsed) return null;
         if (!parsed.id) {
-          parsed.id = path.basename(fileName, ".json");
+          return { ...parsed, id: path.basename(fileName, ".json") };
         }
         return parsed;
       } catch {
@@ -513,12 +552,116 @@ async function scanActiveScheduleAgents(
   return Array.from(byAgentId.values());
 }
 
+const SCHEDULE_RUNS_FRESH_TTL_MS = 15_000;
+const SCHEDULE_RUNS_STALE_TTL_MS = 120_000;
+
+type ScheduleRunsInspectResult = Awaited<ReturnType<typeof computeInspectScheduleRuns>>;
+
+interface ScheduleRunsCacheEntry {
+  cachedAt: number;
+  payload: ScheduleRunsInspectResult;
+}
+
+const scheduleRunsCache = new Map<string, ScheduleRunsCacheEntry>();
+const scheduleRunsInFlight = new Map<string, Promise<ScheduleRunsInspectResult>>();
+
+export function resetScheduleRunsCacheForTesting(): void {
+  scheduleRunsCache.clear();
+  scheduleRunsInFlight.clear();
+  resetCadenceEnrichmentCacheForTesting();
+}
+
+export function invalidateScheduleRunsCache(): void {
+  scheduleRunsCache.clear();
+}
+
+function buildScheduleRunsCacheKey(
+  schedulesDir: string,
+  input: RpcInput<typeof inspectScheduleRunsRpc>,
+  maxRuns: number,
+  isCompact: boolean,
+): string {
+  return JSON.stringify([
+    schedulesDir,
+    input.scheduleId?.trim() || "",
+    (input.query ?? "").trim().toLowerCase(),
+    Boolean(input.onlyWithRuns),
+    Boolean(input.includeWorkspaceNames),
+    maxRuns,
+    isCompact,
+    Boolean(input.collapseDuplicateMarkers),
+    input.enrichCadenceArtifacts !== false,
+  ]);
+}
+
 export async function handleInspectScheduleRuns(
   input: RpcInput<typeof inspectScheduleRunsRpc>,
   context: PluginHandlerContext,
   options?: {
     schedulesDir?: string;
     bridge?: DaemonScheduleBridge;
+    nowMs?: () => number;
+    homeDir?: string;
+    sidecarDataDir?: string;
+  },
+): Promise<ScheduleRunsInspectResult> {
+  const schedulesDir =
+    options?.schedulesDir ?? path.join(os.homedir(), ".paseo", "schedules");
+  const filterId = input.scheduleId?.trim() || undefined;
+  const maxRuns = input.maxRunsPerSchedule ?? 50;
+  const isCompact = Boolean(input.compactSummary) && !filterId;
+
+  // Bypass cache for single-schedule detail requests or explicit custom bridge overrides
+  if (filterId || options?.bridge) {
+    return computeInspectScheduleRuns(input, context, options);
+  }
+
+  const nowFn = options?.nowMs ?? (() => Date.now());
+  const now = nowFn();
+  const cacheKey = buildScheduleRunsCacheKey(schedulesDir, input, maxRuns, isCompact);
+  const cached = scheduleRunsCache.get(cacheKey);
+  const ageMs = cached ? now - cached.cachedAt : Infinity;
+
+  if (cached && ageMs < SCHEDULE_RUNS_FRESH_TTL_MS) {
+    return { ...cached.payload, durationMs: 0 };
+  }
+
+  const startRefresh = () => {
+    const existing = scheduleRunsInFlight.get(cacheKey);
+    if (existing) return existing;
+    const promise = computeInspectScheduleRuns(input, context, options)
+      .then((res) => {
+        if (res.ok) {
+          scheduleRunsCache.set(cacheKey, { cachedAt: nowFn(), payload: res });
+        }
+        return res;
+      })
+      .finally(() => {
+        if (scheduleRunsInFlight.get(cacheKey) === promise) {
+          scheduleRunsInFlight.delete(cacheKey);
+        }
+      });
+    scheduleRunsInFlight.set(cacheKey, promise);
+    return promise;
+  };
+
+  if (cached && ageMs < SCHEDULE_RUNS_STALE_TTL_MS) {
+    void startRefresh().catch(() => {});
+    return { ...cached.payload, durationMs: 0 };
+  }
+
+  return startRefresh();
+}
+
+async function computeInspectScheduleRuns(
+  input: RpcInput<typeof inspectScheduleRunsRpc>,
+  context: PluginHandlerContext,
+  options?: {
+    schedulesDir?: string;
+    bridge?: DaemonScheduleBridge;
+    nowMs?: () => number;
+    homeDir?: string;
+    sidecarDataDir?: string;
   },
 ) {
   const startMs = Date.now();
@@ -529,6 +672,7 @@ export async function handleInspectScheduleRuns(
   const queryLower = (input.query ?? "").trim().toLowerCase();
   const maxRuns = input.maxRunsPerSchedule ?? 50;
   const isCompact = Boolean(input.compactSummary) && !filterId;
+  const needLiveWorkspaceList = Boolean(input.includeWorkspaceNames || filterId);
 
   const workspacesJsonPath = path.join(
     paseoDir,
@@ -538,7 +682,9 @@ export async function handleInspectScheduleRuns(
 
   const [activeListRes, rawSchedules, liveAgentsRes, workspacesJsonRaw] =
     await Promise.all([
-      context.paseo?.workspaces?.list?.().catch(() => null) ?? Promise.resolve(null),
+      needLiveWorkspaceList
+        ? context.paseo?.workspaces?.list?.().catch(() => null) ?? Promise.resolve(null)
+        : Promise.resolve(null),
       readSchedulesFromDisk(schedulesDir, filterId),
       context.paseo?.agents
         ?.list?.({
@@ -551,9 +697,12 @@ export async function handleInspectScheduleRuns(
     ]);
 
   const activeWorkspacesMap = new Map<string, string>();
+  const allWorkspaceTitlesMap = new Map<string, string>();
   if (activeListRes?.entries) {
     for (const w of activeListRes.entries) {
-      activeWorkspacesMap.set(w.id, w.title || w.name || w.id);
+      const title = w.title || w.name || w.id;
+      activeWorkspacesMap.set(w.id, title);
+      allWorkspaceTitlesMap.set(w.id, title);
     }
   }
 
@@ -564,11 +713,17 @@ export async function handleInspectScheduleRuns(
         title?: string;
         name?: string;
         displayName?: string;
+        archivedAt?: string | null;
       }>;
       if (Array.isArray(parsedWorkspaces)) {
         for (const w of parsedWorkspaces) {
-          if (w.workspaceId && !activeWorkspacesMap.has(w.workspaceId)) {
-            const t = w.title || w.displayName || w.name || w.workspaceId;
+          if (!w.workspaceId) continue;
+          const t = w.title || w.displayName || w.name || w.workspaceId;
+          if (!allWorkspaceTitlesMap.has(w.workspaceId)) {
+            allWorkspaceTitlesMap.set(w.workspaceId, t);
+          }
+          // Only treat workspaces with no archivedAt as active in the sidebar
+          if (!w.archivedAt && !activeWorkspacesMap.has(w.workspaceId)) {
             activeWorkspacesMap.set(w.workspaceId, t);
           }
         }
@@ -584,28 +739,40 @@ export async function handleInspectScheduleRuns(
     const workspaceIdsToInspect = new Set<string>();
     for (const sched of rawSchedules) {
       for (const r of sched.runs ?? []) {
-        if (r.workspaceId && !activeWorkspacesMap.has(r.workspaceId)) {
+        if (
+          r.workspaceId &&
+          !activeWorkspacesMap.has(r.workspaceId) &&
+          !allWorkspaceTitlesMap.has(r.workspaceId)
+        ) {
           workspaceIdsToInspect.add(r.workspaceId);
         }
       }
     }
-    if (workspaceIdsToInspect.size > 0 && workspaceIdsToInspect.size <= 25) {
+    const maxRecoveryLookups = filterId ? 100 : 25;
+    if (workspaceIdsToInspect.size > 0 && workspaceIdsToInspect.size <= maxRecoveryLookups) {
       try {
         await withScheduleDaemonBridge(async (bridge) => {
           if (!bridge.inspectWorkspaceRecovery) return;
-          await Promise.all(
-            Array.from(workspaceIdsToInspect).map(async (wid) => {
-              try {
-                const rec = await bridge.inspectWorkspaceRecovery!(wid);
-                recoveryNameMap.set(wid, {
-                  name: rec.workspaceName ?? null,
-                  archived: rec.action === "unarchive" || rec.kind === "recoverable",
-                });
-              } catch {
-                // Ignore individual workspace recovery lookup failures
-              }
-            }),
-          );
+          const idList = Array.from(workspaceIdsToInspect);
+          const CHUNK = 15;
+          for (let c = 0; c < idList.length; c += CHUNK) {
+            await Promise.all(
+              idList.slice(c, c + CHUNK).map(async (wid) => {
+                try {
+                  const rec = await bridge.inspectWorkspaceRecovery!(wid);
+                  recoveryNameMap.set(wid, {
+                    name: rec.workspaceName ?? null,
+                    archived:
+                      rec.action === "unarchive" ||
+                      rec.kind === "recoverable" ||
+                      (rec.kind === "unavailable" && rec.reason !== "workspace_not_archived"),
+                  });
+                } catch {
+                  // Ignore individual workspace recovery lookup failures
+                }
+              }),
+            );
+          }
         }, options?.bridge);
       } catch {
         // Fallback gracefully if daemon bridge is offline
@@ -648,6 +815,25 @@ export async function handleInspectScheduleRuns(
   let runningRuns = 0;
   let schedulesWithRuns = 0;
 
+  const shouldEnrichArtifacts = !isCompact && input.enrichCadenceArtifacts !== false;
+  const shouldCollapseDuplicates = Boolean(input.collapseDuplicateMarkers);
+  const resolvedHomeDir = options?.homeDir ?? os.homedir();
+  const resolvedSidecarDir =
+    options?.sidecarDataDir ??
+    path.join(resolvedHomeDir, ".gemini", "antigravity", "sidecar_data");
+
+  const coverage: ScheduleRunCoverageLedger = {
+    totalRuns: 0,
+    realSessionRuns: 0,
+    syntheticRuns: 0,
+    foldedDuplicateRuns: 0,
+    enrichedArtifactRuns: 0,
+    writebackMaskedRuns: 0,
+    rotatedTranscriptRuns: 0,
+    hollowStubRuns: 0,
+  };
+  const agentIdsForRotationAudit = new Set<string>();
+
   for (const raw of rawSchedules) {
     const sid = raw.id ?? "unknown";
     const sname = (raw.name ?? "").trim() || sid;
@@ -662,24 +848,8 @@ export async function handleInspectScheduleRuns(
       rawRuns = sidecarRunsBySlug.get(standbySlug) ?? [];
     }
 
-    let schedSucceeded = 0;
-    let schedFailed = 0;
-    let schedRunning = 0;
-
     const mappedRuns: ScheduleRunEntry[] = rawRuns.map((r, idx) => {
       const status = normalizeRunStatus(r.status);
-      if (status === "succeeded") {
-        schedSucceeded += 1;
-        succeededRuns += 1;
-      } else if (status === "failed") {
-        schedFailed += 1;
-        failedRuns += 1;
-      } else if (status === "running") {
-        schedRunning += 1;
-        runningRuns += 1;
-      }
-      totalRuns += 1;
-
       const startedMs = r.startedAt ? Date.parse(r.startedAt) : NaN;
       const endedMs = r.endedAt ? Date.parse(r.endedAt) : NaN;
       const durationMs =
@@ -689,16 +859,29 @@ export async function handleInspectScheduleRuns(
 
       const wid = r.workspaceId ?? null;
       const activeTitle = wid ? activeWorkspacesMap.get(wid) ?? null : null;
+      const knownTitle = wid ? allWorkspaceTitlesMap.get(wid) ?? null : null;
       const recoveryMeta = wid ? recoveryNameMap.get(wid) : undefined;
-      const workspaceName = activeTitle ?? recoveryMeta?.name ?? null;
+      const workspaceName = activeTitle ?? knownTitle ?? recoveryMeta?.name ?? null;
       const isArchived = wid
         ? !activeWorkspacesMap.has(wid) && (recoveryMeta?.archived ?? true)
         : false;
       const output = r.output ?? "";
       const errText = r.error ?? null;
+      const runId = r.id ?? `${sid}-run-${idx + 1}`;
+      const sourceKind = classifyScheduleRunSource({
+        id: runId,
+        workspaceId: wid,
+        isArchived,
+      });
+      const outputQuality = classifyScheduleRunOutputQuality({
+        id: runId,
+        output,
+        error: errText,
+      });
+      const pointers = extractStructuredRunPointers(output);
 
       return {
-        id: r.id ?? `${sid}-run-${idx + 1}`,
+        id: runId,
         scheduleId: sid,
         scheduleName: sname,
         status,
@@ -714,41 +897,175 @@ export async function handleInspectScheduleRuns(
         output: isCompact ? "" : output,
         outputPreview: compactPreview(errText || output || `${sname} (${status})`),
         error: errText,
+        sourceKind,
+        outputQuality,
+        ...(pointers.linkedConversationId
+          ? { linkedConversationId: pointers.linkedConversationId }
+          : {}),
+        ...(pointers.linkedWorkspaceId
+          ? { linkedWorkspaceId: pointers.linkedWorkspaceId }
+          : {}),
+        ...(pointers.linkedAgentId ? { linkedAgentId: pointers.linkedAgentId } : {}),
       };
     });
 
-    if (mappedRuns.length > 0) {
-      schedulesWithRuns += 1;
-    }
-
-    // Sort runs newest first
+    // Sort runs newest first before folding & enrichment
     mappedRuns.sort((a, b) =>
       (b.startedAt ?? b.scheduledFor ?? "").localeCompare(
         a.startedAt ?? a.scheduledFor ?? "",
       ),
     );
 
-    for (const runEntry of mappedRuns) {
+    const foldResult = foldDuplicateSyntheticRuns(mappedRuns, {
+      collapse: shouldCollapseDuplicates,
+    });
+    const visibleRuns = foldResult.runs;
+
+    if (shouldEnrichArtifacts && visibleRuns.length > 0) {
+      const enrichLimit = filterId ? Math.min(visibleRuns.length, maxRuns) : Math.min(visibleRuns.length, 4);
+      const targetsToEnrich = visibleRuns.slice(0, enrichLimit);
+      await Promise.all(
+        targetsToEnrich.map(async (entry, entryIdx) => {
+          const identity = extractCadenceIdentity({
+            runId: entry.id,
+            output: entry.output || entry.outputPreview,
+            prompt,
+            scheduleName: sname,
+            standbySlug,
+          });
+          if (!identity.cadenceId && !identity.slug && !entry.output.includes("Receipt:")) {
+            return;
+          }
+          const enriched = await loadCadenceArtifactsForRun({
+            cwd: cfg.cwd ?? "",
+            cadenceId: identity.cadenceId,
+            slug: identity.slug,
+            runId: entry.id,
+            startedAt: entry.startedAt,
+            endedAt: entry.endedAt,
+            output: entry.output,
+            isLatestRun: entryIdx === 0,
+            includeFullReport: false,
+            sidecarDataDir: resolvedSidecarDir,
+          });
+          if (enriched.artifactSummary) {
+            entry.artifactSummary = enriched.artifactSummary;
+            if (entry.outputQuality === "stub" || entry.outputQuality === "writeback-only") {
+              entry.outputPreview = compactPreview(enriched.artifactSummary);
+            }
+          }
+          if (enriched.artifactMetrics.length > 0) {
+            entry.artifactMetrics = enriched.artifactMetrics;
+          }
+          if (enriched.artifactFiles.length > 0) {
+            entry.artifactFiles = enriched.artifactFiles;
+          }
+          if (enriched.linkedConversationId && !entry.linkedConversationId) {
+            entry.linkedConversationId = enriched.linkedConversationId;
+          }
+          if (enriched.linkedWorkspaceId && !entry.linkedWorkspaceId) {
+            entry.linkedWorkspaceId = enriched.linkedWorkspaceId;
+          }
+          if (enriched.linkedAgentId && !entry.linkedAgentId) {
+            entry.linkedAgentId = enriched.linkedAgentId;
+          }
+          if (
+            enriched.trueDurationMs !== null &&
+            entry.id.startsWith("ag-sidecar-")
+          ) {
+            entry.durationMs = enriched.trueDurationMs;
+            entry.durationFormatted = formatDurationMs(enriched.trueDurationMs);
+          }
+        }),
+      );
+    }
+
+    // Coverage ledger counts over ALL raw runs (raw totals, never hiding duplicates)
+    coverage.totalRuns += mappedRuns.length;
+    coverage.foldedDuplicateRuns += foldResult.foldedCount;
+    for (const r of mappedRuns) {
+      if (r.workspaceId) {
+        coverage.realSessionRuns += 1;
+        if (r.agentId && agentIdsForRotationAudit.size < 250) {
+          agentIdsForRotationAudit.add(r.agentId);
+        }
+      } else {
+        coverage.syntheticRuns += 1;
+      }
+      if (r.outputQuality === "writeback-only") {
+        coverage.writebackMaskedRuns += 1;
+      }
+      const hasArtifact = Boolean(
+        r.artifactSummary ||
+          (r.artifactFiles && r.artifactFiles.length > 0) ||
+          (r.artifactMetrics && r.artifactMetrics.length > 0),
+      );
+      if (hasArtifact) {
+        coverage.enrichedArtifactRuns += 1;
+      }
+      const isHollow =
+        !r.workspaceId &&
+        !r.foldedIntoRunId &&
+        (r.outputQuality === "stub" || r.outputQuality === "empty") &&
+        !hasArtifact;
+      if (isHollow) {
+        coverage.hollowStubRuns += 1;
+      }
+    }
+
+    let schedSucceeded = 0;
+    let schedFailed = 0;
+    let schedRunning = 0;
+    for (const r of visibleRuns) {
+      if (r.status === "succeeded") {
+        schedSucceeded += 1;
+        succeededRuns += 1;
+      } else if (r.status === "failed") {
+        schedFailed += 1;
+        failedRuns += 1;
+      } else if (r.status === "running") {
+        schedRunning += 1;
+        runningRuns += 1;
+      }
+      totalRuns += 1;
+    }
+
+    if (visibleRuns.length > 0) {
+      schedulesWithRuns += 1;
+    }
+
+    for (const runEntry of visibleRuns) {
       allRecentRuns.push(runEntry);
     }
 
-    if (input.onlyWithRuns && mappedRuns.length === 0) {
+    if (input.onlyWithRuns && visibleRuns.length === 0) {
       continue;
     }
 
     if (queryLower) {
-      const hay = [
-        sid,
-        sname,
-        standbySlug ?? "",
-        cfg.provider ?? "",
-        cfg.model ?? "",
-        cfg.cwd ?? "",
-        ...mappedRuns.map((r) => `${r.workspaceName ?? ""} ${r.outputPreview}`),
-      ]
-        .join(" ")
-        .toLowerCase();
-      if (!hay.includes(queryLower)) {
+      const matched = matchesScheduleFilter(
+        {
+          id: sid,
+          name: sname,
+          status: normalizeScheduleStatus(raw.status),
+          standbySlug,
+          cronExpression: raw.cadence?.expression ?? "",
+          timezone: raw.cadence?.timezone ?? "UTC",
+          provider: cfg.provider ?? "antigravity",
+          model: cfg.model ?? "default",
+          cwd: cfg.cwd ?? "",
+          promptPreview: compactPreview(prompt, 260),
+          totalRuns: visibleRuns.length,
+          failedRuns: schedFailed,
+          runningRuns: schedRunning,
+          lastRunStatus: visibleRuns[0]?.status ?? null,
+          latestRunPreview: visibleRuns
+            .map((r) => `${r.workspaceName ?? ""} ${r.outputPreview}`)
+            .join(" "),
+        },
+        { query: queryLower, facet: "all" },
+      );
+      if (!matched) {
         continue;
       }
     }
@@ -774,16 +1091,44 @@ export async function handleInspectScheduleRuns(
       nextRunAt: raw.nextRunAt ?? null,
       lastRunAt:
         raw.lastRunAt ??
-        mappedRuns[0]?.endedAt ??
-        mappedRuns[0]?.startedAt ??
+        visibleRuns[0]?.endedAt ??
+        visibleRuns[0]?.startedAt ??
         null,
-      totalRuns: mappedRuns.length,
+      totalRuns: visibleRuns.length,
       succeededRuns: schedSucceeded,
       failedRuns: schedFailed,
       runningRuns: schedRunning,
-      lastRunStatus: mappedRuns[0]?.status ?? null,
-      runs: mappedRuns.slice(0, maxRuns),
+      lastRunStatus: visibleRuns[0]?.status ?? null,
+      runs: visibleRuns.slice(0, maxRuns),
     });
+  }
+
+  // Bounded rotated-transcript coverage check on non-compact inspection (Settings / detail)
+  if (!isCompact && input.includeWorkspaceNames && agentIdsForRotationAudit.size > 0) {
+    try {
+      const idx = await getAgentIndex({ agentsRoot: path.join(paseoDir, "agents") });
+      const cidsToCheck: string[] = [];
+      for (const aid of agentIdsForRotationAudit) {
+        const rec = idx.byId.get(aid);
+        if (rec && rec.provider === "antigravity" && rec.conversationId) {
+          cidsToCheck.push(rec.conversationId);
+        }
+      }
+      const CHUNK = 32;
+      for (let i = 0; i < cidsToCheck.length; i += CHUNK) {
+        const hits = await Promise.all(
+          cidsToCheck.slice(i, i + CHUNK).map(async (cid) => {
+            const tp = await resolveBestAntigravityTranscriptPath(cid, resolvedHomeDir);
+            return tp ? 0 : 1;
+          }),
+        );
+        for (const miss of hits) {
+          coverage.rotatedTranscriptRuns += miss;
+        }
+      }
+    } catch {
+      // Ignore agent index read error in isolated test dirs
+    }
   }
 
   // Sort schedules: those with runs first (by latest run timestamp), then active before paused
@@ -917,9 +1262,289 @@ export async function handleInspectScheduleRuns(
     recentRuns: isCompact ? [] : allRecentRuns.slice(0, 50),
     workspaceScheduleMap,
     projectLastActiveByKey,
+    coverage,
     durationMs,
     message: `Inspected ${rawSchedules.length} schedules (${schedulesWithRuns} with runs, ${totalRuns} total runs) in ${durationMs}ms`,
   };
+}
+
+function extractTimelineItemText(item: {
+  text?: string;
+  message?: string;
+  content?: unknown;
+}): string {
+  const direct = (item.text ?? item.message ?? "").trim();
+  if (direct) return direct;
+  if (typeof item.content === "string") {
+    return item.content.trim();
+  }
+  if (Array.isArray(item.content)) {
+    const parts: string[] = [];
+    for (const part of item.content) {
+      if (typeof part === "string") {
+        parts.push(part);
+      } else if (part && typeof part === "object") {
+        const rec = part as { text?: unknown; content?: unknown };
+        if (typeof rec.text === "string") parts.push(rec.text);
+        else if (typeof rec.content === "string") parts.push(rec.content);
+      }
+    }
+    return parts.join("\n").trim();
+  }
+  return "";
+}
+
+function cleanSchedulePreviewUserText(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const unwrapped = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(trimmed);
+  const candidate = unwrapped?.[1]?.trim() ? unwrapped[1].trim() : trimmed;
+  const cleaned = cleanAntigravityReplayPromptText(candidate);
+  if (cleaned) return cleaned;
+  const marker = "<user prompt>:";
+  const idx = trimmed.indexOf(marker);
+  if (idx !== -1 && trimmed.includes("<system starter prompt in paseo>")) {
+    const after = trimmed.slice(idx + marker.length).trim();
+    if (after) return after;
+  }
+  return trimmed;
+}
+
+function cleanSchedulePreviewAssistantText(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return sanitizeLeakedAntigravitySystemMessages(trimmed).text.trim() || trimmed;
+}
+
+async function readClaudeSessionTranscriptFallback(
+  sessionId: string,
+  homeDir: string,
+): Promise<ScheduleRunTimelineMessage[]> {
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(sessionId)) return [];
+  const projectsDir = path.join(homeDir, ".claude", "projects");
+  try {
+    const dirs = await fs.readdir(projectsDir, { withFileTypes: true });
+    for (const d of dirs) {
+      if (!d.isDirectory()) continue;
+      const cand = path.join(projectsDir, d.name, `${sessionId}.jsonl`);
+      const tail = await readTranscriptTailChunk(cand, {
+        initialBytes: 512 * 1024,
+        maxBytes: 2 * 1024 * 1024,
+      });
+      if (!tail) continue;
+      const out: ScheduleRunTimelineMessage[] = [];
+      const lines = tail.text.split("\n");
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i]!.trim();
+        if (!line) continue;
+        try {
+          const row = JSON.parse(line) as {
+            type?: string;
+            uuid?: string;
+            timestamp?: string;
+            message?: { role?: string; content?: unknown };
+          };
+          const role = row.message?.role ?? (row.type === "user" || row.type === "assistant" ? row.type : null);
+          if (role !== "user" && role !== "assistant") continue;
+          const text = extractTimelineItemText({ content: row.message?.content });
+          if (!text) continue;
+          out.push({
+            id: row.uuid ?? `claude-${i}`,
+            role,
+            text: role === "user" ? cleanSchedulePreviewUserText(text) : text.slice(0, 12_000),
+            timestamp: row.timestamp ?? null,
+          });
+        } catch {
+          // skip malformed line
+        }
+      }
+      if (out.length > 0) return out.slice(-80);
+    }
+  } catch {
+    // ignore missing Claude projects directory
+  }
+  return [];
+}
+
+async function loadDiskTranscriptFallback(options: {
+  paseoDir: string;
+  homeDir: string;
+  agentId: string | null;
+  workspaceId: string | null;
+  runOutput: string;
+  linkedConversationId?: string | null;
+  semanticDbPath?: string;
+  cliSummariesDbPath?: string;
+  ideSummariesDbPath?: string;
+  restoreFromVault?: (conversationId: string) => Promise<boolean>;
+}): Promise<{
+  entries: ScheduleRunTimelineMessage[];
+  source: "disk-transcript" | "vault-restore" | "semantic-db" | "summaries-db" | null;
+  conversationId: string | null;
+}> {
+  const pointers = extractStructuredRunPointers(options.runOutput);
+  let conversationId: string | null =
+    options.linkedConversationId ?? pointers.linkedConversationId ?? null;
+  let nonAgyProvider: string | null = null;
+  let nonAgySessionId: string | null = null;
+
+  if (!conversationId && (options.agentId || options.workspaceId)) {
+    try {
+      const idx = await getAgentIndex({ agentsRoot: path.join(options.paseoDir, "agents") });
+      const byId = options.agentId ? idx.byId.get(options.agentId) ?? null : null;
+      const byWs =
+        !byId && options.workspaceId
+          ? (idx.byWorkspaceId.get(options.workspaceId) ?? [])
+              .filter((r) => !r.isTitleGenerator)
+              .sort((a, b) => b.updatedAtMs - a.updatedAtMs)[0] ?? null
+          : null;
+      const matched = byId ?? byWs;
+      if (matched) {
+        if (matched.conversationId) {
+          conversationId = matched.conversationId;
+        } else if (matched.provider !== "antigravity" && matched.sessionId) {
+          nonAgyProvider = matched.provider;
+          nonAgySessionId = matched.sessionId;
+        }
+      }
+    } catch {
+      // Fall through to legacy Antigravity lookup
+    }
+  }
+
+  if (!conversationId && !nonAgySessionId && (options.agentId || options.workspaceId)) {
+    try {
+      const rec = await findAntigravityAgentRecordFast(options.paseoDir, {
+        agentId: options.agentId ?? undefined,
+        workspaceId: options.workspaceId ?? undefined,
+      });
+      if (rec) {
+        conversationId = extractConversationId(rec);
+      }
+    } catch {
+      // Ignore agent lookup errors
+    }
+  }
+
+  // Non-Antigravity transcript fallback (e.g. Claude Code JSONL)
+  if (!conversationId && nonAgyProvider === "claude" && nonAgySessionId) {
+    const claudeEntries = await readClaudeSessionTranscriptFallback(
+      nonAgySessionId,
+      options.homeDir,
+    );
+    if (claudeEntries.length > 0) {
+      return {
+        entries: claudeEntries,
+        source: "disk-transcript",
+        conversationId: nonAgySessionId,
+      };
+    }
+  }
+
+  if (!conversationId) {
+    return { entries: [], source: null, conversationId: null };
+  }
+
+  const readParsedTranscript = async (
+    tpPath: string,
+    cid: string,
+  ): Promise<ScheduleRunTimelineMessage[]> => {
+    const tail = await readTranscriptTailChunk(tpPath, {
+      initialBytes: 1024 * 1024,
+      maxBytes: 4 * 1024 * 1024,
+      stopWhen: (text) =>
+        text.includes('"USER_INPUT"') || text.includes('"PLANNER_RESPONSE"'),
+    });
+    if (!tail) return [];
+    const parsed = parseAntigravityTranscriptForReplay(tail.text, cid, {
+      agentId: options.agentId ?? undefined,
+      maxItems: 80,
+      maxChars: 12_000,
+    });
+    const out: ScheduleRunTimelineMessage[] = [];
+    for (const item of parsed) {
+      if (item.kind !== "user_message" && item.kind !== "assistant_message") continue;
+      const text =
+        item.kind === "user_message"
+          ? cleanSchedulePreviewUserText(item.text ?? "")
+          : cleanSchedulePreviewAssistantText(item.text ?? "");
+      if (!text) continue;
+      out.push({
+        id: item.id,
+        role: item.kind === "user_message" ? "user" : "assistant",
+        text,
+        timestamp: item.timestamp ?? null,
+      });
+    }
+    return out;
+  };
+
+  // Tier 2: Bounded local disk transcript
+  try {
+    const transcriptPath = await resolveBestAntigravityTranscriptPath(
+      conversationId,
+      options.homeDir,
+    );
+    if (transcriptPath) {
+      const entries = await readParsedTranscript(transcriptPath, conversationId);
+      if (entries.length > 0) {
+        return { entries, source: "disk-transcript", conversationId };
+      }
+    }
+  } catch {
+    // Fall through to Tier 3 recovery
+  }
+
+  // Tier 3a: Webhook Hub CLI vault restore for rotated transcripts
+  try {
+    let restored = false;
+    if (options.restoreFromVault) {
+      restored = await options.restoreFromVault(conversationId);
+    } else if (!process.env.NODE_TEST_CONTEXT) {
+      const webhookHubBin =
+        process.env.WEBHOOK_HUB_BIN || path.join(options.homeDir, ".local", "bin", "webhook-hub");
+      try {
+        await fs.access(webhookHubBin);
+        await execFileAsync(webhookHubBin, ["antigravity", "restore", conversationId, "--root", "cli"], {
+          timeout: 15_000,
+        });
+        restored = true;
+      } catch {
+        restored = false;
+      }
+    }
+    if (restored) {
+      const restoredPath = await resolveBestAntigravityTranscriptPath(
+        conversationId,
+        options.homeDir,
+      );
+      if (restoredPath) {
+        const entries = await readParsedTranscript(restoredPath, conversationId);
+        if (entries.length > 0) {
+          return { entries, source: "vault-restore", conversationId };
+        }
+      }
+    }
+  } catch {
+    // Fall through to local index db fallback
+  }
+
+  // Tier 3b: Read-only semantic.db / conversation_summaries.db fallback
+  const fromDb = loadRotatedTranscriptFromDbs(conversationId, {
+    homeDir: options.homeDir,
+    semanticDbPath: options.semanticDbPath,
+    cliSummariesDbPath: options.cliSummariesDbPath,
+    ideSummariesDbPath: options.ideSummariesDbPath,
+  });
+  if (fromDb && fromDb.entries.length > 0) {
+    return {
+      entries: fromDb.entries,
+      source: fromDb.source,
+      conversationId,
+    };
+  }
+
+  return { entries: [], source: null, conversationId };
 }
 
 export async function handleOpenScheduleRunSession(
@@ -929,12 +1554,27 @@ export async function handleOpenScheduleRunSession(
     schedulesDir?: string;
     bridge?: DaemonScheduleBridge;
     spawnDetachedRunOnce?: (scheduleId: string) => void;
+    homeDir?: string;
+    sidecarDataDir?: string;
+    semanticDbPath?: string;
+    cliSummariesDbPath?: string;
+    ideSummariesDbPath?: string;
+    restoreFromVault?: (conversationId: string) => Promise<boolean>;
   },
 ) {
   const startMs = Date.now();
   const action = input.action ?? "open-run";
+  if (
+    action === "toggle-archive-on-finish" ||
+    action === "recover-due" ||
+    action === "auto-evolve" ||
+    action === "run-now"
+  ) {
+    invalidateScheduleRunsCache();
+  }
   const schedulesDir =
     options?.schedulesDir ?? path.join(os.homedir(), ".paseo", "schedules");
+  const paseoDir = path.dirname(schedulesDir);
   const scheduleId = input.scheduleId.trim();
 
   const diskList = await readSchedulesFromDisk(schedulesDir, scheduleId);
@@ -942,9 +1582,22 @@ export async function handleOpenScheduleRunSession(
   const scheduleName = (sched?.name ?? "").trim() || scheduleId;
   const runs = Array.isArray(sched?.runs) ? sched.runs : [];
 
-  const targetRun = input.runId
-    ? runs.find((r) => r.id === input.runId) ?? runs[runs.length - 1]
-    : runs[runs.length - 1];
+  let targetRun: RawScheduleRunOnDisk | undefined;
+  if (input.runId) {
+    targetRun = runs.find((r) => r.id === input.runId);
+    if (!targetRun && input.runId.startsWith("ag-sidecar-") && sched?.prompt) {
+      const m =
+        STANDBY_MARKER_RE.exec(sched.prompt) ?? STANDBY_FALLBACK_SLUG_RE.exec(sched.prompt);
+      const slug = m?.groups?.slug;
+      if (slug) {
+        const sidecarDataDir = path.join(os.homedir(), ".gemini", "antigravity", "sidecar_data");
+        const sidecarRuns = await readFallbackSidecarRuns(slug, sidecarDataDir, 100);
+        targetRun = sidecarRuns.find((r) => r.id === input.runId);
+      }
+    }
+  } else {
+    targetRun = runs[runs.length - 1];
+  }
 
   const resolvedRunId = targetRun?.id ?? input.runId ?? null;
   const resolvedWorkspaceId =
@@ -1198,6 +1851,8 @@ export async function handleOpenScheduleRunSession(
 
   let workspaceName: string | null = null;
   let unarchived = false;
+  let restoreError: string | null = null;
+  let workspaceUnavailableMessage: string | null = null;
   const timelineEntries: ScheduleRunTimelineMessage[] = [];
 
   try {
@@ -1214,30 +1869,57 @@ export async function handleOpenScheduleRunSession(
             needsUnarchive &&
             bridge.restoreWorkspace
           ) {
-            await bridge.restoreWorkspace(resolvedWorkspaceId);
-            unarchived = true;
+            try {
+              await bridge.restoreWorkspace(resolvedWorkspaceId);
+              unarchived = true;
+              invalidateScheduleRunsCache();
+            } catch (err) {
+              restoreError = err instanceof Error ? err.message : String(err);
+            }
+          } else if (
+            action === "open-run" &&
+            rec.kind === "unavailable" &&
+            rec.reason &&
+            rec.reason !== "workspace_not_archived"
+          ) {
+            workspaceUnavailableMessage =
+              rec.message || `Workspace ${resolvedWorkspaceId} is unavailable (${rec.reason})`;
           }
         } catch {
           // Workspace may already be active
         }
       }
 
-      if (resolvedAgentId && bridge.fetchAgentTimeline) {
+      const shouldFetchTimeline =
+        action === "preview-timeline" ||
+        input.includeTimeline !== false ||
+        Boolean(restoreError || workspaceUnavailableMessage);
+
+      if (shouldFetchTimeline && resolvedAgentId && bridge.fetchAgentTimeline) {
         try {
           const tl = await bridge.fetchAgentTimeline(resolvedAgentId, {
-            limit: 40,
+            direction: "tail",
+            limit: 200,
+            projection: "projected",
           });
           for (const [idx, entry] of (tl.entries ?? []).entries()) {
             const item = entry.item;
             if (!item) continue;
-            const text = (item.text ?? item.message ?? "").trim();
-            if (!text) continue;
+            const rawText = extractTimelineItemText(item);
+            if (!rawText) continue;
             const role =
               item.type === "user_message"
                 ? "user"
                 : item.type === "assistant_message"
                   ? "assistant"
                   : item.role ?? item.type ?? "event";
+            const text =
+              role === "user"
+                ? cleanSchedulePreviewUserText(rawText)
+                : role === "assistant"
+                  ? cleanSchedulePreviewAssistantText(rawText)
+                  : rawText;
+            if (!text) continue;
             timelineEntries.push({
               id: item.messageId ?? `tl-${idx + 1}`,
               role,
@@ -1251,10 +1933,120 @@ export async function handleOpenScheduleRunSession(
       }
     }, options?.bridge);
   } catch {
-    // Fallback to on-disk run output when daemon bridge is unavailable
+    // Fallback to on-disk run output & local transcript when daemon bridge is unavailable
   }
 
-  if (!workspaceName && resolvedWorkspaceId) {
+  let resolutionSource: ScheduleRunResolutionSource | undefined =
+    timelineEntries.length > 0 ? "daemon-timeline" : undefined;
+
+  const resolvedHomeDir = options?.homeDir ?? os.homedir();
+  const promptText = sched?.prompt ?? "";
+  const standbyMatch =
+    STANDBY_MARKER_RE.exec(promptText) ?? STANDBY_FALLBACK_SLUG_RE.exec(promptText);
+  const identity = extractCadenceIdentity({
+    runId: resolvedRunId,
+    output: runOutput,
+    prompt: promptText,
+    scheduleName,
+    standbySlug: standbyMatch?.groups?.slug ?? null,
+  });
+
+  // Tier 4 artifacts are always gathered on preview-timeline (and on open-run failure) so
+  // users get clickable report/receipt/state chips and linked sessions alongside or in place of chat.
+  let artifactReport: string | null = null;
+  let artifactMetrics: ScheduleRunArtifactMetric[] = [];
+  let artifactFiles: ScheduleRunArtifactFile[] = [];
+  let artifactSummary: string | null = null;
+  let linkedConversationId: string | null = null;
+  let linkedWorkspaceId: string | null = null;
+  let linkedAgentId: string | null = null;
+
+  const shouldLoadArtifacts =
+    action === "preview-timeline" ||
+    Boolean(restoreError || workspaceUnavailableMessage) ||
+    (!resolvedWorkspaceId && !resolvedAgentId);
+
+  if (shouldLoadArtifacts) {
+    try {
+      const isLatestRun =
+        runs.length === 0 ||
+        runs[runs.length - 1]?.id === resolvedRunId ||
+        runs[0]?.id === resolvedRunId;
+      const enriched = await loadCadenceArtifactsForRun({
+        cwd: sched?.target?.config?.cwd ?? "",
+        cadenceId: identity.cadenceId,
+        slug: identity.slug,
+        runId: resolvedRunId,
+        startedAt: targetRun?.startedAt ?? null,
+        endedAt: targetRun?.endedAt ?? null,
+        output: runOutput,
+        isLatestRun,
+        includeFullReport: action === "preview-timeline" || Boolean(restoreError),
+        sidecarDataDir: options?.sidecarDataDir,
+      });
+      artifactReport = enriched.artifactReport;
+      artifactMetrics = enriched.artifactMetrics;
+      artifactFiles = enriched.artifactFiles;
+      artifactSummary = enriched.artifactSummary;
+      linkedConversationId = enriched.linkedConversationId;
+      linkedWorkspaceId = enriched.linkedWorkspaceId;
+      linkedAgentId = enriched.linkedAgentId;
+    } catch {
+      // Fail open on missing .run/cadence/ directory
+    }
+  }
+
+  // Tier 2 & Tier 3: Disk/vault/local-db transcript fallback when daemon returned empty
+  const needsTimelineFallback =
+    (action === "preview-timeline" ||
+      input.includeTimeline !== false ||
+      Boolean(restoreError || workspaceUnavailableMessage)) &&
+    timelineEntries.length === 0;
+  if (needsTimelineFallback) {
+    const fallback = await loadDiskTranscriptFallback({
+      paseoDir,
+      homeDir: resolvedHomeDir,
+      agentId: resolvedAgentId ?? linkedAgentId,
+      workspaceId: resolvedWorkspaceId ?? linkedWorkspaceId,
+      runOutput,
+      linkedConversationId,
+      semanticDbPath: options?.semanticDbPath,
+      cliSummariesDbPath: options?.cliSummariesDbPath,
+      ideSummariesDbPath: options?.ideSummariesDbPath,
+      restoreFromVault: options?.restoreFromVault,
+    });
+    if (fallback.conversationId && !linkedConversationId) {
+      linkedConversationId = fallback.conversationId;
+    }
+    for (const entry of fallback.entries) {
+      timelineEntries.push(entry);
+    }
+    if (fallback.source && fallback.entries.length > 0) {
+      resolutionSource = fallback.source;
+    }
+  }
+
+  if (!resolutionSource) {
+    if (artifactReport || artifactSummary || artifactFiles.length > 0) {
+      resolutionSource = "cadence-artifact";
+    } else {
+      const qual = classifyScheduleRunOutputQuality({
+        id: resolvedRunId,
+        output: runOutput,
+        error: runError,
+      });
+      resolutionSource =
+        qual === "rich" || qual === "writeback-only" || Boolean(runError)
+          ? "run-output"
+          : "hollow-stub";
+    }
+  }
+
+  const substantiveSummary = isWritebackOnlyText(runOutput)
+    ? pickSubstantiveAssistantSummary(timelineEntries, artifactSummary)
+    : artifactSummary;
+
+  if (!workspaceName && resolvedWorkspaceId && action !== "open-run") {
     try {
       const list = await context.paseo.workspaces.list();
       const found = list.entries.find((w) => w.id === resolvedWorkspaceId);
@@ -1267,7 +2059,19 @@ export async function handleOpenScheduleRunSession(
   }
 
   const durationMs = Date.now() - startMs;
-  const ok = Boolean(resolvedWorkspaceId || resolvedAgentId || runOutput || runError);
+  const openFailedError =
+    action === "open-run" ? (restoreError ?? workspaceUnavailableMessage) : null;
+  const hasAnyTarget = Boolean(
+    resolvedWorkspaceId ||
+      resolvedAgentId ||
+      linkedWorkspaceId ||
+      timelineEntries.length > 0 ||
+      artifactReport ||
+      artifactFiles.length > 0 ||
+      runOutput ||
+      runError,
+  );
+  const ok = openFailedError ? false : hasAnyTarget;
   return {
     ok,
     action,
@@ -1281,12 +2085,22 @@ export async function handleOpenScheduleRunSession(
     archiveOnFinish: sched?.target?.config?.archiveOnFinish !== false,
     timelineEntries,
     output: runOutput,
-    error: runError,
+    error: openFailedError ?? runError,
+    resolutionSource,
+    artifactReport,
+    artifactMetrics,
+    artifactFiles,
+    linkedConversationId,
+    linkedWorkspaceId,
+    linkedAgentId,
+    substantiveSummary,
     durationMs,
-    message: ok
-      ? action === "open-run"
-        ? `Ready to open run ${resolvedRunId ?? "(latest)"} in workspace ${resolvedWorkspaceId ?? "-"}${unarchived ? " (unarchived automatically)" : ""}`
-        : `Loaded ${timelineEntries.length} timeline message(s) for run ${resolvedRunId ?? "(latest)"}`
-      : `No recorded runs found for schedule "${scheduleName}" (${scheduleId})`,
+    message: openFailedError
+      ? openFailedError
+      : ok
+        ? action === "open-run"
+          ? `Ready to open run ${resolvedRunId ?? "(latest)"} in workspace ${resolvedWorkspaceId ?? "-"}${unarchived ? " (unarchived automatically)" : ""}`
+          : `Loaded ${timelineEntries.length} timeline message(s) (${resolutionSource}) for run ${resolvedRunId ?? "(latest)"}`
+        : `No recorded runs found for schedule "${scheduleName}" (${scheduleId})`,
   };
 }

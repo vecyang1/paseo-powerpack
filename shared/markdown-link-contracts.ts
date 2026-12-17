@@ -229,7 +229,7 @@ function extractAstNodePlainText(node: MarkdownAstNodeLike): string {
 
 /**
  * Post-processes Paseo's `md4c` AST (`Document`) so autolinked `Link` nodes that swallowed
- * trailing or embedded CJK punctuation (e.g. `https://docs.example.com/intake。` or
+ * trailing or embedded CJK punctuation (e.g. `https://docs.example.org/intake。` or
  * `https://a.com、https://b.com！`) are cleanly split into `Link` + `Text` nodes.
  */
 export function repairMarkdownAstCjkLinks(ast: unknown): {
@@ -611,7 +611,7 @@ const KNOWN_INLINE_CODE_FILE_EXTS = new Set([
 /**
  * Checks whether an inline-code span containing spaces looks like a genuine local file path
  * (e.g. `04 - Wiki/concepts/Pathless Path.md` or `Pathless Path.md`) rather than a shell command,
- * code snippet, or YAML `key: value` token (`review_stance: unreviewed`).
+ * code snippet, or YAML `key: value` token (`vec_stance: unreviewed`).
  */
 export function isPlausibleSpaceInlineCodeFileToken(rawToken: string): boolean {
   const t = rawToken.trim();

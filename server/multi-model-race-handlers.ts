@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { initiatingAgent } from "../shared/sidebar-child-sessions";
 import {
   DEFAULT_RACE_CONFIG,
   buildRacePlanPreview,
@@ -91,6 +92,9 @@ export async function loadRaceConfig(paseoHome: string): Promise<RaceConfig> {
     if (typeof raw.showNewWorkspaceTrigger === "boolean") {
       out.showNewWorkspaceTrigger = raw.showNewWorkspaceTrigger;
     }
+    if (typeof raw.attachToParentByDefault === "boolean") {
+      out.attachToParentByDefault = raw.attachToParentByDefault;
+    }
   } catch {
     // defaults
   }
@@ -114,6 +118,9 @@ export async function saveRaceConfig(
   }
   if (typeof patch?.showNewWorkspaceTrigger === "boolean") {
     next.showNewWorkspaceTrigger = patch.showNewWorkspaceTrigger;
+  }
+  if (typeof patch?.attachToParentByDefault === "boolean") {
+    next.attachToParentByDefault = patch.attachToParentByDefault;
   }
   await atomicWriteJson(getConfigPath(paseoHome), next);
   return next;
@@ -144,6 +151,9 @@ export async function loadRacesLedger(paseoHome: string): Promise<RaceRecord[]> 
         createdBy: r.createdBy === "cli" || r.createdBy === "agent" ? r.createdBy : "ui",
         winnerWorkspaceId: typeof r.winnerWorkspaceId === "string" ? r.winnerWorkspaceId : null,
         archivedAt: typeof r.archivedAt === "string" ? r.archivedAt : null,
+        parentAgentId: typeof r.parentAgentId === "string" && r.parentAgentId ? r.parentAgentId : null,
+        parentWorkspaceId:
+          typeof r.parentWorkspaceId === "string" && r.parentWorkspaceId ? r.parentWorkspaceId : null,
         contenders: (r.contenders as Array<Record<string, unknown>>).map((c, idx) => ({
           slotId: String(c.slotId || `c${idx + 1}`),
           slotSlug: typeof c.slotSlug === "string" ? c.slotSlug : undefined,
@@ -440,6 +450,81 @@ async function enrichRaces(
   );
 }
 
+/**
+ * The session a race mounts under. An explicit agent id wins; a workspace id alone resolves to
+ * that workspace's earliest live root session (one that names no parent). Returns null when the
+ * launch is detached or nothing resolves.
+ */
+export async function resolveRaceParent(
+  paseoHome: string,
+  input: { parentAgentId?: string; parentWorkspaceId?: string; attachToParent?: boolean },
+  config: RaceConfig,
+): Promise<{ parentAgentId: string; parentWorkspaceId: string | null } | null> {
+  const attach = input.attachToParent ?? config.attachToParentByDefault;
+  if (!attach) return null;
+  const agentId = (input.parentAgentId || "").trim();
+  const wsId = (input.parentWorkspaceId || "").trim();
+  if (!agentId && !wsId) return null;
+  const records = await readAgentRecordsForParent(paseoHome);
+  if (agentId) {
+    const rec = records.find((r) => r.id === agentId);
+    return { parentAgentId: agentId, parentWorkspaceId: wsId || rec?.workspaceId || null };
+  }
+  // Same child rule as the sidebar (`initiatingAgent`): a native subagent, a colleague or an
+  // earlier race contender in the workspace is somebody's child, never the root to mount under.
+  const roots = records
+    .filter((r) => r.workspaceId === wsId && !r.archived && !initiatingAgent({ id: r.id, workspaceId: r.workspaceId, labels: r.labels }))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  return roots[0] ? { parentAgentId: roots[0].id, parentWorkspaceId: wsId } : null;
+}
+
+async function readAgentRecordsForParent(paseoHome: string): Promise<
+  Array<{ id: string; workspaceId: string | null; archived: boolean; labels: Record<string, string>; createdAt: string }>
+> {
+  const out: Array<{ id: string; workspaceId: string | null; archived: boolean; labels: Record<string, string>; createdAt: string }> = [];
+  const agentsRoot = path.join(paseoHome, "agents");
+  let subdirs: string[];
+  try {
+    subdirs = await fsp.readdir(agentsRoot);
+  } catch {
+    return out;
+  }
+  for (const subdir of subdirs) {
+    const fullSub = path.join(agentsRoot, subdir);
+    if (!(await isDirectory(fullSub))) continue;
+    let files: string[];
+    try {
+      files = (await fsp.readdir(fullSub)).filter((f) => f.endsWith(".json"));
+    } catch {
+      continue;
+    }
+    for (const f of files) {
+      try {
+        const rec = JSON.parse(await fsp.readFile(path.join(fullSub, f), "utf8")) as Record<string, unknown>;
+        const id = typeof rec.id === "string" ? rec.id : "";
+        if (!id || rec.internal === true) continue;
+        const rawLabels = (rec.labels && typeof rec.labels === "object" ? rec.labels : {}) as Record<string, unknown>;
+        const labels: Record<string, string> = {};
+        for (const [k, v] of Object.entries(rawLabels)) if (typeof v === "string") labels[k] = v;
+        // Older records carry the parent as a top-level field only.
+        if (!labels["paseo.parent-agent-id"] && typeof rec.parentAgentId === "string" && rec.parentAgentId.trim()) {
+          labels["paseo.parent-agent-id"] = rec.parentAgentId.trim();
+        }
+        out.push({
+          id,
+          workspaceId: typeof rec.workspaceId === "string" ? rec.workspaceId : null,
+          archived: Boolean(rec.archivedAt),
+          labels,
+          createdAt: typeof rec.createdAt === "string" ? rec.createdAt : "",
+        });
+      } catch {
+        // skip unreadable record
+      }
+    }
+  }
+  return out;
+}
+
 function buildRaceId(cwd: string, title: string, contenders: RaceContenderSpec[]): string {
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -548,6 +633,10 @@ export async function handleManageMultiModelRace(
       branchPrefix: (input.branchPrefix || "").trim() || config.defaultBranchPrefix,
       contenders,
     });
+    const raceParent = await resolveRaceParent(paseoHome, input, config);
+    preview.attachToParent = raceParent !== null;
+    preview.parentAgentId = raceParent?.parentAgentId ?? null;
+    preview.parentWorkspaceId = raceParent?.parentWorkspaceId ?? null;
 
     if (input.action === "dry_run") {
       return baseOutput({ ok: true, error: null, preview });
@@ -611,6 +700,14 @@ export async function handleManageMultiModelRace(
             "relation-kind": "race-contender",
           };
           if (preview.baseRef) labels["race-base"] = preview.baseRef;
+          // Mount under the launcher without the native `paseo.parent-agent-id` label: that label
+          // would count contenders as native subagents and wake the launcher's LLM on finish.
+          if (raceParent) {
+            labels["race-parent-agent-id"] = raceParent.parentAgentId;
+            if (raceParent.parentWorkspaceId) {
+              labels["race-parent-workspace-id"] = raceParent.parentWorkspaceId;
+            }
+          }
 
           const agentConfig: Record<string, unknown> = {
             provider: providerRef,
@@ -630,6 +727,9 @@ export async function handleManageMultiModelRace(
           )({
             title: slot.workspaceTitle,
             config: agentConfig,
+            // No `metadata: { "paseo-team-manager.enabled": false }` here: @getpaseo/protocol
+            // `CreateAgentRequestMessageSchema` has no metadata field and strips it silently, so
+            // sending it would only look like protection. Tracked as a T-195 open item.
             labels,
           });
           if (typeof createdAgent.send === "function") {
@@ -663,6 +763,8 @@ export async function handleManageMultiModelRace(
       createdBy: input.createdBy ?? "ui",
       winnerWorkspaceId: null,
       archivedAt: null,
+      parentAgentId: raceParent?.parentAgentId ?? null,
+      parentWorkspaceId: raceParent?.parentWorkspaceId ?? null,
       contenders: createdContenders,
     };
 

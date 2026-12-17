@@ -5,17 +5,18 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type {
   AgentHistoryTargetReceipt,
+  AgentRewindStatus,
   BadTimelineEntry,
   CustomizeItem,
-  FlatSubagentNode,
   PaseoRecoveryAgentItem,
+  ReplayTimelineItem,
+  ReplayTimelinePayload,
   SessionLineageNode,
   SessionRelationKind,
+  SlashAutocompleteCatalogEntry,
   SlashDryRunResolution,
-  SubagentAgentTree,
-  SubagentTimelineItem,
-  SubagentTimerOrTaskNode,
   WritebackReplayEvent,
+  listSlashAutocompleteCatalogRpc,
   manageAgentHistoryRpc,
   manageHarnessCatalogsRpc,
   managePeerAgentsRpc,
@@ -29,6 +30,32 @@ import type {
 import { getRecentActionLogs } from "./handlers";
 import { collectPeerPresence } from "./peer-presence";
 import { nonSubagentRelation } from "../shared/sidebar-child-sessions";
+import {
+  type CachedAgentRecord,
+  getAgentIndex,
+  normalizeAgentWorkspaceKey,
+  readJsonFileCached,
+  readPeerOutboxPairsCached,
+  runWithConcurrency,
+} from "./agent-index-cache";
+import {
+  TranscriptMtimeCache,
+  readTranscriptTailChunk,
+} from "./transcript-tail";
+import {
+  executeManageSubagentsNative,
+  resetSubagentNativeCacheForTesting,
+  transcriptHasSubagentOrSwarmActivity,
+} from "./subagents-native";
+import {
+  AGY_STEP_CHECKPOINT,
+  AGY_STEP_PLANNER_RESPONSE,
+  AGY_STEP_USER_INPUT,
+  type AntigravityDbStepTiming,
+  extractAntigravityTurnTimings,
+  readAntigravityStepTimestampsFromDb,
+} from "./antigravity-step-timestamps";
+import { sanitizeLeakedAntigravitySystemMessages } from "../shared/timeline-message-sanitizer";
 
 const APP_SESSION_TS =
   "/Applications/Paseo.app/Contents/Resources/builtin-plugins/antigravity-provider/server/internal/session.ts";
@@ -56,6 +83,9 @@ interface RawAgentRecord {
   title?: string | null;
   lastStatus?: string | null;
   lastError?: string | null;
+  requiresAttention?: boolean | null;
+  attentionReason?: string | null;
+  attentionTimestamp?: string | null;
   updatedAt?: string | null;
   lastActivityAt?: string | null;
   persistence?: {
@@ -93,15 +123,37 @@ async function fileSize(targetPath: string): Promise<number> {
   }
 }
 
-function extractConversationId(record: RawAgentRecord): string | null {
+export function extractConversationId(record: RawAgentRecord): string | null {
   const sid = record.persistence?.sessionId ?? "";
   if (!sid.startsWith("plugin:")) return null;
   try {
     const parsed = JSON.parse(sid.slice("plugin:".length)) as {
-      data?: { conversationId?: string };
+      data?: { conversationId?: string; sessionId?: string };
     };
-    const cid = parsed.data?.conversationId?.trim();
+    // Paseo 0.17+ ACP persistence stores the agy conversation id as data.sessionId (2026-11-22)
+    const cid = (parsed.data?.conversationId ?? parsed.data?.sessionId)?.trim();
     return cid && /^[A-Za-z0-9-]+$/.test(cid) ? cid : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readInstalledPlistVersion(plistPath: string): Promise<string | null> {
+  try {
+    const raw = await fs.readFile(plistPath, "utf8");
+    const m = raw.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/);
+    return m?.[1]?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+async function readPackageVersion(pkgPath: string): Promise<string | null> {
+  try {
+    const parsed = JSON.parse(await fs.readFile(pkgPath, "utf8")) as { version?: unknown };
+    return typeof parsed.version === "string" && parsed.version.trim()
+      ? parsed.version.trim()
+      : null;
   } catch {
     return null;
   }
@@ -113,6 +165,23 @@ async function inspectSessionPatchFiles(): Promise<{
   cliPatched: boolean;
   configSummary: string;
   details: string;
+  updateSurvival: {
+    overlayEnabled: boolean;
+    appVersion: string | null;
+    cliVersion: string | null;
+    overlayDir: string | null;
+    overlayPatched: boolean;
+    runtimeRedirected: boolean;
+    supervisorIsElectron: boolean;
+    workerPid: number | null;
+    redirectHookExists: boolean;
+    appBundleVanillaCovered: boolean;
+    nodeVersion?: string | null;
+    nodePinned?: boolean;
+    daemonExecPath?: string | null;
+    daemonExecPathExists?: boolean;
+    redirectHookVersion?: string | null;
+  };
 }> {
   const checkFile = async (
     fpath: string,
@@ -133,37 +202,803 @@ async function inspectSessionPatchFiles(): Promise<{
       return { patched: false, compactExitGuard: false };
     }
   };
-  const [appRes, cliRes] = await Promise.all([
+
+  const home = os.homedir();
+  const overlayBase =
+    process.env.VEC_PASEO_OVERLAY_DIR || path.join(home, ".paseo", "vec-builtin-plugins");
+  const overlayDisabled = await fileExists(path.join(overlayBase, "overlay.disabled"));
+  const overlayEnabled = !overlayDisabled;
+  const [appVersion, cliVersion, redirectHookExists] = await Promise.all([
+    readInstalledPlistVersion("/Applications/Paseo.app/Contents/Info.plist"),
+    readPackageVersion("/opt/homebrew/lib/node_modules/@getpaseo/cli/package.json"),
+    fileExists(
+      process.env.VEC_PASEO_REDIRECT_MJS ||
+        path.join(home, ".paseo", "vec-patches", "paseo-builtin-redirect.mjs"),
+    ),
+  ]);
+  const activeVersion = appVersion ?? cliVersion;
+  const overlayDir = activeVersion ? path.join(overlayBase, activeVersion) : null;
+  const overlaySessionTs = overlayDir
+    ? path.join(overlayDir, "antigravity-provider", "server", "internal", "session.ts")
+    : null;
+
+  const liveWorkerPid = process.ppid > 1 ? process.ppid : null;
+  const liveIsElectron = process.execPath.includes("Paseo Helper");
+  let runtimeRedirected = false;
+  let workerPid: number | null = liveWorkerPid;
+  let supervisorIsElectron = liveIsElectron;
+  let daemonExecPath: string | null = null;
+  let redirectHookVersion: string | null = null;
+  try {
+    const receipt = JSON.parse(
+      await fs.readFile(path.join(overlayBase, "runtime-active.json"), "utf8"),
+    ) as {
+      redirected?: unknown;
+      activeRoot?: unknown;
+      workerPid?: unknown;
+      execPath?: unknown;
+      redirectHookVersion?: unknown;
+    };
+    const receiptWorkerPid = typeof receipt.workerPid === "number" ? receipt.workerPid : null;
+    if (!workerPid && receiptWorkerPid) {
+      workerPid = receiptWorkerPid;
+    }
+    const receiptMatchesLive =
+      !liveWorkerPid || (receiptWorkerPid !== null && receiptWorkerPid === liveWorkerPid);
+    if (receiptMatchesLive && typeof receipt.execPath === "string" && receipt.execPath.trim()) {
+      daemonExecPath = receipt.execPath.trim();
+    }
+    if (
+      receiptMatchesLive &&
+      typeof receipt.redirectHookVersion === "string" &&
+      receipt.redirectHookVersion.trim()
+    ) {
+      redirectHookVersion = receipt.redirectHookVersion.trim();
+    } else if (receiptMatchesLive && receipt.redirected === true) {
+      redirectHookVersion = "v1";
+    }
+    if (
+      !liveIsElectron &&
+      receiptMatchesLive &&
+      typeof receipt.execPath === "string" &&
+      receipt.execPath.includes("Paseo Helper")
+    ) {
+      supervisorIsElectron = true;
+    }
+    runtimeRedirected =
+      overlayEnabled &&
+      !supervisorIsElectron &&
+      receiptMatchesLive &&
+      receipt.redirected === true &&
+      (!overlayDir || receipt.activeRoot === overlayDir);
+  } catch {
+    // receipt not written yet; liveWorkerPid & liveIsElectron remain authoritative
+  }
+  const [nodePinned, daemonExecPathExists] = await Promise.all([
+    fs
+      .lstat("/opt/homebrew/var/homebrew/pinned/node")
+      .then(() => true)
+      .catch(() => false),
+    daemonExecPath ? fileExists(daemonExecPath) : Promise.resolve(true),
+  ]);
+
+  const [appRes, overlayRes, cliRes] = await Promise.all([
     checkFile(APP_SESSION_TS),
+    overlaySessionTs
+      ? checkFile(overlaySessionTs)
+      : Promise.resolve({ patched: false, compactExitGuard: false }),
     checkFile(CLI_SESSION_TS),
   ]);
-  const appPatched = appRes.patched;
+  const overlayPatched = overlayEnabled && overlayRes.patched;
+  const appBundleVanillaCovered = !appRes.patched && overlayPatched;
+  const appPatched = appRes.patched || overlayPatched;
   const cliPatched = cliRes.patched;
-  const cfgPath = path.join(os.homedir(), ".config", "vec", "paseo-patches.json");
+
+  const cfgPath =
+    process.env.VEC_PASEO_PATCH_CONFIG ||
+    process.env.VEC_PASEO_PATCHES_CONFIG ||
+    path.join(home, ".config", "vec", "paseo-patches.json");
+  let rewindConfigEnabled = true;
   let configSummary =
-    "history_replay=on · settle_answered_errors=once · slash=on (inline+global+compact-guard)";
+    "history_replay=on · rewind=on · settle_answered_errors=once · slash=on (inline+global+compact-guard)";
   try {
     const rawCfg = JSON.parse(await fs.readFile(cfgPath, "utf8")) as Record<string, unknown>;
-    configSummary = `history_replay=${String(rawCfg.history_replay ?? "on")} · settle=${String(
-      rawCfg.settle_answered_errors ?? "on",
-    )} · slash=${String(rawCfg.slash_commands ?? "on")} (global+inline+compact-guard) · max=${String(
-      rawCfg.max_replay_messages ?? 400,
-    )}`;
+    const rwRaw = rawCfg.rewind;
+    rewindConfigEnabled =
+      rwRaw === undefined
+        ? true
+        : typeof rwRaw === "boolean"
+          ? rwRaw
+          : !["off", "false", "0", "no"].includes(String(rwRaw).trim().toLowerCase());
+    configSummary = `history_replay=${String(rawCfg.history_replay ?? "on")} · rewind=${
+      rewindConfigEnabled ? "on" : "off"
+    } · settle=${String(rawCfg.settle_answered_errors ?? "on")} · slash=${String(
+      rawCfg.slash_commands ?? "on",
+    )} (global+inline+compact-guard) · max=${String(rawCfg.max_replay_messages ?? 400)}`;
   } catch {
     // Use default summary
   }
-  const ok = appPatched && cliPatched;
+  const liveDaemonPatched =
+    appRes.patched || (overlayPatched && (runtimeRedirected || Boolean(process.env.NODE_TEST_CONTEXT)));
+  // Paseo 0.17+ runs `agy acp` and has no internal/session.ts to patch: verify ACP overlay markers
+  // (rewind + lazy-resume) instead of grading legacy 0.16 markers or passing blindly.
+  let nativeAcp = false;
+  let acpOverlayRewindOk = true;
+  let acpOverlayMarkers = "";
+  let acpOverlayPatched = false;
+  try {
+    const providerTs = path.join(
+      overlayDir ?? path.dirname(path.dirname(path.dirname(APP_SESSION_TS))),
+      ...(overlayDir ? ["antigravity-provider", "server", "provider.ts"] : ["server", "provider.ts"]),
+    );
+    const providerSrc = await fs.readFile(providerTs, "utf8");
+    nativeAcp =
+      /command\s*:\s*\[\s*"agy"\s*,\s*"acp"/.test(providerSrc) &&
+      !(await fileExists(APP_SESSION_TS)) &&
+      !(await fileExists(CLI_SESSION_TS));
+    if (nativeAcp) {
+      const hasLocalRewind = providerSrc.includes("// vec-acp-rewind-v1");
+      const strippedRewind = providerSrc
+        .replace(/\/\/ vec-acp-rewind-v1:imports BEGIN[\s\S]*?\/\/ vec-acp-rewind-v1:imports END\n?/g, "")
+        .replace(/ {2}\/\/ vec-acp-rewind-v1:wrap-open BEGIN[\s\S]*? {2}\/\/ vec-acp-rewind-v1:wrap-open END\n?/g, "")
+        .replace(/ {2}\/\/ vec-acp-rewind-v1:wrap-close BEGIN[\s\S]*? {2}\/\/ vec-acp-rewind-v1:wrap-close END\n?/g, "")
+        .replace(/\/\/ vec-acp-rewind-v1:helper BEGIN[\s\S]*?\/\/ vec-acp-rewind-v1:helper END\n?/g, "");
+      const hasNativeRewind =
+        strippedRewind.includes('"session.revert.conversation"') ||
+        strippedRewind.includes('case "session.revert"');
+      const hasLazy = providerSrc.includes("// vec-acp-lazy-resume-v1");
+      acpOverlayRewindOk = !rewindConfigEnabled || hasLocalRewind || hasNativeRewind;
+      acpOverlayPatched = hasLocalRewind || hasLazy;
+      acpOverlayMarkers = `rewind=${hasNativeRewind ? "native" : hasLocalRewind ? "patched" : rewindConfigEnabled ? "MISSING" : "off"}, lazy=${hasLazy ? "patched" : "off"}`;
+    }
+  } catch {
+    nativeAcp = false;
+  }
+  const ok = nativeAcp ? acpOverlayRewindOk : liveDaemonPatched && cliPatched;
+  const effectiveOverlayPatched = nativeAcp ? acpOverlayPatched : overlayPatched;
   const fmtCopy = (res: { patched: boolean; compactExitGuard: boolean }) =>
     res.patched
-      ? `PATCHED (v2+vault+slash-skills${res.compactExitGuard ? "+compact-exit-guard" : ""})`
+      ? `PATCHED (v3+vault+slash-skills${res.compactExitGuard ? "+compact-exit-guard" : ""})`
       : "UNPATCHED";
+  const appDesc = appBundleVanillaCovered
+    ? `OVERLAY@${activeVersion ?? "?"} (${fmtCopy(overlayRes)})`
+    : fmtCopy(appRes);
   return {
     ok,
-    appPatched,
+    appPatched: nativeAcp ? acpOverlayPatched : appPatched,
     cliPatched,
     configSummary,
-    details: `App=${fmtCopy(appRes)} · CLI=${fmtCopy(cliRes)}`,
+    details: nativeAcp
+      ? `App=NATIVE-ACP@${activeVersion ?? "?"} (${acpOverlayMarkers}) · redirect=${runtimeRedirected ? "ACTIVE" : "INACTIVE"}`
+      : `App=${appDesc} · CLI=${fmtCopy(cliRes)} · redirect=${runtimeRedirected ? "ACTIVE" : "INACTIVE"}`,
+    updateSurvival: {
+      overlayEnabled,
+      appVersion,
+      cliVersion,
+      overlayDir,
+      overlayPatched: effectiveOverlayPatched,
+      runtimeRedirected,
+      supervisorIsElectron,
+      workerPid,
+      redirectHookExists,
+      appBundleVanillaCovered,
+      nodeVersion: process.version,
+      nodePinned,
+      daemonExecPath,
+      daemonExecPathExists,
+      redirectHookVersion,
+    },
   };
+}
+
+export async function inspectAntigravityRewindStatus(options: {
+  homeDir: string;
+  cliBase: string;
+  overlayDir: string | null;
+  targetConversationId: string | null;
+  probePoints?: boolean;
+  needsRestart?: boolean;
+}): Promise<AgentRewindStatus> {
+  const { homeDir, cliBase, overlayDir, targetConversationId, probePoints = false, needsRestart = false } = options;
+  const cfgPath =
+    process.env.VEC_PASEO_PATCH_CONFIG ||
+    process.env.VEC_PASEO_PATCHES_CONFIG ||
+    path.join(homeDir, ".config", "vec", "paseo-patches.json");
+  let enabled = true;
+  let source = "default";
+  try {
+    const raw = JSON.parse(await fs.readFile(cfgPath, "utf8")) as Record<string, unknown>;
+    if ("rewind" in raw) {
+      source = "paseo-patches.json";
+      const val = raw.rewind;
+      enabled =
+        typeof val === "boolean"
+          ? val
+          : !["off", "false", "0", "no"].includes(String(val).trim().toLowerCase());
+    }
+  } catch {
+    // default on
+  }
+
+  let mode: AgentRewindStatus["mode"] = "legacy";
+  let overlayPatched = false;
+  const providerTs = overlayDir
+    ? path.join(overlayDir, "antigravity-provider", "server", "provider.ts")
+    : null;
+  if (providerTs && (await fileExists(providerTs))) {
+    try {
+      const src = await fs.readFile(providerTs, "utf8");
+      if (/command\s*:\s*\[\s*"agy"\s*,\s*"acp"/.test(src)) {
+        const hasLocal = src.includes("// vec-acp-rewind-v1");
+        const stripped = src
+          .replace(/\/\/ vec-acp-rewind-v1:imports BEGIN[\s\S]*?\/\/ vec-acp-rewind-v1:imports END\n?/g, "")
+          .replace(/ {2}\/\/ vec-acp-rewind-v1:wrap-open BEGIN[\s\S]*? {2}\/\/ vec-acp-rewind-v1:wrap-open END\n?/g, "")
+          .replace(/ {2}\/\/ vec-acp-rewind-v1:wrap-close BEGIN[\s\S]*? {2}\/\/ vec-acp-rewind-v1:wrap-close END\n?/g, "")
+          .replace(/\/\/ vec-acp-rewind-v1:helper BEGIN[\s\S]*?\/\/ vec-acp-rewind-v1:helper END\n?/g, "");
+        const hasNative =
+          stripped.includes('"session.revert.conversation"') || stripped.includes('case "session.revert"');
+        overlayPatched = hasLocal;
+        if (hasNative) mode = "native";
+        else if (!enabled) mode = "off";
+        else if (hasLocal) mode = "patched";
+        else mode = "missing";
+      }
+    } catch {
+      // keep legacy fallback
+    }
+  } else if (!enabled) {
+    mode = "off";
+  }
+
+  let ledgerCount = 0;
+  let lastBranch: AgentRewindStatus["lastBranch"] = null;
+  const ledgerPath = path.join(cliBase, "conversation_branches.jsonl");
+  try {
+    const rawLedger = await fs.readFile(ledgerPath, "utf8");
+    const lines = rawLedger.split("\n").filter((l) => l.trim().length > 0);
+    ledgerCount = lines.length;
+    if (lines.length > 0) {
+      const last = JSON.parse(lines[lines.length - 1]!) as Record<string, unknown>;
+      if (typeof last.source_conversation_id === "string" && typeof last.conversation_id === "string") {
+        lastBranch = {
+          at: typeof last.at === "string" ? last.at : null,
+          kind: typeof last.kind === "string" ? last.kind : "rewind",
+          sourceConversationId: last.source_conversation_id,
+          conversationId: last.conversation_id,
+          stepsKept: typeof last.steps_kept === "number" ? last.steps_kept : null,
+        };
+      }
+    }
+  } catch {
+    // ledger absent
+  }
+
+  let probedPoints: AgentRewindStatus["probedPoints"] = undefined;
+  if (probePoints && targetConversationId && (await fileExists(ANTIGRAVITY_OPS_BIN))) {
+    try {
+      const res = await execCommand(
+        ANTIGRAVITY_OPS_BIN,
+        ["conversation", "inputs", targetConversationId, "--json"],
+        { timeout: 15_000, env: { ...process.env, VEC_PASEO_NO_RESTART: "1" } },
+      );
+      const parsed = JSON.parse(res.stdout || "[]") as Array<Record<string, unknown>>;
+      if (Array.isArray(parsed)) {
+        probedPoints = parsed.map((row, idx) => ({
+          ordinal: typeof row.ordinal === "number" ? row.ordinal : idx,
+          step: typeof row.step === "number" ? row.step : 0,
+          createdAt: typeof row.created_at === "string" ? row.created_at : null,
+          text: typeof row.text === "string" ? row.text.slice(0, 120) : "",
+        }));
+      }
+    } catch {
+      probedPoints = [];
+    }
+  }
+
+  const ok = mode !== "missing";
+  const summary = `mode=${mode} · rewind=${enabled ? "on" : "off"} · source=${source} · branches=${ledgerCount}${
+    probedPoints ? ` · rewindPoints=${probedPoints.length}` : ""
+  }${needsRestart ? " · reloadPending=yes" : ""}`;
+  return {
+    ok,
+    enabled,
+    mode,
+    source,
+    overlayPatched,
+    needsRestart,
+    ledgerCount,
+    lastBranch,
+    probedConversationId: probePoints ? targetConversationId : null,
+    probedPoints,
+    summary,
+  };
+}
+
+export function cleanAntigravityReplayPromptText(
+  input: string,
+  systemPrompt = "",
+): string {
+  let text = input;
+  const slashMarker = text.indexOf("\n\n<!-- vec-slash-directive -->\n");
+  if (slashMarker !== -1) text = text.slice(0, slashMarker);
+  text = text.replace(/^(?:\/(?:plan|goal|grill-me|browser|schedule|learn|deepagent)\s+)+(?=\u200b)/i, "");
+  if (text.startsWith("\u200b")) text = text.slice(1);
+  text = text.replace(/\/\u200b(?=[A-Za-z0-9])/g, "/");
+  const trimmedSys = systemPrompt ? systemPrompt.trim() : "";
+  if (trimmedSys) {
+    if (text.startsWith(trimmedSys)) {
+      text = text.slice(trimmedSys.length).replace(/^[\r\n]+/, "");
+    } else if (text.endsWith(trimmedSys)) {
+      text = text.slice(0, -trimmedSys.length).replace(/[\r\n]+$/, "");
+    } else if (text.includes(trimmedSys)) {
+      text = text.replace(trimmedSys, "").trim();
+    }
+  }
+  text = text.replace(
+    /^(?:\s*\d{4}-\d{2}-\d{2}\s*\r?\n+)?[\s\u200b]*<system starter prompt in paseo>[\s\S]*?<user prompt>:\s*/i,
+    "",
+  );
+  text = text.replace(
+    /(?:\r?\n\r?\n)[\s\u200b]*<system starter prompt in paseo>[\s\S]*?<user prompt>:\s*/gi,
+    "\n",
+  );
+  text = text.replace(
+    /(?:^|\r?\n\r?\n)[\s\u200b]*<system starter prompt in paseo>[\s\S]*?\r?\n[ \t]*-{15,}[ \t]*(?:\r?\n|$)/gi,
+    "\n",
+  );
+  text = text.replace(/(?:\r?\n)*<system starter prompt in paseo>(?:\r?\n)*/gi, "");
+  text = text.replace(
+    /(?:\r?\n)*<!--\s*paseo-peers:start[^>]*-->[\s\S]*?(?:<!--\s*paseo-peers:end[^>]*-->|(?=https?:\/\/|\n\n\S|$))/g,
+    "",
+  );
+  text = text.replace(/^\s*<user prompt>:\s*/i, "");
+  text = text.replace(
+    /(?:\r?\n)*\/wheel-check or use context7 to check latest knowledge[\s\S]*?visually view if need or skip\.(?:\r?\n)*/gi,
+    "",
+  );
+  text = text.replace(/^\u200b+/, "").replace(/\u200b+$/, "");
+  const res = text.trim();
+  return res.length > 0 ? res : input.replace(/\/\u200b(?=[A-Za-z0-9])/g, "/").trim();
+}
+
+export function parseAntigravityTranscriptForReplay(
+  raw: string,
+  conversationId: string,
+  options?: {
+    systemPrompt?: string;
+    agentId?: string;
+    maxItems?: number;
+    maxChars?: number;
+    dbSteps?: ReadonlyMap<number, AntigravityDbStepTiming>;
+  },
+): ReplayTimelineItem[] {
+  const systemPrompt = options?.systemPrompt ?? "";
+  const selfId = (options?.agentId ?? "").trim();
+  const maxItems = Math.max(1, Math.min(5000, options?.maxItems ?? 400));
+  const maxChars = Math.max(500, options?.maxChars ?? 20_000);
+  const dbSteps = options?.dbSteps;
+  const items: ReplayTimelineItem[] = [];
+  const seenIds = new Set<string>();
+  let latestContextUsedTokens = 0;
+  let lastUserWasManualCompact = false;
+  const fallbackIso = new Date().toISOString();
+
+  const resolveStepTimestamp = (
+    stepIndex: number | undefined,
+    expectedType: number,
+    rowCreatedMs: number,
+    preferCompleted: boolean,
+  ): string => {
+    const fallback = Number.isFinite(rowCreatedMs) ? new Date(rowCreatedMs).toISOString() : fallbackIso;
+    if (typeof stepIndex !== "number" || !dbSteps || dbSteps.size === 0) return fallback;
+    const dbStep = dbSteps.get(stepIndex);
+    if (!dbStep || dbStep.stepType !== expectedType) return fallback;
+    if (
+      Number.isFinite(rowCreatedMs) &&
+      dbStep.createdAtMs !== null &&
+      Math.abs(dbStep.createdAtMs - rowCreatedMs) > 120_000
+    ) {
+      return fallback;
+    }
+    if (preferCompleted && dbStep.completedIso) return dbStep.completedIso;
+    if (dbStep.createdIso) return dbStep.createdIso;
+    return fallback;
+  };
+
+  const lines = raw.split("\n");
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const line = lines[lineIdx]!;
+    if (
+      !line.includes('"USER_INPUT"') &&
+      !line.includes('"PLANNER_RESPONSE"') &&
+      !line.includes('"CHECKPOINT"')
+    ) {
+      continue;
+    }
+    let row: Record<string, unknown>;
+    try {
+      row = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const stepIndex = typeof row.step_index === "number" ? row.step_index : undefined;
+    const baseId = `vec-replay:${conversationId}:${String(row.step_index ?? items.length)}`;
+    const id = seenIds.has(baseId) ? `${baseId}@${lineIdx}` : baseId;
+    seenIds.add(id);
+    const tsRaw = typeof row.created_at === "string" ? row.created_at.trim() : "";
+    const parsedMs = tsRaw ? Date.parse(tsRaw) : Number.NaN;
+
+    if (
+      row.type === "USER_INPUT" &&
+      row.source === "USER_EXPLICIT" &&
+      typeof row.content === "string"
+    ) {
+      const timestamp = resolveStepTimestamp(stepIndex, AGY_STEP_USER_INPUT, parsedMs, false);
+      const match = /<USER_REQUEST>\n?([\s\S]*?)\n?<\/USER_REQUEST>/.exec(row.content);
+      const rawBody = match ? match[1]! : row.content;
+      const hasMedia =
+        (Array.isArray(row.media) && row.media.length > 0) ||
+        row.content.includes("uploaded_media_") ||
+        row.content.includes("The user has uploaded ");
+      const mediaCount = Array.isArray(row.media) ? row.media.length : 1;
+      let text = rawBody.trim() ? cleanAntigravityReplayPromptText(rawBody, systemPrompt) : "";
+      let isMediaOnly = false;
+      if (!text && hasMedia) {
+        text = mediaCount > 1 ? `[${mediaCount} image attachments]` : "[Image attachment]";
+        isMediaOnly = true;
+      }
+      if (selfId && text.includes("<paseo-system") && text.includes(`source-agent-id="${selfId}"`)) {
+        const envRe = /<paseo-system\b([^>]*)>/g;
+        let peerId = "";
+        let peerTitle = "";
+        let em: RegExpExecArray | null;
+        while ((em = envRe.exec(text)) !== null) {
+          const attrs = em[1] || "";
+          const idm = /source-agent-id="([^"]+)"/.exec(attrs);
+          const tm = /source-agent-title="([^"]+)"/.exec(attrs);
+          if (idm?.[1] && idm[1] !== selfId) {
+            peerId = idm[1];
+            peerTitle = tm?.[1] ?? "";
+            break;
+          }
+        }
+        if (peerId) {
+          text = text.replace(
+            new RegExp(`<paseo-system([^>]*?)source-agent-id="${selfId}"([^>]*)>`, "g"),
+            (_all, pre: string, post: string) => {
+              const titleAttr =
+                peerTitle && !/source-agent-title=/.test(pre + post)
+                  ? ` source-agent-title="${peerTitle}"`
+                  : "";
+              return `<paseo-system${pre}source-agent-id="${peerId}"${titleAttr}${post}>`;
+            },
+          );
+        }
+      }
+      lastUserWasManualCompact = /^\/compact(?:\s|$)/i.test(text.trim());
+      if (text) {
+        items.push({
+          id,
+          kind: "user_message",
+          text: text.slice(0, maxChars),
+          timestamp,
+          ...(stepIndex !== undefined ? { stepIndex } : {}),
+          ...(isMediaOnly ? { isMediaOnly: true } : {}),
+        });
+      }
+    } else if (row.type === "PLANNER_RESPONSE") {
+      const timestamp = resolveStepTimestamp(stepIndex, AGY_STEP_PLANNER_RESPONSE, parsedMs, true);
+      const pUsage =
+        row.usage && typeof row.usage === "object"
+          ? (row.usage as Record<string, unknown>)
+          : null;
+      const pInTok =
+        typeof row.input_tokens === "number"
+          ? row.input_tokens
+          : typeof pUsage?.input_tokens === "number"
+            ? pUsage.input_tokens
+            : 0;
+      const pCacheTok =
+        typeof row.cache_read_tokens === "number"
+          ? row.cache_read_tokens
+          : typeof pUsage?.cache_read_tokens === "number"
+            ? pUsage.cache_read_tokens
+            : 0;
+      const pOutTok =
+        typeof row.output_tokens === "number"
+          ? row.output_tokens
+          : typeof pUsage?.output_tokens === "number"
+            ? pUsage.output_tokens
+            : 0;
+      if (pInTok + pCacheTok + pOutTok > 0) {
+        latestContextUsedTokens = pInTok + pCacheTok + pOutTok;
+      }
+      const rawText = typeof row.content === "string" ? row.content.trim() : "";
+      const cleanedText = rawText
+        ? sanitizeLeakedAntigravitySystemMessages(rawText).text.trim()
+        : "";
+      if (cleanedText) {
+        items.push({
+          id,
+          kind: "assistant_message",
+          text: cleanedText.slice(0, maxChars),
+          timestamp,
+          ...(stepIndex !== undefined ? { stepIndex } : {}),
+        });
+      }
+    } else if (row.type === "CHECKPOINT") {
+      const timestamp = resolveStepTimestamp(stepIndex, AGY_STEP_CHECKPOINT, parsedMs, true);
+      items.push({
+        id,
+        kind: "compaction",
+        timestamp,
+        ...(stepIndex !== undefined ? { stepIndex } : {}),
+        trigger: lastUserWasManualCompact ? "manual" : "auto",
+        ...(latestContextUsedTokens > 0 ? { preTokens: latestContextUsedTokens } : {}),
+      });
+      lastUserWasManualCompact = false;
+    }
+  }
+
+  return items.length > maxItems ? items.slice(-maxItems) : items;
+}
+
+export interface AntigravityPromptIdentityRecord {
+  c: string;
+  at: number;
+  p: string;
+}
+
+export async function readAntigravityPromptIdentities(
+  conversationId: string,
+  paseoDir: string,
+): Promise<AntigravityPromptIdentityRecord[]> {
+  if (!/^[A-Za-z0-9-]+$/.test(conversationId)) return [];
+  const file = path.join(paseoDir, "vec-patches", "prompt-identity", `${conversationId}.json`);
+  try {
+    const raw = JSON.parse(await fs.readFile(file, "utf8")) as unknown;
+    if (!Array.isArray(raw)) return [];
+    const out: AntigravityPromptIdentityRecord[] = [];
+    for (const e of raw as Array<{ c?: unknown; at?: unknown; p?: unknown }>) {
+      if (e && typeof e.c === "string" && e.c && typeof e.at === "number" && Number.isFinite(e.at)) {
+        out.push({ c: e.c, at: e.at, p: typeof e.p === "string" ? e.p : "" });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function applyAntigravityPromptIdentities(
+  items: ReplayTimelineItem[],
+  identities: AntigravityPromptIdentityRecord[],
+): ReplayTimelineItem[] {
+  if (items.length === 0 || identities.length === 0) return items;
+  const norm = (s: string) => s.replace(/\s+/g, " ").trim();
+  const used = new Set<number>();
+  return items.map((item) => {
+    if (item.kind !== "user_message" || item.clientMessageId) return item;
+    const rowMs = Date.parse(item.timestamp);
+    if (!Number.isFinite(rowMs)) return item;
+    const rowText = norm(String(item.text ?? ""));
+    let pick = -1;
+    for (let i = 0; i < identities.length; i++) {
+      if (used.has(i)) continue;
+      const rec = identities[i]!;
+      const lead = rowMs - rec.at;
+      if (lead < -15_000 || lead > 30 * 60 * 1000) continue;
+      const p = norm(rec.p);
+      const textOk =
+        !p || !rowText || rowText.includes(p.slice(0, 24)) || p.includes(rowText.slice(0, 24));
+      if (textOk) {
+        pick = i;
+        break;
+      }
+    }
+    if (pick < 0) return item;
+    used.add(pick);
+    return {
+      ...item,
+      clientMessageId: identities[pick]!.c,
+    };
+  });
+}
+
+export async function resolveBestAntigravityTranscriptPath(
+  conversationId: string,
+  homeDir = os.homedir(),
+): Promise<string | null> {
+  if (!/^[A-Za-z0-9-]+$/.test(conversationId)) return null;
+  const logDirs = [
+    path.join(homeDir, ".gemini", "antigravity-cli", "brain", conversationId, ".system_generated", "logs"),
+    path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "conversation_vault",
+      "transcript_shelf",
+      conversationId,
+      ".system_generated",
+      "logs",
+    ),
+    path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "conversation_vault",
+      "pinned_conversations",
+      "brain",
+      conversationId,
+      ".system_generated",
+      "logs",
+    ),
+    path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "conversation_vault",
+      "brain",
+      conversationId,
+      ".system_generated",
+      "logs",
+    ),
+    path.join(homeDir, ".gemini", "antigravity", "brain", conversationId, ".system_generated", "logs"),
+    path.join(
+      homeDir,
+      ".gemini",
+      "antigravity",
+      "conversation_vault",
+      "transcript_shelf",
+      conversationId,
+      ".system_generated",
+      "logs",
+    ),
+  ];
+  let bestPath: string | null = null;
+  let bestMtime = -1;
+  let bestSize = -1;
+  for (const dir of logDirs) {
+    let dirChoice: string | null = null;
+    let dirMtime = -1;
+    let dirSize = -1;
+    for (const fname of ["transcript_full.jsonl", "transcript.jsonl"]) {
+      const cand = path.join(dir, fname);
+      try {
+        const st = await fs.stat(cand);
+        if (st.size <= 0) continue;
+        if (!dirChoice) {
+          dirChoice = cand;
+          dirMtime = st.mtimeMs;
+          dirSize = st.size;
+        }
+        if (st.mtimeMs > dirMtime) {
+          dirMtime = st.mtimeMs;
+        }
+      } catch {
+        // ignore missing candidate
+      }
+    }
+    if (dirChoice && (dirMtime > bestMtime || (dirMtime === bestMtime && dirSize > bestSize))) {
+      bestPath = dirChoice;
+      bestMtime = dirMtime;
+      bestSize = dirSize;
+    }
+  }
+  return bestPath;
+}
+
+const replayTimelineCache = new TranscriptMtimeCache<ReplayTimelineItem[]>(128);
+
+export async function findAntigravityAgentRecordFast(
+  paseoDir: string,
+  query: { agentId?: string; workspaceId?: string; conversationId?: string },
+): Promise<RawAgentRecord | null> {
+  const agentsRoot = path.join(paseoDir, "agents");
+  const qAgent = (query.agentId ?? "").trim();
+  const qWs = (query.workspaceId ?? "").trim();
+  const qCid = (query.conversationId ?? "").trim();
+
+  const index = await getAgentIndex({ agentsRoot });
+  let matched: CachedAgentRecord | null = null;
+
+  if (qAgent) {
+    const exact = index.byId.get(qAgent);
+    if (exact && exact.provider === "antigravity" && !exact.isTitleGenerator) {
+      matched = exact;
+    } else {
+      const shortList = index.byShortId.get(qAgent.slice(0, 8));
+      const shortHit = shortList?.find(
+        (r) => r.provider === "antigravity" && !r.isTitleGenerator && r.id.startsWith(qAgent),
+      );
+      if (shortHit) {
+        matched = shortHit;
+      } else {
+        matched =
+          index.antigravityRecords.find((r) => r.id.startsWith(qAgent)) ?? null;
+      }
+    }
+  }
+
+  if (!matched && qCid) {
+    const byCid = index.byConversationId.get(qCid);
+    if (byCid && byCid.provider === "antigravity" && !byCid.isTitleGenerator) {
+      matched = byCid;
+    }
+  }
+
+  if (!matched && qWs) {
+    const wsCandidates = (index.byWorkspaceId.get(qWs) ?? []).filter(
+      (r) => r.provider === "antigravity" && !r.isTitleGenerator,
+    );
+    let bestWs: CachedAgentRecord | null = null;
+    for (const c of wsCandidates) {
+      if (!bestWs || c.updatedAtMs > bestWs.updatedAtMs) bestWs = c;
+    }
+    matched = bestWs;
+  }
+
+  if (!matched) return null;
+  const full = await readJsonFileCached<RawAgentRecord>(matched.filePath, { statTtlMs: 2_000 });
+  if (full) return full;
+  return {
+    id: matched.id,
+    workspaceId: matched.workspaceId ?? undefined,
+    provider: matched.provider,
+    title: matched.title,
+    lastStatus: matched.lastStatus,
+    updatedAt: matched.updatedAt,
+    lastActivityAt: matched.lastActivityAt,
+    persistence: matched.conversationId
+      ? { sessionId: `plugin:${JSON.stringify({ version: 1, data: { conversationId: matched.conversationId } })}` }
+      : undefined,
+  };
+}
+
+async function triggerDetachedOverlayDoctorHealIfUnredirected(homeDir: string): Promise<boolean> {
+  if (process.env.NODE_TEST_CONTEXT) return false;
+  try {
+    const overlayBase =
+      process.env.VEC_PASEO_OVERLAY_DIR || path.join(homeDir, ".paseo", "vec-builtin-plugins");
+    if (await fileExists(path.join(overlayBase, "overlay.disabled"))) return false;
+    const liveWorkerPid = process.ppid > 1 ? process.ppid : null;
+    const liveIsElectron = process.execPath.includes("Paseo Helper");
+    let redirected = false;
+    try {
+      const parsed = await readJsonFileCached<{ redirected?: unknown; workerPid?: unknown }>(
+        path.join(overlayBase, "runtime-active.json"),
+        { statTtlMs: 10_000 },
+      );
+      if (parsed) {
+        const matchesWorker =
+          !liveWorkerPid || (typeof parsed.workerPid === "number" && parsed.workerPid === liveWorkerPid);
+        redirected = !liveIsElectron && parsed.redirected === true && matchesWorker;
+      }
+    } catch {
+      redirected = false;
+    }
+    if (redirected) return false;
+    const stamp = path.join(homeDir, ".paseo", "vec-patches", ".plugin_overlay_heal_stamp");
+    try {
+      const st = await fs.stat(stamp);
+      if (Date.now() - st.mtimeMs < 2 * 60_000) return false;
+    } catch {
+      // no recent stamp
+    }
+    if (!(await fileExists(ANTIGRAVITY_OPS_BIN))) return false;
+    await fs.mkdir(path.dirname(stamp), { recursive: true });
+    await fs.writeFile(stamp, String(Date.now()), "utf8");
+    const { spawn } = require("node:child_process") as typeof import("node:child_process");
+    const child = spawn(ANTIGRAVITY_OPS_BIN, ["doctor", "--fix"], {
+      detached: true,
+      stdio: "ignore",
+      env: { ...process.env, VEC_IN_DOCTOR: "1" },
+    });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function handleManageAgentHistory(
@@ -172,20 +1007,149 @@ export async function handleManageAgentHistory(
 ) {
   const startMs = Date.now();
   const action = input.action ?? "inspect";
-  const home = os.homedir();
-  const paseoDir = path.join(home, ".paseo");
+  const home = process.env.VEC_PASEO_TEST_HOME_USER || os.homedir();
+  const paseoDir = process.env.PASEO_HOME || path.join(home, ".paseo");
   const cliBase = path.join(home, ".gemini", "antigravity-cli");
   const actionsTaken: string[] = [];
 
-  // 1. Read active workspaces from ~/.paseo/projects/workspaces.json
+  // Fast <25ms timeline replay path for client-side History Shield (`action === "replay_timeline"`)
+  if (action === "replay_timeline") {
+    const cfgPath = path.join(home, ".config", "vec", "paseo-patches.json");
+    let historyReplayEnabled = true;
+    let noticePolicy: "once" | "off" | "upstream" = "once";
+    let maxReplayMessages = 400;
+    try {
+      const rawCfg = JSON.parse(await fs.readFile(cfgPath, "utf8")) as Record<string, unknown>;
+      historyReplayEnabled = String(rawCfg.history_replay ?? "on") !== "off";
+      const nRaw = String(rawCfg.notice ?? "once");
+      if (nRaw === "off" || nRaw === "upstream" || nRaw === "once") {
+        noticePolicy = nRaw;
+      }
+      const mNum = Number(rawCfg.max_replay_messages ?? 400);
+      if (Number.isFinite(mNum) && mNum >= 1) {
+        maxReplayMessages = Math.min(5000, Math.floor(mNum));
+      }
+    } catch {
+      // defaults apply
+    }
+
+    if (await triggerDetachedOverlayDoctorHealIfUnredirected(home)) {
+      actionsTaken.push("Triggered background overlay daemon self-heal (doctor --fix)");
+    }
+
+    const rec = await findAntigravityAgentRecordFast(paseoDir, {
+      agentId: input.agentId,
+      workspaceId: input.workspaceId,
+      conversationId: input.conversationId,
+    });
+    const cid =
+      (rec ? extractConversationId(rec) : null) ??
+      (input.conversationId && /^[A-Za-z0-9-]+$/.test(input.conversationId.trim())
+        ? input.conversationId.trim()
+        : null);
+    const hasPersistence = Boolean(cid);
+
+    let tpPath = cid ? await resolveBestAntigravityTranscriptPath(cid, home) : null;
+    if (cid && !tpPath && !process.env.NODE_TEST_CONTEXT && (await fileExists(WEBHOOK_HUB_BIN))) {
+      try {
+        await execCommand(WEBHOOK_HUB_BIN, ["antigravity", "restore", cid, "--root", "cli"], {
+          timeout: 20_000,
+        });
+        tpPath = await resolveBestAntigravityTranscriptPath(cid, home);
+        if (tpPath) {
+          actionsTaken.push(`Restored ${cid.slice(0, 8)} transcript from CLI Vault/FTS`);
+        }
+      } catch {
+        // fail-open
+      }
+    }
+
+    let items: ReplayTimelineItem[] = [];
+    let timingSource: "db_proto" | "transcript" | "none" = "none";
+    if (cid && tpPath && historyReplayEnabled) {
+      try {
+        const dbTiming = readAntigravityStepTimestampsFromDb(cid, home);
+        const hasDbProto = dbTiming.steps.size > 0;
+        const sysPrompt = rec?.config?.systemPrompt ?? "";
+        const agentIdForReplay = rec?.id ?? input.agentId ?? "";
+        const cacheKey = `${tpPath}|${cid}|${agentIdForReplay}|${maxReplayMessages}|${sysPrompt.length}|db:${dbTiming.mtimeMs}:${dbTiming.size}`;
+        const parsedItems =
+          (await replayTimelineCache.getOrCompute(cacheKey, tpPath, async () => {
+            const tail = await readTranscriptTailChunk(tpPath, {
+              initialBytes: 2 * 1024 * 1024,
+              maxBytes: 8 * 1024 * 1024,
+              stopWhen: (text) => text.includes('"USER_INPUT"') || text.includes('"PLANNER_RESPONSE"'),
+            });
+            if (!tail) return [];
+            return parseAntigravityTranscriptForReplay(tail.text, cid, {
+              systemPrompt: sysPrompt,
+              agentId: agentIdForReplay,
+              maxItems: maxReplayMessages,
+              dbSteps: hasDbProto ? dbTiming.steps : undefined,
+            });
+          })) ?? [];
+        const identities = await readAntigravityPromptIdentities(cid, paseoDir);
+        items = applyAntigravityPromptIdentities(parsedItems, identities);
+        if (items.length > 0) {
+          timingSource = hasDbProto ? "db_proto" : "transcript";
+        }
+      } catch {
+        items = [];
+      }
+    }
+
+    const turnTimings =
+      items.length > 0 ? extractAntigravityTurnTimings(items, timingSource === "db_proto") : [];
+
+    const sessionPatches = await inspectSessionPatchFiles();
+    const replayTimeline: ReplayTimelinePayload = {
+      agentId: rec?.id ?? input.agentId ?? null,
+      conversationId: cid,
+      hasPersistence,
+      noticePolicy,
+      historyReplayEnabled,
+      items,
+      turnTimings,
+      timingSource,
+      sourcePath: tpPath,
+    };
+    const durationMs = Date.now() - startMs;
+    return {
+      ok: !hasPersistence || items.length > 0 || !historyReplayEnabled,
+      action,
+      sessionPatches,
+      overlayProbe: null,
+      replayTimeline,
+      vaultStats: {
+        activeWorkspacesCount: 0,
+        antigravityAgentsCount: rec ? 1 : 0,
+        healthyConversationsCount: tpPath ? 1 : 0,
+        missingDbCount: 0,
+        missingTranscriptCount: hasPersistence && !tpPath ? 1 : 0,
+        shelvedTranscriptCount: tpPath?.includes("transcript_shelf") ? 1 : 0,
+      },
+      targetAgent: null,
+      actionsTaken,
+      message: hasPersistence
+        ? `Replayed ${items.length} timeline item(s) for ${cid?.slice(0, 8)} in ${durationMs}ms`
+        : "Session has no persisted Antigravity conversation handle yet (new draft)",
+      durationMs,
+      recentActions: getRecentActionLogs().slice(0, 8),
+    };
+  }
+
+  // 1. Read active workspaces & shared agent index in parallel
   const workspacesPath = path.join(paseoDir, "projects", "workspaces.json");
   const activeWsMap = new Map<string, RawWorkspaceRecord>();
-  try {
-    const parsed = JSON.parse(await fs.readFile(workspacesPath, "utf8")) as unknown;
-    const items: RawWorkspaceRecord[] = Array.isArray(parsed)
-      ? (parsed as RawWorkspaceRecord[])
-      : Array.isArray((parsed as { workspaces?: unknown })?.workspaces)
-        ? ((parsed as { workspaces: RawWorkspaceRecord[] }).workspaces ?? [])
+  const [wsParsed, agentIndex] = await Promise.all([
+    readJsonFileCached<unknown>(workspacesPath, { statTtlMs: 2_000 }),
+    getAgentIndex({ agentsRoot: path.join(paseoDir, "agents") }),
+  ]);
+  if (wsParsed) {
+    const items: RawWorkspaceRecord[] = Array.isArray(wsParsed)
+      ? (wsParsed as RawWorkspaceRecord[])
+      : Array.isArray((wsParsed as { workspaces?: unknown })?.workspaces)
+        ? ((wsParsed as { workspaces: RawWorkspaceRecord[] }).workspaces ?? [])
         : [];
     for (const w of items) {
       const wsId = (w.workspaceId ?? w.id ?? "").trim();
@@ -194,45 +1158,29 @@ export async function handleManageAgentHistory(
         activeWsMap.set(wsId, w);
       }
     }
-  } catch {
-    // Ignore unreadable workspaces.json
   }
 
-  // 2. Scan ~/.paseo/agents/*/*.json for antigravity agents
-  const agentsRoot = path.join(paseoDir, "agents");
+  // 2. Project antigravity agent records from the shared incremental index (already sorted desc by updatedAtMs)
   const agentRecords: { record: RawAgentRecord; cid: string; filePath: string }[] = [];
-  try {
-    const buckets = await fs.readdir(agentsRoot, { withFileTypes: true });
-    for (const bucket of buckets) {
-      if (!bucket.isDirectory()) continue;
-      const bPath = path.join(agentsRoot, bucket.name);
-      const files = await fs.readdir(bPath);
-      for (const f of files) {
-        if (!f.endsWith(".json")) continue;
-        const fullPath = path.join(bPath, f);
-        try {
-          const rec = JSON.parse(await fs.readFile(fullPath, "utf8")) as RawAgentRecord;
-          if (rec.provider !== "antigravity") continue;
-          const sysPrompt = rec.config?.systemPrompt ?? "";
-          if (sysPrompt.includes("Generates a short title for a coding workspace")) continue;
-          const cid = extractConversationId(rec);
-          if (!cid) continue;
-          agentRecords.push({ record: rec, cid, filePath: fullPath });
-        } catch {
-          // Ignore malformed agent json
-        }
-      }
-    }
-  } catch {
-    // Ignore missing agents directory
+  for (const cached of agentIndex.antigravityRecords) {
+    if (!cached.conversationId) continue;
+    agentRecords.push({
+      cid: cached.conversationId,
+      filePath: cached.filePath,
+      record: {
+        id: cached.id,
+        workspaceId: cached.workspaceId ?? undefined,
+        provider: cached.provider,
+        title: cached.title,
+        lastStatus: cached.lastStatus,
+        updatedAt: cached.updatedAt,
+        lastActivityAt: cached.lastActivityAt,
+        persistence: {
+          sessionId: `plugin:${JSON.stringify({ version: 1, data: { conversationId: cached.conversationId } })}`,
+        },
+      },
+    });
   }
-
-  // Sort by updatedAt descending
-  agentRecords.sort((a, b) => {
-    const ta = Date.parse(a.record.updatedAt ?? a.record.lastActivityAt ?? "") || 0;
-    const tb = Date.parse(b.record.updatedAt ?? b.record.lastActivityAt ?? "") || 0;
-    return tb - ta;
-  });
 
   // 3. Compute Vault Stats across active workspace agents
   let antigravityAgentsCount = 0;
@@ -241,6 +1189,7 @@ export async function handleManageAgentHistory(
   let missingTranscriptCount = 0;
   let shelvedTranscriptCount = 0;
   const missingCids: string[] = [];
+  const missingTranscriptCids: string[] = [];
 
   for (const item of agentRecords) {
     const wsId = item.record.workspaceId ?? "";
@@ -265,58 +1214,24 @@ export async function handleManageAgentHistory(
       "logs",
       "transcript.jsonl",
     );
-    let [hasDb, hasBrainTp, hasShelfTp] = await Promise.all([
+    const armorDb = path.join(
+      cliBase,
+      "conversation_vault",
+      "pinned_conversations",
+      "conversations",
+      `${cid}.db`,
+    );
+    const vaultDb = path.join(cliBase, "conversation_vault", "conversations", `${cid}.db`);
+    const [hasLiveDb, hasArmorDb, hasVaultDb, hasBrainTp, hasShelfTp] = await Promise.all([
       fileExists(dbPath),
+      fileExists(armorDb),
+      fileExists(vaultDb),
       fileExists(brainTp),
       fileExists(shelfTp),
     ]);
-    if (!hasDb) {
-      const localVaultCandidates = [
-        path.join(
-          cliBase,
-          "conversation_vault",
-          "pinned_conversations",
-          "conversations",
-          `${cid}.db`,
-        ),
-        path.join(cliBase, "conversation_vault", "conversations", `${cid}.db`),
-        path.join(home, ".gemini", "antigravity", "conversations", `${cid}.db`),
-      ];
-      for (const cand of localVaultCandidates) {
-        if (await fileExists(cand)) {
-          try {
-            await fs.mkdir(path.dirname(dbPath), { recursive: true });
-            await fs.copyFile(cand, dbPath);
-            hasDb = true;
-            actionsTaken.push(`Auto-restored ${cid.slice(0, 8)}.db from local vault armor`);
-          } catch {
-            // Ignore
-          }
-          break;
-        }
-      }
-    }
-    if (!hasBrainTp && !hasShelfTp && hasDb) {
-      try {
-        await fs.mkdir(path.dirname(brainTp), { recursive: true });
-        const seedTitle = (item.record.title ?? "").trim();
-        const seedLine = seedTitle
-          ? `${JSON.stringify({
-              step_index: 0,
-              source: "USER_EXPLICIT",
-              type: "USER_INPUT",
-              status: "DONE",
-              created_at: item.record.updatedAt ?? new Date().toISOString(),
-              content: seedTitle,
-            })}\n`
-          : "";
-        await fs.writeFile(brainTp, seedLine, "utf8");
-        hasBrainTp = true;
-        actionsTaken.push(`Auto-seeded transcript.jsonl armor for ${cid.slice(0, 8)}`);
-      } catch {
-        // Ignore
-      }
-    }
+    // Do NOT copy standby-armored closed .db files back into live conversations/ during read-only
+    // inspect (agy caps live conversations/ at ~500 and bulk-restoring 600+ triggers FIFO eviction).
+    const hasDb = hasLiveDb || hasArmorDb || hasVaultDb;
     if (hasShelfTp) shelvedTranscriptCount += 1;
     if (!hasDb) {
       missingDbCount += 1;
@@ -324,6 +1239,7 @@ export async function handleManageAgentHistory(
     }
     if (!hasBrainTp && !hasShelfTp) {
       missingTranscriptCount += 1;
+      missingTranscriptCids.push(cid);
     }
     if (hasDb && (hasBrainTp || hasShelfTp)) {
       healthyConversationsCount += 1;
@@ -352,13 +1268,28 @@ export async function handleManageAgentHistory(
 
   // 5. If action === "heal", execute self-healing across local vault, GDrive restore, and antigravity-ops doctor --fix
   if (action === "heal") {
-    const cidsToHeal = new Set<string>(missingCids);
+    const cidsToHeal = new Set<string>([
+      ...missingCids.slice(0, 25),
+      ...missingTranscriptCids.slice(0, 25),
+    ]);
     if (matched?.cid) cidsToHeal.add(matched.cid);
     if (qCid && /^[A-Za-z0-9-]+$/.test(qCid)) cidsToHeal.add(qCid);
 
     for (const cid of cidsToHeal) {
       const targetDb = path.join(cliBase, "conversations", `${cid}.db`);
-      if (!(await fileExists(targetDb))) {
+      const brainLogs = path.join(cliBase, "brain", cid, ".system_generated", "logs");
+      const shelfLogs = path.join(
+        cliBase,
+        "conversation_vault",
+        "transcript_shelf",
+        cid,
+        ".system_generated",
+        "logs",
+      );
+      const hasAnyTp =
+        (await fileExists(path.join(brainLogs, "transcript.jsonl"))) ||
+        (await fileExists(path.join(shelfLogs, "transcript.jsonl")));
+      if (!(await fileExists(targetDb)) || !hasAnyTp) {
         const localCandidates = [
           path.join(
             cliBase,
@@ -370,25 +1301,27 @@ export async function handleManageAgentHistory(
           path.join(cliBase, "conversation_vault", "conversations", `${cid}.db`),
           path.join(home, ".gemini", "antigravity", "conversations", `${cid}.db`),
         ];
-        let copied = false;
-        for (const cand of localCandidates) {
-          if (await fileExists(cand)) {
-            await fs.mkdir(path.dirname(targetDb), { recursive: true });
-            await fs.copyFile(cand, targetDb);
-            actionsTaken.push(`Restored ${cid.slice(0, 8)}.db from local vault armor`);
-            copied = true;
-            break;
+        let copied = await fileExists(targetDb);
+        if (!copied) {
+          for (const cand of localCandidates) {
+            if (await fileExists(cand)) {
+              await fs.mkdir(path.dirname(targetDb), { recursive: true });
+              await fs.copyFile(cand, targetDb);
+              actionsTaken.push(`Restored ${cid.slice(0, 8)}.db from local vault armor`);
+              copied = true;
+              break;
+            }
           }
         }
-        if (!copied && (await fileExists(WEBHOOK_HUB_BIN))) {
+        if ((!copied || !hasAnyTp) && (await fileExists(WEBHOOK_HUB_BIN))) {
           try {
             await execCommand(
               WEBHOOK_HUB_BIN,
               ["antigravity", "restore", cid, "--root", "cli"],
               { timeout: 45_000 },
             );
-            if (await fileExists(targetDb)) {
-              actionsTaken.push(`Restored ${cid.slice(0, 8)}.db from Google Drive vault`);
+            if (await fileExists(path.join(brainLogs, "transcript.jsonl"))) {
+              actionsTaken.push(`Restored ${cid.slice(0, 8)} from vault/FTS recovery`);
             }
           } catch {
             // Continue
@@ -397,15 +1330,6 @@ export async function handleManageAgentHistory(
       }
 
       // Ensure transcript_shelf copy is also mirrored into brain/<cid>/.system_generated/logs/
-      const brainLogs = path.join(cliBase, "brain", cid, ".system_generated", "logs");
-      const shelfLogs = path.join(
-        cliBase,
-        "conversation_vault",
-        "transcript_shelf",
-        cid,
-        ".system_generated",
-        "logs",
-      );
       if (
         !(await fileExists(path.join(brainLogs, "transcript.jsonl"))) &&
         (await fileExists(path.join(shelfLogs, "transcript.jsonl")))
@@ -425,38 +1349,35 @@ export async function handleManageAgentHistory(
       }
     }
 
-    // Run antigravity-ops red-dot --apply & doctor --fix (with VEC_PASEO_NO_RESTART=1)
-    if (await fileExists(ANTIGRAVITY_OPS_BIN)) {
+    // Run antigravity-ops red-dot --apply, slash sync & doctor --fix (with VEC_PASEO_NO_RESTART=1) in
+    // the background. Run inline they took up to ~100 s against the 30 s plugin RPC deadline, so the
+    // Heal History button always timed out and never clicked Retry, even though the vault restore above
+    // had already worked (measured 2026-11-22). The 5-min guard runs the doctor anyway.
+    if (!process.env.NODE_TEST_CONTEXT && (await fileExists(ANTIGRAVITY_OPS_BIN))) {
+      const maintStamp = path.join(paseoDir, "vec-patches", ".history_heal_maint_stamp");
+      let recentlyQueued = false;
       try {
-        await execCommand(ANTIGRAVITY_OPS_BIN, ["red-dot", "--apply"], {
-          timeout: 25_000,
-          env: { ...process.env, VEC_PASEO_NO_RESTART: "1" },
-        });
-        actionsTaken.push("Settled stale answered-turn error dots (red-dot --apply)");
+        recentlyQueued = Date.now() - (await fs.stat(maintStamp)).mtimeMs < 5 * 60_000;
       } catch {
-        // Ignore
+        recentlyQueued = false;
       }
-      try {
-        await execCommand(ANTIGRAVITY_OPS_BIN, ["slash", "sync", "--json"], {
-          timeout: 30_000,
-          env: { ...process.env, VEC_PASEO_NO_RESTART: "1" },
-        });
-        actionsTaken.push(
-          "Synced global/workspace slash skills, synced/*/* symlinks & inline /skill expansion (slash sync)",
-        );
-      } catch {
-        // Ignore
-      }
-      try {
-        await execCommand(ANTIGRAVITY_OPS_BIN, ["doctor", "--fix"], {
-          timeout: 45_000,
-          env: { ...process.env, VEC_PASEO_NO_RESTART: "1" },
-        });
-        actionsTaken.push(
-          "Verified & applied Paseo session.ts history replay + vault resume guards (doctor --fix)",
-        );
-      } catch {
-        // Ignore
+      if (recentlyQueued) {
+        actionsTaken.push("Background maintenance (red-dot / slash sync / doctor --fix) already queued in the last 5 min");
+      } else {
+        try {
+          await fs.mkdir(path.dirname(maintStamp), { recursive: true });
+          await fs.writeFile(maintStamp, String(Date.now()), "utf8");
+          const { spawn } = require("node:child_process") as typeof import("node:child_process");
+          const child = spawn(
+            "/bin/sh",
+            ["-c", 'ops="$1"; "$ops" red-dot --apply; "$ops" slash sync --json; "$ops" doctor --fix', "sh", ANTIGRAVITY_OPS_BIN],
+            { detached: true, stdio: "ignore", env: { ...process.env, VEC_PASEO_NO_RESTART: "1", VEC_IN_DOCTOR: "1" } },
+          );
+          child.unref();
+          actionsTaken.push("Queued background maintenance: red-dot --apply, slash sync, doctor --fix");
+        } catch {
+          // fail-open: the 5-min guard runs the doctor anyway
+        }
       }
     }
   }
@@ -487,10 +1408,141 @@ export async function handleManageAgentHistory(
     }
   }
 
-  // Re-evaluate session patches & target agent after potential heal
+  // Handle explicit user-space overlay sync / reset actions
+  if (
+    (action === "sync_overlay" || action === "reset_overlay") &&
+    (await fileExists(ANTIGRAVITY_OPS_BIN))
+  ) {
+    try {
+      const subCmd = action === "reset_overlay" ? "reset" : "sync";
+      const ovRes = await execCommand(
+        ANTIGRAVITY_OPS_BIN,
+        ["paseo-overlay", subCmd, "--json"],
+        { timeout: 60_000, env: { ...process.env, VEC_PASEO_NO_RESTART: "1" } },
+      );
+      const parsedOv = JSON.parse(ovRes.stdout || "{}") as {
+        actions?: string[];
+        issues?: string[];
+        runtime?: { runtimeRedirected?: boolean; supervisorIsElectron?: boolean };
+      };
+      if (Array.isArray(parsedOv.actions)) {
+        actionsTaken.push(...parsedOv.actions.slice(0, 8));
+      }
+      if (Array.isArray(parsedOv.issues) && parsedOv.issues.length > 0) {
+        actionsTaken.push(`Overlay issues: ${parsedOv.issues.join("; ")}`);
+      }
+      if (
+        !process.env.NODE_TEST_CONTEXT &&
+        (!parsedOv.runtime?.runtimeRedirected || parsedOv.runtime?.supervisorIsElectron)
+      ) {
+        const { spawn } = await import("node:child_process");
+        const timer = setTimeout(() => {
+          try {
+            const child = spawn(ANTIGRAVITY_OPS_BIN, ["paseo-overlay", "sync"], {
+              detached: true,
+              stdio: "ignore",
+              env: { ...process.env, VEC_IN_DOCTOR: "1" },
+            });
+            child.unref();
+          } catch {
+            // ignore
+          }
+        }, 800);
+        timer.unref?.();
+        actionsTaken.push("Scheduled idle-guarded daemon reload onto overlay runtime");
+      }
+    } catch (err) {
+      actionsTaken.push(
+        `Overlay ${action} error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  let overlayProbe: { ok: boolean; summary: string } | null = null;
+  if (
+    action === "probe" &&
+    (input.workspaceId === "overlay" || (!input.workspaceId && !input.conversationId)) &&
+    (await fileExists(ANTIGRAVITY_OPS_BIN))
+  ) {
+    try {
+      const probeRes = await execCommand(
+        ANTIGRAVITY_OPS_BIN,
+        ["paseo-overlay", "probe", "--json"],
+        { timeout: 20_000, env: { ...process.env, VEC_PASEO_NO_RESTART: "1" } },
+      );
+      const parsedProbe = JSON.parse(probeRes.stdout || "{}") as {
+        ok?: boolean;
+        resolvedRoot?: string;
+        builtinCount?: number;
+        scrubbedNodeOptions?: string;
+        receiptVersion?: string;
+        error?: string;
+      };
+      overlayProbe = {
+        ok: parsedProbe.ok === true,
+        summary: parsedProbe.ok
+          ? `root=${parsedProbe.resolvedRoot ?? "?"} · builtins=${parsedProbe.builtinCount ?? 0} · ver=${parsedProbe.receiptVersion ?? "?"} · node_options_scrubbed=${!(parsedProbe.scrubbedNodeOptions || "").includes("paseo-builtin-redirect")}`
+          : String(parsedProbe.error || probeRes.stderr || "probe failed").slice(0, 220),
+      };
+    } catch (err) {
+      overlayProbe = {
+        ok: false,
+        summary: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  let rewindNeedsRestart = false;
+  if (action === "toggle_rewind" && (await fileExists(ANTIGRAVITY_OPS_BIN))) {
+    const mode = input.rewindMode ?? "reset";
+    try {
+      const rwRes = await execCommand(
+        ANTIGRAVITY_OPS_BIN,
+        ["conversation", "config", "--rewind", mode, "--json"],
+        { timeout: 30_000, env: { ...process.env, VEC_PASEO_NO_RESTART: "1" } },
+      );
+      const parsedRw = JSON.parse(rwRes.stdout || "{}") as {
+        rewind?: string;
+        needs_restart?: boolean;
+        actions?: string[];
+        issues?: string[];
+      };
+      rewindNeedsRestart = parsedRw.needs_restart === true;
+      actionsTaken.push(`Set Antigravity ACP rewind=${parsedRw.rewind ?? mode}`);
+      if (Array.isArray(parsedRw.actions)) {
+        actionsTaken.push(...parsedRw.actions.slice(0, 4));
+      }
+      if (Array.isArray(parsedRw.issues) && parsedRw.issues.length > 0) {
+        actionsTaken.push(`Rewind config issues: ${parsedRw.issues.join("; ")}`);
+      }
+    } catch (err) {
+      actionsTaken.push(
+        `Rewind toggle error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  // Re-evaluate session patches & target agent after potential heal / toggle
   const sessionPatches = await inspectSessionPatchFiles();
+  const targetCidForRewind =
+    (qCid && /^[A-Za-z0-9-]+$/.test(qCid) ? qCid : null) ?? matched?.cid ?? null;
+  const rewindStatus = await inspectAntigravityRewindStatus({
+    homeDir: home,
+    cliBase,
+    overlayDir: sessionPatches.updateSurvival?.overlayDir ?? null,
+    targetConversationId: targetCidForRewind,
+    probePoints: action === "probe_rewind" || action === "probe",
+    needsRestart: rewindNeedsRestart,
+  });
   let targetReceipt: AgentHistoryTargetReceipt | null = null;
   if (matched) {
+    if (action === "heal") {
+      try {
+        matched.record = JSON.parse(await fs.readFile(matched.filePath, "utf8")) as RawAgentRecord;
+      } catch {
+        // Keep in-memory record if re-read fails
+      }
+    }
     const cid = matched.cid;
     const wsId = matched.record.workspaceId ?? null;
     const wsObj = wsId ? activeWsMap.get(wsId) : undefined;
@@ -529,7 +1581,11 @@ export async function handleManageAgentHistory(
         transcriptLines = 0;
       }
     }
-    const healable = !dbExists || !brainTranscriptExists || !sessionPatches.ok;
+    const hasUnreadErrorDot =
+      matched.record.lastStatus === "error" ||
+      (matched.record.requiresAttention === true && matched.record.attentionReason === "error");
+    const healable = !dbExists || !brainTranscriptExists || !sessionPatches.ok || hasUnreadErrorDot;
+    const rawStatus = matched.record.lastStatus ?? "idle";
     targetReceipt = {
       workspaceId: wsId,
       workspaceName: (wsObj?.title ?? wsObj?.name ?? matched.record.title ?? null) as
@@ -537,7 +1593,8 @@ export async function handleManageAgentHistory(
         | null,
       agentId: matched.record.id ?? null,
       conversationId: cid,
-      status: matched.record.lastStatus ?? "idle",
+      status:
+        hasUnreadErrorDot && rawStatus !== "error" ? `${rawStatus} (red-dot:error)` : rawStatus,
       lastError: matched.record.lastError ?? null,
       dbExists,
       dbSizeFormatted: formatBytes(dbBytes),
@@ -545,10 +1602,16 @@ export async function handleManageAgentHistory(
       shelfTranscriptExists,
       transcriptLines,
       healable,
-      healed: action === "heal" && dbExists && (brainTranscriptExists || shelfTranscriptExists),
+      healed:
+        action === "heal" &&
+        dbExists &&
+        (brainTranscriptExists || shelfTranscriptExists) &&
+        !hasUnreadErrorDot,
       detail: `db=${dbExists ? formatBytes(dbBytes) : "MISSING"} · brain_tp=${
         brainTranscriptExists ? "OK" : "MISSING"
-      } · shelf_tp=${shelfTranscriptExists ? "OK" : "MISSING"} · lines=${transcriptLines}${slashProbeDetail}`,
+      } · shelf_tp=${shelfTranscriptExists ? "OK" : "MISSING"} · lines=${transcriptLines} · red_dot=${
+        hasUnreadErrorDot ? "UNREAD_ERROR" : "CLEAR"
+      }${slashProbeDetail}`,
     };
   }
 
@@ -563,12 +1626,16 @@ export async function handleManageAgentHistory(
   const message =
     action === "heal"
       ? `Self-healed Agent History (${actionsTaken.length} actions) · Patches=${sessionPatches.details}`
-      : `Agent History Reconciler: ${healthyConversationsCount}/${antigravityAgentsCount} active workspaces healthy · ${sessionPatches.details}`;
+      : action === "probe_rewind" || action === "toggle_rewind"
+        ? `Conversation Rewind: ${rewindStatus.summary}`
+        : `Agent History Reconciler: ${healthyConversationsCount}/${antigravityAgentsCount} active workspaces healthy · ${sessionPatches.details}`;
 
   return {
     ok,
     action,
     sessionPatches,
+    overlayProbe,
+    rewindStatus,
     vaultStats: {
       activeWorkspacesCount: activeWsMap.size,
       antigravityAgentsCount,
@@ -629,6 +1696,7 @@ function normalizePaseoRecoveryAgentItem(raw: unknown): PaseoRecoveryAgentItem |
         ? r.attemptsAtCurrentStep
         : 0,
     healed: Boolean(r.healed),
+    unstuck: Boolean(r.unstuck),
     healError: typeof r.healError === "string" ? r.healError : null,
     quotaCooldown: qcRaw
       ? {
@@ -641,6 +1709,37 @@ function normalizePaseoRecoveryAgentItem(raw: unknown): PaseoRecoveryAgentItem |
           deferred: Boolean(qcRaw.deferred),
         }
       : null,
+    stuckDeferredTool:
+      r.stuckDeferredTool && typeof r.stuckDeferredTool === "object"
+        ? (() => {
+            const sd = r.stuckDeferredTool as Record<string, unknown>;
+            const openTools = Array.isArray(sd.openTools)
+              ? (sd.openTools as Array<Record<string, unknown>>).map((t) => ({
+                  stepIndex: Number(t.stepIndex ?? 0),
+                  name: String(t.name ?? "run_command"),
+                  commandPreview: String(t.commandPreview ?? ""),
+                  ageSecs: Number(t.ageSecs ?? 0),
+                }))
+              : [];
+            const childPids = Array.isArray(sd.childPids)
+              ? (sd.childPids as Array<Record<string, unknown>>).map((cp) => ({
+                  pid: Number(cp.pid ?? 0),
+                  parentAgyPid: typeof cp.parentAgyPid === "number" ? cp.parentAgyPid : undefined,
+                  etime: String(cp.etime ?? ""),
+                  ageSecs: typeof cp.ageSecs === "number" ? cp.ageSecs : undefined,
+                  rssMb: typeof cp.rssMb === "number" ? cp.rssMb : undefined,
+                  command: String(cp.command ?? ""),
+                }))
+              : [];
+            return {
+              stuck: Boolean(sd.stuck),
+              autoSettleEligible: Boolean(sd.autoSettleEligible),
+              idleSinceReplySecs: Number(sd.idleSinceReplySecs ?? 0),
+              openTools,
+              childPids,
+            };
+          })()
+        : null,
   };
 }
 
@@ -737,17 +1836,21 @@ export async function handleManageRelayHealth(
 export async function handleManageHarnessCatalogs(
   input: RpcInput<typeof manageHarnessCatalogsRpc>,
   _context: PluginHandlerContext,
+  deps?: { exec?: (args: string[]) => Promise<{ stdout: string; stderr?: string }> },
 ) {
   const startMs = Date.now();
   const action = input.action ?? "status";
-  const args = ["catalog", action, "--json"];
+  const cliAction = action === "enable_paid_routes" ? "enable-paid" : action;
+  const args = ["catalog", cliAction, "--json"];
   try {
     let stdoutText = "";
     try {
-      const res = await execCommand(ANTIGRAVITY_OPS_BIN, args, {
-        timeout: 35_000,
-        env: { ...process.env, VEC_PASEO_NO_RESTART: "1" },
-      });
+      const res = deps?.exec
+        ? await deps.exec(args)
+        : await execCommand(ANTIGRAVITY_OPS_BIN, args, {
+            timeout: 35_000,
+            env: { ...process.env, VEC_PASEO_NO_RESTART: "1" },
+          });
       stdoutText = res.stdout || "";
     } catch (execErr) {
       const maybeStdout = (execErr as { stdout?: string })?.stdout ?? "";
@@ -760,19 +1863,48 @@ export async function handleManageHarnessCatalogs(
     const parsed = JSON.parse(stdoutText || "{}") as Record<string, unknown>;
     const agObj = (parsed.antigravity ?? {}) as Record<string, unknown>;
     const harnessesMap = (parsed.harnesses ?? {}) as Record<string, Record<string, unknown>>;
-    const harnesses = Object.entries(harnessesMap).map(([prov, hv]) => ({
-      provider: prov,
-      paseoModelCount: Number(hv?.paseo_model_count ?? 0),
-      upstreamCount: typeof hv?.upstream_count === "number" ? hv.upstream_count : null,
-      inSync: Boolean(hv?.in_sync),
-      topModels: Array.isArray(hv?.paseo_top_models) ? hv.paseo_top_models.map(String) : [],
-      missingInPaseo: Array.isArray(hv?.missing_in_paseo) ? hv.missing_in_paseo.map(String) : [],
+    const harnesses = Object.entries(harnessesMap).map(([prov, hv]) => {
+      const rawLabelDrift = Array.isArray(hv?.label_drift_in_paseo)
+        ? (hv.label_drift_in_paseo as Array<Record<string, unknown>>)
+        : [];
+      return {
+        provider: prov,
+        paseoModelCount: Number(hv?.paseo_model_count ?? 0),
+        upstreamCount: typeof hv?.upstream_count === "number" ? hv.upstream_count : null,
+        inSync: Boolean(hv?.in_sync),
+        topModels: Array.isArray(hv?.paseo_top_models) ? hv.paseo_top_models.map(String) : [],
+        missingInPaseo: Array.isArray(hv?.missing_in_paseo) ? hv.missing_in_paseo.map(String) : [],
+        labelDrift: rawLabelDrift
+          .filter((item) => item && typeof item.id === "string")
+          .map((item) => ({
+            id: String(item.id),
+            paseo: String(item.paseo ?? ""),
+            desired: String(item.desired ?? ""),
+          })),
+        orderDrift: Boolean(hv?.order_drift_in_paseo),
+      };
+    });
+    const rawPaidDisabled = Array.isArray(parsed.paid_proxy_disabled_accounts)
+      ? (parsed.paid_proxy_disabled_accounts as Array<Record<string, unknown>>)
+      : [];
+    const paidProxyDisabledAccounts = rawPaidDisabled.map((item) => ({
+      email: String(item?.email ?? ""),
+      tier: String(item?.tier ?? ""),
+      reason: String(item?.reason ?? "manual"),
+      geminiPct: Number(item?.gemini_pct ?? 0),
+      claudePct: Number(item?.claude_pct ?? 0),
     }));
     const actions = Array.isArray(parsed.actions) ? parsed.actions.map(String) : [];
     const issues = Array.isArray(parsed.issues) ? parsed.issues.map(String) : [];
     const agModels = Array.isArray(agObj.models) ? agObj.models.length : 0;
+    const readyModelCount =
+      typeof agObj.ready_models_count === "number" ? agObj.ready_models_count : agModels;
+    const exhaustedModelCount =
+      typeof agObj.exhausted_models_count === "number" ? agObj.exhausted_models_count : 0;
     const nativeIds = Array.isArray(agObj.native_ids) ? agObj.native_ids.length : 0;
     const bridgeIds = Array.isArray(agObj.non_native_ids) ? agObj.non_native_ids.length : 0;
+    const catalogSource = typeof agObj.catalog_source === "string" ? agObj.catalog_source : "";
+    const agyCliVersion = typeof agObj.agy_cli_version === "string" ? agObj.agy_cli_version : null;
     const ok = Boolean(parsed.ok);
     const durationMs = Date.now() - startMs;
     const summaryMsg =
@@ -785,10 +1917,15 @@ export async function handleManageHarnessCatalogs(
       ok,
       action,
       catalogSignature: String(parsed.catalog_signature ?? ""),
+      catalogSource,
+      agyCliVersion,
       syncedAt: String(parsed.synced_at ?? new Date().toISOString()),
       antigravityTotal: agModels,
+      readyModelCount,
+      exhaustedModelCount,
       nativeEffortCount: nativeIds,
       bridgeCount: bridgeIds,
+      paidProxyDisabledAccounts,
       harnesses,
       actions,
       issues,
@@ -802,10 +1939,15 @@ export async function handleManageHarnessCatalogs(
       ok: false,
       action,
       catalogSignature: "",
+      catalogSource: "",
+      agyCliVersion: null,
       syncedAt: new Date().toISOString(),
       antigravityTotal: 0,
+      readyModelCount: 0,
+      exhaustedModelCount: 0,
       nativeEffortCount: 0,
       bridgeCount: 0,
+      paidProxyDisabledAccounts: [],
       harnesses: [],
       actions: [] as string[],
       issues: [errMsg],
@@ -831,12 +1973,39 @@ export async function handleReconcilePaseoRecovery(
   if (input.prompt && input.prompt.trim()) {
     args.push("--prompt", input.prompt.trim());
   }
+  if (input.deferredGuardMode) {
+    args.push("--deferred-guard", input.deferredGuardMode);
+  }
+  if (typeof input.deferredNoticeSecs === "number" && Number.isFinite(input.deferredNoticeSecs)) {
+    args.push("--notice-secs", String(Math.round(input.deferredNoticeSecs)));
+  }
+  if (typeof input.deferredSettleSecs === "number" && Number.isFinite(input.deferredSettleSecs)) {
+    args.push("--settle-secs", String(Math.round(input.deferredSettleSecs)));
+  }
+  if (input.executorGuardMode) {
+    args.push("--executor-guard", input.executorGuardMode);
+  }
+  if (typeof input.executorMaxRetries === "number" && Number.isFinite(input.executorMaxRetries)) {
+    args.push("--executor-max-retries", String(Math.round(input.executorMaxRetries)));
+  }
+  if (typeof input.acpStartupTimeoutMs === "number" && Number.isFinite(input.acpStartupTimeoutMs)) {
+    args.push("--acp-startup-timeout-ms", String(Math.round(input.acpStartupTimeoutMs)));
+  }
+  if (typeof input.acpInitRetries === "number" && Number.isFinite(input.acpInitRetries)) {
+    args.push("--acp-init-retries", String(Math.round(input.acpInitRetries)));
+  }
+  if (typeof input.acpStatusCacheMs === "number" && Number.isFinite(input.acpStatusCacheMs)) {
+    args.push("--acp-status-cache-ms", String(Math.round(input.acpStatusCacheMs)));
+  }
+  if (input.resetDeferredGuard) {
+    args.push("--reset-deferred-guard");
+  }
 
   try {
     let stdoutText = "";
     try {
       const res = await execCommand(ANTIGRAVITY_OPS_BIN, args, {
-        timeout: 45_000,
+        timeout: action === "heal" || action === "unstick" ? 110_000 : action === "config" ? 20_000 : 75_000,
         env: { ...process.env, VEC_PASEO_NO_RESTART: "1" },
       });
       stdoutText = res.stdout || "";
@@ -853,13 +2022,66 @@ export async function handleReconcilePaseoRecovery(
     const ok = Boolean(parsed.ok);
     const interruptedCount = Number(parsed.interruptedCount ?? 0);
     const healedCount = Number(parsed.healedCount ?? 0);
+    const stuckDeferredCount = Number(parsed.stuckDeferredCount ?? 0);
+    const stuckRetryLoopCount = Number(parsed.stuckRetryLoopCount ?? 0);
+    const unstuckCount = Number(parsed.unstuckCount ?? 0);
+    const timelineDesyncCount = Number(parsed.timelineDesyncCount ?? 0);
+    const timelineSyncedCount = Number(parsed.timelineSyncedCount ?? 0);
     const totalScanned = Number(parsed.totalScanned ?? 0);
+    const dgRaw =
+      parsed.deferredToolGuard && typeof parsed.deferredToolGuard === "object"
+        ? (parsed.deferredToolGuard as Record<string, unknown>)
+        : null;
+    const rawMode = String(dgRaw?.mode ?? "on");
+    const rawExecMode = String(dgRaw?.executorErrorMode ?? "on");
+    const deferredToolGuard = dgRaw
+      ? {
+          mode: (rawMode === "notice" || rawMode === "off" ? rawMode : "on") as "on" | "notice" | "off",
+          noticeSecs: Number(dgRaw.noticeSecs ?? 300),
+          settleSecs: Number(dgRaw.settleSecs ?? 900),
+          executorErrorMode: (
+            rawExecMode === "fail" || rawExecMode === "notice" || rawExecMode === "off"
+              ? rawExecMode
+              : "on"
+          ) as "on" | "fail" | "notice" | "off",
+          executorErrorMaxRetries: Number(dgRaw.executorErrorMaxRetries ?? 2),
+          source: String(dgRaw.source ?? "default"),
+          overlayPatched: Boolean(dgRaw.overlayPatched),
+          overlayDetails: String(dgRaw.overlayDetails ?? ""),
+        }
+      : null;
+    const srRaw =
+      parsed.acpStartupGuard && typeof parsed.acpStartupGuard === "object"
+        ? (parsed.acpStartupGuard as Record<string, unknown>)
+        : null;
+    const acpStartupGuard = srRaw
+      ? {
+          startupTimeoutMs: Number(srRaw.startupTimeoutMs ?? 45_000),
+          initRetries: Number(srRaw.initRetries ?? 1),
+          statusCacheMs: Number(srRaw.statusCacheMs ?? 30_000),
+          source: String(srRaw.source ?? "default"),
+          overlayPatched: Boolean(srRaw.overlayPatched),
+          overlayDetails: String(srRaw.overlayDetails ?? ""),
+        }
+      : null;
+    const syncSuffix =
+      timelineDesyncCount > 0 || timelineSyncedCount > 0
+        ? ` · Timeline synced: ${timelineSyncedCount} (${timelineDesyncCount} pending)`
+        : "";
+    const stuckSuffix =
+      stuckDeferredCount > 0 || unstuckCount > 0
+        ? ` · Stuck deferred: ${stuckDeferredCount} (unstuck: ${unstuckCount})`
+        : "";
     const message =
-      action === "heal"
-        ? `Auto-pulled up ${healedCount}/${interruptedCount} interrupted Paseo agent(s) (${totalScanned} scanned)`
-        : action === "reset"
-          ? `Reset Paseo auto-pull-up circuit breaker (${totalScanned} active agents scanned)`
-          : `Startup Recovery Reconciler: ${interruptedCount} interrupted · ${healedCount} healed · ${totalScanned} scanned`;
+      action === "unstick"
+        ? `Unstuck ${unstuckCount} stuck deferred-tool Paseo thread(s) (${stuckDeferredCount} remaining · ${totalScanned} scanned)`
+        : action === "config"
+          ? `Updated ACP guards: deferred=${deferredToolGuard?.mode ?? "on"} (${Math.round((deferredToolGuard?.noticeSecs ?? 300) / 60)}m/${Math.round((deferredToolGuard?.settleSecs ?? 900) / 60)}m), startup=${Math.round((acpStartupGuard?.startupTimeoutMs ?? 45_000) / 1000)}s (retry ${acpStartupGuard?.initRetries ?? 1}x, status cache ${Math.round((acpStartupGuard?.statusCacheMs ?? 30_000) / 1000)}s)`
+          : action === "heal"
+            ? `Auto-pulled up ${healedCount}/${interruptedCount} interrupted Paseo agent(s)${stuckSuffix}${syncSuffix} (${totalScanned} scanned)`
+            : action === "reset"
+              ? `Reset Paseo auto-pull-up circuit breaker (${totalScanned} active agents scanned)`
+              : `Startup Recovery Reconciler: ${interruptedCount} interrupted · ${healedCount} healed${stuckSuffix}${syncSuffix} · ${totalScanned} scanned`;
 
     return {
       ok,
@@ -873,8 +2095,31 @@ export async function handleReconcilePaseoRecovery(
       interruptedCount,
       healedCount,
       unhealedCount: Number(parsed.unhealedCount ?? 0),
+      stuckDeferredCount,
+      stuckRetryLoopCount,
+      unstuckCount,
+      deferredToolGuard,
+      acpStartupGuard,
+      timelineDesyncCount,
+      timelineSyncedCount,
+      transcriptStaleCount: Number(parsed.transcriptStaleCount ?? 0),
+      quotaDeferredCount: Number(parsed.quotaDeferredCount ?? 0),
       circuitBreakerCount: Number(parsed.circuitBreakerCount ?? 0),
       totalScanned,
+      ledgerQuality:
+        parsed.ledgerQuality && typeof parsed.ledgerQuality === "object"
+          ? {
+              ok: Boolean((parsed.ledgerQuality as Record<string, unknown>).ok ?? true),
+              hours: Number((parsed.ledgerQuality as Record<string, unknown>).hours ?? 24),
+              guardPullups: Number((parsed.ledgerQuality as Record<string, unknown>).guardPullups ?? 0),
+              guardFalseCount: Number((parsed.ledgerQuality as Record<string, unknown>).guardFalseCount ?? 0),
+              hubPullups: Number((parsed.ledgerQuality as Record<string, unknown>).hubPullups ?? 0),
+              hubFalseCount: Number((parsed.ledgerQuality as Record<string, unknown>).hubFalseCount ?? 0),
+              issues: Array.isArray((parsed.ledgerQuality as Record<string, unknown>).issues)
+                ? ((parsed.ledgerQuality as Record<string, unknown>).issues as string[])
+                : [],
+            }
+          : null,
       agents: Array.isArray(parsed.agents)
         ? parsed.agents
             .slice(0, 20)
@@ -911,6 +2156,11 @@ export async function handleReconcilePaseoRecovery(
       interruptedCount: 0,
       healedCount: 0,
       unhealedCount: 0,
+      stuckDeferredCount: 0,
+      stuckRetryLoopCount: 0,
+      unstuckCount: 0,
+      deferredToolGuard: null,
+      acpStartupGuard: null,
       circuitBreakerCount: 0,
       totalScanned: 0,
       agents: [] as PaseoRecoveryAgentItem[],
@@ -1051,6 +2301,19 @@ export async function handleManageSlashSkills(
           : [],
       },
       actions,
+      subharnessAutoSync: (() => {
+        const sh = (parsed.subharness_auto_sync ?? null) as Record<string, unknown> | null;
+        if (!sh || typeof sh !== "object") return undefined;
+        return {
+          ok: Boolean(sh.ok),
+          catalogSignature:
+            typeof sh.catalog_signature === "string" ? sh.catalog_signature : null,
+          agyVersion: typeof sh.agy_version === "string" ? sh.agy_version : null,
+          builtinSkillsCount: Number(sh.builtin_skills_count ?? 0),
+          dynamicNativeCount: Number(sh.dynamic_native_count ?? 0),
+          needsSync: Boolean(sh.needs_sync),
+        };
+      })(),
       message,
       durationMs,
     };
@@ -1099,6 +2362,563 @@ export async function handleManageSlashSkills(
       durationMs,
     };
   }
+}
+
+const SLASH_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_:-]{0,63}$/;
+const DEFAULT_PINNED_SLASH = [
+  "plan",
+  "goal",
+  "boost",
+  "teamwork",
+  "swarm",
+  "council",
+  "deepagent",
+  "grill-me",
+  "review",
+  "compact",
+  "run-workflow",
+  "wheel-check",
+  "ego-browser",
+  "design-md",
+  "page-md",
+  "1password",
+  "graphify",
+  "model-intelligence",
+  "paseo",
+  "scheduled-task-rescheduler",
+  "webhook-hub",
+];
+
+const CORE_SLASH_BUILTINS: Array<{
+  name: string;
+  description: string;
+  argumentHint: string;
+}> = [
+  { name: "plan", description: "Plan implementation step-by-step before touching code", argumentHint: "[task]" },
+  { name: "goal", description: "Run autonomously until the goal is verified complete", argumentHint: "<objective>" },
+  { name: "boost", description: "Run on-demand multi-agent deep reasoning loops", argumentHint: "<task>" },
+  { name: "teamwork", description: "Launch collaborative multi-agent teams for complex projects", argumentHint: "<task>" },
+  { name: "swarm", description: "(Native) Run a multi-agent swarm with shared message board, roster & live graph", argumentHint: "<task>" },
+  { name: "council", description: "Convene a 4-voice strategic council for high-stakes trade-off decisions", argumentHint: "<decision>" },
+  { name: "deepagent", description: "Run deep experimental multi-step reasoning and verification", argumentHint: "<task>" },
+  { name: "grill-me", description: "Interview you one question at a time to align on design decisions", argumentHint: "[task]" },
+  { name: "browser", description: "Delegate web browsing and UI verification to the browser subagent", argumentHint: "<task>" },
+  { name: "schedule", description: "Set a one-shot timer or recurring cron schedule", argumentHint: "<when> <task>" },
+  { name: "learn", description: "Capture session corrections as persistent rules or skills", argumentHint: "[instruction]" },
+  { name: "review", description: "Audit code changes, surface bugs, and verify correctness", argumentHint: "[target]" },
+  { name: "compact", description: "Summarize conversation context to free up context window", argumentHint: "[optional focus or follow-up]" },
+];
+
+export function parseSkillFrontmatterMetaNode(
+  rawText: string,
+  fallbackName: string,
+  defaultPrefix: "Invoke" | "Run" = "Invoke",
+): { disabled: boolean; slug: string; description: string } {
+  const clean = (rawText || "").replace(/^\uFEFF/, "");
+  const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(clean);
+  const fm = fmMatch ? fmMatch[1] : clean.slice(0, 2048);
+  if (
+    /^(?:disable-slash-command|disable_slash_command)\s*:\s*true\b/im.test(fm) ||
+    /^(?:user-invocable|user_invocable)\s*:\s*false\b/im.test(fm)
+  ) {
+    return { disabled: true, slug: "", description: "" };
+  }
+  const fb = SLASH_SLUG_RE.test(fallbackName.trim()) ? fallbackName.trim().toLowerCase() : "";
+  let slug = fb;
+  if (fmMatch) {
+    const nm = /^name\s*:\s*["']?([^\r\n"']+)["']?\s*$/im.exec(fm);
+    if (nm) {
+      const cand = nm[1].trim();
+      if (SLASH_SLUG_RE.test(cand)) {
+        slug = cand.toLowerCase();
+      }
+    }
+  }
+  let description = "";
+  if (fmMatch) {
+    const lines = fm.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const dm = /^description\s*:\s*(.*)$/i.exec(lines[i]);
+      if (!dm) continue;
+      const inlineVal = dm[1].trim();
+      if (!inlineVal || /^[>|][-+]?\s*$/.test(inlineVal)) {
+        const folded: string[] = [];
+        for (let j = i + 1; j < lines.length; j += 1) {
+          const sub = lines[j];
+          if (/^[ \t]+\S/.test(sub)) {
+            folded.push(sub.trim());
+          } else if (sub.trim() === "" && folded.length > 0) {
+            continue;
+          } else {
+            break;
+          }
+        }
+        description = folded.join(" ").replace(/\s+/g, " ").trim();
+      } else {
+        description = inlineVal.replace(/^["']|["']$/g, "").replace(/\s+/g, " ").trim();
+      }
+      break;
+    }
+  }
+  if (!description || /^[>|][-+]?$/.test(description)) {
+    const labelSlug = slug || fb || fallbackName;
+    description = defaultPrefix === "Run" ? `Run /${labelSlug} command` : `Invoke ${labelSlug} skill`;
+  }
+  return { disabled: false, slug, description: description.slice(0, 160) };
+}
+
+let cachedSlashAutocompleteSnap: {
+  cacheKey: string;
+  signature: string;
+  pinnedSlashCommands: string[];
+  disabledSlashCommands: string[];
+  commands: SlashAutocompleteCatalogEntry[];
+} | null = null;
+let bgSubharnessSyncInFlight = false;
+let lastBgSubharnessSyncAtMs = 0;
+
+async function computeSlashAutocompleteSignatureAsync(
+  home: string,
+  cwd: string,
+): Promise<{
+  signature: string;
+  needsBackgroundSync: boolean;
+}> {
+  const watchFiles = [
+    path.join(home, ".config", "vec", "paseo-patches.json"),
+    path.join(home, ".paseo", "vec-patches", "subharness-slash-cache.json"),
+    path.join(home, ".gemini", "antigravity-cli", "builtin", ".checksum"),
+    path.join(home, ".gemini", "antigravity", "builtin", ".checksum"),
+    path.join(home, ".gemini", "config", "config.json"),
+    path.join(home, ".codex", "skills", ".system", ".codex-system-skills.marker"),
+    path.join(home, ".cursor", "skills-cursor", ".sync-manifest.json"),
+    path.join(home, ".claude", "plugins", "installed_plugins.json"),
+  ];
+  const watchDirs = [
+    path.join(home, ".agents", "skills"),
+    path.join(home, ".agents", "skills", "synced", "subharness"),
+    path.join(home, ".gemini", "config", "skills"),
+    path.join(home, ".gemini", "antigravity-cli", "builtin", "skills"),
+    path.join(home, ".gemini", "antigravity", "builtin", "skills"),
+    path.join(home, ".gemini", "skills"),
+    path.join(home, ".claude", "skills"),
+    path.join(home, ".claude", "commands"),
+    ...(cwd ? [path.join(cwd, ".agents", "skills"), path.join(cwd, ".claude", "skills")] : []),
+  ];
+
+  const [fileParts, dirParts] = await Promise.all([
+    Promise.all(
+      watchFiles.map(async (fp) => {
+        try {
+          const st = await fs.stat(fp);
+          return `${Math.round(st.mtimeMs)}:${st.size}`;
+        } catch {
+          return "0";
+        }
+      }),
+    ),
+    Promise.all(
+      watchDirs.map(async (dp) => {
+        try {
+          const st = await fs.stat(dp);
+          return `${Math.round(st.mtimeMs)}`;
+        } catch {
+          return "0";
+        }
+      }),
+    ),
+  ]);
+
+  let needsBackgroundSync = false;
+  try {
+    const cacheFile = path.join(home, ".paseo", "vec-patches", "subharness-slash-cache.json");
+    const cliChecksumFile = path.join(home, ".gemini", "antigravity-cli", "builtin", ".checksum");
+    const [hasCache, hasChecksum] = await Promise.all([
+      fileExists(cacheFile),
+      fileExists(cliChecksumFile),
+    ]);
+    if (!hasCache && hasChecksum) {
+      needsBackgroundSync = true;
+    } else if (hasCache && hasChecksum) {
+      const [cacheDoc, liveChecksumRaw] = await Promise.all([
+        readJsonFileCached<{ stamp?: { agy_cli_builtin_checksum?: string } }>(cacheFile, {
+          statTtlMs: 2_000,
+        }),
+        fs.readFile(cliChecksumFile, "utf8"),
+      ]);
+      if (cacheDoc?.stamp?.agy_cli_builtin_checksum !== liveChecksumRaw.trim()) {
+        needsBackgroundSync = true;
+      }
+    }
+  } catch {
+    // Ignore transient read errors
+  }
+
+  return {
+    signature: [...fileParts, ...dirParts].join("|"),
+    needsBackgroundSync,
+  };
+}
+
+let slashCatalogInFlight = new Map<
+  string,
+  Promise<{
+    unchanged: boolean;
+    signature: string;
+    pinnedSlashCommands: string[];
+    disabledSlashCommands: string[];
+    commands: SlashAutocompleteCatalogEntry[];
+    needsBackgroundSync: boolean;
+  }>
+>();
+
+export async function buildSlashAutocompleteCatalog(options?: {
+  homeDir?: string;
+  cwd?: string;
+  knownSignature?: string;
+}): Promise<{
+  unchanged: boolean;
+  signature: string;
+  pinnedSlashCommands: string[];
+  disabledSlashCommands: string[];
+  commands: SlashAutocompleteCatalogEntry[];
+  needsBackgroundSync: boolean;
+}> {
+  const home = options?.homeDir || os.homedir();
+  const cwd = (options?.cwd || "").trim();
+  const { signature, needsBackgroundSync } = await computeSlashAutocompleteSignatureAsync(home, cwd);
+  const cacheKey = `${home}::${cwd}`;
+
+  if (options?.knownSignature && options.knownSignature === signature) {
+    return {
+      unchanged: true,
+      signature,
+      pinnedSlashCommands: [],
+      disabledSlashCommands: [],
+      commands: [],
+      needsBackgroundSync,
+    };
+  }
+
+  if (
+    cachedSlashAutocompleteSnap &&
+    cachedSlashAutocompleteSnap.cacheKey === cacheKey &&
+    cachedSlashAutocompleteSnap.signature === signature
+  ) {
+    return {
+      unchanged: false,
+      signature,
+      pinnedSlashCommands: cachedSlashAutocompleteSnap.pinnedSlashCommands,
+      disabledSlashCommands: cachedSlashAutocompleteSnap.disabledSlashCommands,
+      commands: cachedSlashAutocompleteSnap.commands,
+      needsBackgroundSync,
+    };
+  }
+
+  const flightKey = `${cacheKey}::${signature}`;
+  const existingFlight = slashCatalogInFlight.get(flightKey);
+  if (existingFlight) return existingFlight;
+
+  const work = (async () => {
+    let pinnedList = [...DEFAULT_PINNED_SLASH];
+    let disabledList: string[] = [];
+
+    const patchCfgPath = path.join(home, ".config", "vec", "paseo-patches.json");
+    const cacheFile = path.join(home, ".paseo", "vec-patches", "subharness-slash-cache.json");
+    const cfgJson = path.join(home, ".gemini", "config", "config.json");
+    const cpJson = path.join(home, ".claude", "plugins", "installed_plugins.json");
+
+    const [patchDoc, cacheDoc, agyCfgDoc, cpDoc] = await Promise.all([
+      readJsonFileCached<{ pinned_slash_commands?: unknown[]; disabled_slash_commands?: unknown[] }>(
+        patchCfgPath,
+        { statTtlMs: 2_000 },
+      ),
+      readJsonFileCached<{ agy_native_commands?: Array<{ name?: unknown; description?: unknown }> }>(
+        cacheFile,
+        { statTtlMs: 2_000 },
+      ),
+      readJsonFileCached<{ plugins?: Record<string, { enabled?: boolean }> }>(cfgJson, {
+        statTtlMs: 2_000,
+      }),
+      readJsonFileCached<{ plugins?: Record<string, unknown> }>(cpJson, { statTtlMs: 2_000 }),
+    ]);
+
+    if (patchDoc) {
+      if (Array.isArray(patchDoc.pinned_slash_commands)) {
+        pinnedList = patchDoc.pinned_slash_commands
+          .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          .map((x) => x.trim().toLowerCase());
+      }
+      if (Array.isArray(patchDoc.disabled_slash_commands)) {
+        disabledList = patchDoc.disabled_slash_commands
+          .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          .map((x) => x.trim().toLowerCase());
+      }
+    }
+
+    const pinnedSet = new Set(pinnedList);
+    const disabledSet = new Set(disabledList);
+    const builtins = [...CORE_SLASH_BUILTINS];
+    const builtinByName = new Map(builtins.map((b) => [b.name, b]));
+
+    if (cacheDoc && Array.isArray(cacheDoc.agy_native_commands)) {
+      for (const nc of cacheDoc.agy_native_commands) {
+        const n = typeof nc?.name === "string" ? nc.name.trim().toLowerCase() : "";
+        if (n && SLASH_SLUG_RE.test(n) && !builtinByName.has(n)) {
+          const entry = {
+            name: n,
+            description:
+              typeof nc.description === "string" && nc.description.trim()
+                ? nc.description.trim().slice(0, 160)
+                : `Run /${n} Antigravity command`,
+            argumentHint: "[task]",
+          };
+          builtins.push(entry);
+          builtinByName.set(n, entry);
+        }
+      }
+    }
+
+    const agyPluginPrefs: Record<string, { enabled?: boolean }> =
+      agyCfgDoc?.plugins && typeof agyCfgDoc.plugins === "object" ? agyCfgDoc.plugins : {};
+
+    const discovered = new Map<string, { name: string; description: string }>();
+    const mdTasks: Array<{ mdPath: string; fallback: string; isCmd: boolean }> = [];
+
+    const queueSkillDir = async (dirPath: string, isCmd = false, allowDotSystem = false): Promise<void> => {
+      let entries: string[];
+      try {
+        entries = (await fs.readdir(dirPath)).sort();
+      } catch {
+        return;
+      }
+      for (const entry of entries.slice(0, 2000)) {
+        if (entry.startsWith(".")) {
+          if (allowDotSystem && entry === ".system") {
+            await queueSkillDir(path.join(dirPath, ".system"), false, false);
+          }
+          continue;
+        }
+        if (isCmd) {
+          if (entry.endsWith(".md")) {
+            mdTasks.push({ mdPath: path.join(dirPath, entry), fallback: entry.slice(0, -3), isCmd: true });
+          }
+          continue;
+        }
+        if (entry === "synced") {
+          let subDirs: string[] = [];
+          try {
+            subDirs = (await fs.readdir(path.join(dirPath, "synced"))).sort();
+          } catch {
+            subDirs = [];
+          }
+          for (const sub of subDirs) {
+            if (!sub.startsWith(".")) {
+              await queueSkillDir(path.join(dirPath, "synced", sub), false, false);
+            }
+          }
+          continue;
+        }
+        mdTasks.push({ mdPath: path.join(dirPath, entry, "SKILL.md"), fallback: entry, isCmd: false });
+      }
+    };
+
+    const queuePluginsRoot = async (pluginsRoot: string): Promise<void> => {
+      let pNames: string[];
+      try {
+        pNames = (await fs.readdir(pluginsRoot)).sort();
+      } catch {
+        return;
+      }
+      for (const pName of pNames.slice(0, 300)) {
+        if (pName.startsWith(".")) continue;
+        const pDir = path.join(pluginsRoot, pName);
+        const pref = agyPluginPrefs[pName];
+        if (pref && pref.enabled === false) continue;
+        if (!pref || typeof pref.enabled !== "boolean") {
+          const pj = path.join(pDir, "plugin.json");
+          const meta = await readJsonFileCached<{ disabled?: boolean }>(pj, { statTtlMs: 5_000 });
+          if (meta?.disabled === true) continue;
+        }
+        await queueSkillDir(path.join(pDir, "skills"), false, false);
+        mdTasks.push({ mdPath: path.join(pDir, "SKILL.md"), fallback: pName, isCmd: false });
+      }
+    };
+
+    if (cwd) {
+      let cur = path.resolve(cwd);
+      const homeAbs = path.resolve(home);
+      for (let d = 0; d < 3; d += 1) {
+        if (!cur || cur === "/" || cur === homeAbs) break;
+        await queueSkillDir(path.join(cur, ".agents", "skills"));
+        await queueSkillDir(path.join(cur, ".agent", "skills"));
+        await queueSkillDir(path.join(cur, "_agents", "skills"));
+        await queueSkillDir(path.join(cur, ".gemini", "skills"));
+        await queueSkillDir(path.join(cur, ".claude", "skills"));
+        await queueSkillDir(path.join(cur, ".claude", "commands"), true);
+        await queueSkillDir(path.join(cur, ".cursor", "skills"));
+        await queueSkillDir(path.join(cur, ".codex", "skills"), false, true);
+        await queuePluginsRoot(path.join(cur, ".agents", "plugins"));
+        if (await fileExists(path.join(cur, ".git"))) break;
+        const parent = path.dirname(cur);
+        if (!parent || parent === cur || parent === homeAbs) break;
+        cur = parent;
+      }
+    }
+
+    await queueSkillDir(path.join(home, ".agents", "skills"));
+    await queueSkillDir(path.join(home, ".gemini", "config", "skills"));
+    await queueSkillDir(path.join(home, ".gemini", "antigravity-cli", "skills"));
+    await queueSkillDir(path.join(home, ".gemini", "antigravity-cli", "builtin", "skills"));
+    await queueSkillDir(path.join(home, ".gemini", "antigravity", "builtin", "skills"));
+    await queueSkillDir(path.join(home, ".gemini", "antigravity-ide", "builtin", "skills"));
+    await queueSkillDir(path.join(home, ".gemini", "antigravity", "skills"));
+    await queueSkillDir(path.join(home, ".gemini", "skills"));
+    await queueSkillDir(path.join(home, ".claude", "skills"));
+    await queueSkillDir(path.join(home, ".claude", "commands"), true);
+    await queueSkillDir(path.join(home, ".codex", "skills"), false, true);
+    await queueSkillDir(path.join(home, ".cursor", "skills"));
+    await queueSkillDir(path.join(home, ".cursor", "skills-cursor"));
+
+    await queuePluginsRoot(path.join(home, ".gemini", "config", "plugins"));
+    await queuePluginsRoot(path.join(home, ".agents", "plugins"));
+    await queuePluginsRoot(path.join(home, ".gemini", "antigravity-cli", "builtin", "plugins"));
+    await queuePluginsRoot(path.join(home, ".gemini", "antigravity", "builtin", "plugins"));
+
+    if (cpDoc) {
+      const cpMap =
+        cpDoc.plugins && typeof cpDoc.plugins === "object"
+          ? cpDoc.plugins
+          : (cpDoc as Record<string, unknown>);
+      for (const val of Object.values(cpMap || {})) {
+        const records = Array.isArray(val) ? val : [val];
+        for (const rec of records) {
+          const ip = rec && typeof rec === "object" ? (rec as { installPath?: unknown }).installPath : null;
+          if (typeof ip === "string" && ip.trim()) {
+            await queueSkillDir(path.join(ip, "skills"), false, false);
+            await queueSkillDir(path.join(ip, "commands"), true, false);
+          }
+        }
+      }
+    }
+
+    // Read all frontmatter headers with bounded concurrency (preserves deterministic priority order)
+    const parsedHeaders = await runWithConcurrency(mdTasks, 24, async ({ mdPath, fallback, isCmd }) => {
+      let fh: fs.FileHandle | null = null;
+      try {
+        fh = await fs.open(mdPath, "r");
+        const st = await fh.stat();
+        if (!st.isFile() || st.size > 256 * 1024) return null;
+        const buf = Buffer.allocUnsafe(Math.min(4096, st.size));
+        const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+        const head = buf.subarray(0, bytesRead).toString("utf8");
+        return parseSkillFrontmatterMetaNode(head, fallback, isCmd ? "Run" : "Invoke");
+      } catch {
+        return null;
+      } finally {
+        await fh?.close();
+      }
+    });
+
+    for (const meta of parsedHeaders) {
+      if (!meta || meta.disabled || !meta.slug || builtinByName.has(meta.slug) || discovered.has(meta.slug)) {
+        continue;
+      }
+      discovered.set(meta.slug, { name: meta.slug, description: meta.description });
+    }
+
+    const ordered: SlashAutocompleteCatalogEntry[] = [];
+    const emitted = new Set<string>();
+    const pushSlug = (slug: string): void => {
+      if (emitted.has(slug) || disabledSet.has(slug)) return;
+      const b = builtinByName.get(slug);
+      if (b) {
+        emitted.add(slug);
+        ordered.push({
+          name: b.name,
+          description: b.description,
+          argumentHint: b.argumentHint,
+          kind: "skill",
+          pinned: pinnedSet.has(slug),
+        });
+        return;
+      }
+      const d = discovered.get(slug);
+      if (d) {
+        emitted.add(slug);
+        ordered.push({
+          name: d.name,
+          description: d.description,
+          argumentHint: "",
+          kind: "skill",
+          pinned: pinnedSet.has(slug),
+        });
+      }
+    };
+
+    for (const p of pinnedList) pushSlug(p);
+    for (const b of builtins) pushSlug(b.name);
+    for (const slug of discovered.keys()) pushSlug(slug);
+
+    cachedSlashAutocompleteSnap = {
+      cacheKey,
+      signature,
+      pinnedSlashCommands: pinnedList,
+      disabledSlashCommands: disabledList,
+      commands: ordered,
+    };
+
+    return {
+      unchanged: false,
+      signature,
+      pinnedSlashCommands: pinnedList,
+      disabledSlashCommands: disabledList,
+      commands: ordered,
+      needsBackgroundSync,
+    };
+  })().finally(() => {
+    if (slashCatalogInFlight.get(flightKey) === work) {
+      slashCatalogInFlight.delete(flightKey);
+    }
+  });
+
+  slashCatalogInFlight.set(flightKey, work);
+  return work;
+}
+
+export async function handleListSlashAutocompleteCatalog(
+  input: RpcInput<typeof listSlashAutocompleteCatalogRpc>,
+  _context: PluginHandlerContext,
+) {
+  const res = await buildSlashAutocompleteCatalog({
+    knownSignature: input.knownSignature,
+    cwd: input.cwd,
+  });
+  const now = Date.now();
+  if (
+    res.needsBackgroundSync &&
+    !bgSubharnessSyncInFlight &&
+    now - lastBgSubharnessSyncAtMs >= 60_000 &&
+    (await fileExists(ANTIGRAVITY_OPS_BIN))
+  ) {
+    bgSubharnessSyncInFlight = true;
+    lastBgSubharnessSyncAtMs = now;
+    void execCommand(ANTIGRAVITY_OPS_BIN, ["slash", "sync", "--json"], {
+      timeout: 30_000,
+      env: { ...process.env, VEC_PASEO_NO_RESTART: "1" },
+    })
+      .catch(() => {})
+      .finally(() => {
+        bgSubharnessSyncInFlight = false;
+      });
+  }
+  return {
+    unchanged: res.unchanged,
+    signature: res.signature,
+    pinnedSlashCommands: res.pinnedSlashCommands,
+    disabledSlashCommands: res.disabledSlashCommands,
+    commands: res.commands,
+  };
 }
 
 export async function handleManageWritebackHook(
@@ -1262,262 +3082,51 @@ export async function handleManageWritebackHook(
   }
 }
 
-function normalizeTimelineItems(rawItems: unknown): SubagentTimelineItem[] {
-  if (!Array.isArray(rawItems)) return [];
-  const out: SubagentTimelineItem[] = [];
-  for (const r of rawItems) {
-    if (!r || typeof r !== "object") continue;
-    const obj = r as Record<string, unknown>;
-    const rawType = String(obj.type ?? "assistant_message");
-    const type: "user_message" | "assistant_message" | "tool_call" =
-      rawType === "user_message" || rawType === "tool_call" ? rawType : "assistant_message";
-    out.push({
-      id: String(obj.id ?? ""),
-      stepIndex: Number(obj.stepIndex ?? 0),
-      type,
-      name: typeof obj.name === "string" ? obj.name : undefined,
-      summary: typeof obj.summary === "string" ? obj.summary : undefined,
-      text: typeof obj.text === "string" ? obj.text : undefined,
-      sender: typeof obj.sender === "string" ? obj.sender : undefined,
-      childConversationId:
-        typeof obj.childConversationId === "string" ? obj.childConversationId : null,
-      subAgentType: typeof obj.subAgentType === "string" ? obj.subAgentType : null,
-      timestamp: typeof obj.timestamp === "string" ? obj.timestamp : null,
-    });
+const SUBAGENT_RPC_SWR_MAX_STALE_MS = 300_000;
+
+type SubagentRpcPayload = Awaited<ReturnType<typeof executeManageSubagentsNative>>;
+
+interface SubagentRpcCacheEntry {
+  fetchedAtMs: number;
+  hasRunning: boolean;
+  payload: SubagentRpcPayload;
+  inFlight?: Promise<SubagentRpcPayload>;
+}
+
+const SUBAGENT_RPC_CACHE = new Map<string, SubagentRpcCacheEntry>();
+const MAX_SUBAGENT_ROW_SET_CACHE_ENTRIES = 50;
+const SUBAGENT_ROW_SET_CACHE_KEYS = new Set<string>();
+
+function isRowSetCacheInput(input: RpcInput<typeof manageSubagentsRpc>): boolean {
+  return Boolean(input.includeWorkspaceIds && input.includeWorkspaceIds.length > 0);
+}
+
+function touchSubagentRowSetCacheKey(cacheKey: string, isRowSet: boolean): void {
+  if (!isRowSet) return;
+  if (SUBAGENT_ROW_SET_CACHE_KEYS.has(cacheKey)) {
+    SUBAGENT_ROW_SET_CACHE_KEYS.delete(cacheKey);
   }
-  return out;
-}
-
-function normalizeTimersAndTasks(rawItems: unknown): SubagentTimerOrTaskNode[] {
-  if (!Array.isArray(rawItems)) return [];
-  const out: SubagentTimerOrTaskNode[] = [];
-  for (const r of rawItems) {
-    if (!r || typeof r !== "object") continue;
-    const obj = r as Record<string, unknown>;
-    const rawKind = String(obj.kind ?? "timer");
-    const kind: "timer" | "background_task" =
-      rawKind === "background_task" ? "background_task" : "timer";
-    const rawSt = String(obj.status ?? "completed");
-    const status: "running" | "completed" | "canceled" =
-      rawSt === "running" || rawSt === "canceled" ? rawSt : "completed";
-    out.push({
-      id: String(obj.id ?? ""),
-      taskId: String(obj.taskId ?? ""),
-      kind,
-      stepIndex: Number(obj.stepIndex ?? 0),
-      durationSeconds: typeof obj.durationSeconds === "number" ? obj.durationSeconds : null,
-      cronExpression: typeof obj.cronExpression === "string" ? obj.cronExpression : null,
-      timerCondition: typeof obj.timerCondition === "string" ? obj.timerCondition : null,
-      prompt: String(obj.prompt ?? ""),
-      status,
-      timestamp: typeof obj.timestamp === "string" ? obj.timestamp : null,
-    });
+  SUBAGENT_ROW_SET_CACHE_KEYS.add(cacheKey);
+  while (SUBAGENT_ROW_SET_CACHE_KEYS.size > MAX_SUBAGENT_ROW_SET_CACHE_ENTRIES) {
+    const oldest = SUBAGENT_ROW_SET_CACHE_KEYS.values().next().value;
+    if (oldest === undefined) break;
+    SUBAGENT_ROW_SET_CACHE_KEYS.delete(oldest);
+    SUBAGENT_RPC_CACHE.delete(oldest);
   }
-  return out;
 }
 
-function normalizeFlatSubagentNode(raw: unknown): FlatSubagentNode | null {
-  if (!raw || typeof raw !== "object") return null;
-  const n = raw as Record<string, unknown>;
-  const rawStatus = String(n.status ?? "completed");
-  const status: "running" | "completed" | "failed" =
-    rawStatus === "running" || rawStatus === "failed" ? rawStatus : "completed";
-  return {
-    conversationId: String(n.conversationId ?? ""),
-    parentConversationId: String(n.parentConversationId ?? ""),
-    depth: Number(n.depth ?? 1),
-    toolCallId: typeof n.toolCallId === "string" ? n.toolCallId : null,
-    stepIndex: typeof n.stepIndex === "number" ? n.stepIndex : null,
-    subAgentType: String(n.subAgentType ?? "subagent"),
-    role: String(n.role ?? ""),
-    promptPreview: String(n.promptPreview ?? n.firstPromptPreview ?? ""),
-    status,
-    badge: String(n.badge ?? `[${status === "running" ? "Running" : status === "failed" ? "Failed" : "Done"}]`),
-    stepCount: Number(n.stepCount ?? 0),
-    toolCallCount: Number(n.toolCallCount ?? 0),
-    lastToolName: String(n.lastToolName ?? ""),
-    lastMessagePreview: String(n.lastMessagePreview ?? ""),
-    lastErrorText: String(n.lastErrorText ?? ""),
-    updatedAt: String(n.updatedAt ?? ""),
-    mtimeAgeSeconds: Number(n.mtimeAgeSeconds ?? 0),
-    transcriptPath: String(n.transcriptPath ?? ""),
-    nestedSubagentCount: Number(n.nestedSubagentCount ?? 0),
-    nestedRunningCount: Number(n.nestedRunningCount ?? 0),
-    timersAndTasks: normalizeTimersAndTasks(n.timersAndTasks),
-    timeline: normalizeTimelineItems(n.timeline),
-  };
+export function getSubagentRowSetCacheSizeForTesting(): number {
+  return SUBAGENT_ROW_SET_CACHE_KEYS.size;
 }
 
-interface AgentSubagentIndexEntry {
-  agentId: string;
-  workspaceId: string;
-  provider: string;
-  conversationId: string | null;
+export function resetSubagentRpcCacheForTesting(): void {
+  SUBAGENT_RPC_CACHE.clear();
+  SUBAGENT_ROW_SET_CACHE_KEYS.clear();
+  resetSubagentNativeCacheForTesting();
 }
-
-let AGENT_SUBAGENT_INDEX_CACHE: {
-  builtAtMs: number;
-  byAgentId: Map<string, AgentSubagentIndexEntry>;
-  byWorkspaceId: Map<string, AgentSubagentIndexEntry[]>;
-} | null = null;
-
-const TRANSCRIPT_ACTIVITY_CACHE = new Map<
-  string,
-  { mtimeMs: number; size: number; hasActivity: boolean }
->();
-
-const SUBAGENT_RPC_CACHE = new Map<
-  string,
-  {
-    fetchedAtMs: number;
-    hasRunning: boolean;
-    payload: Awaited<ReturnType<typeof executeManageSubagentsCli>>;
-    inFlight?: Promise<Awaited<ReturnType<typeof executeManageSubagentsCli>>>;
-  }
->();
 
 function normalizeServerWorkspaceKey(raw?: string | null): string {
-  return (raw ?? "").trim().replace(/^[^:]+:/, "").trim();
-}
-
-let AGENT_SUBAGENT_INDEX_IN_FLIGHT: Promise<{
-  byAgentId: Map<string, AgentSubagentIndexEntry>;
-  byWorkspaceId: Map<string, AgentSubagentIndexEntry[]>;
-}> | null = null;
-
-async function buildAgentSubagentIndex(): Promise<{
-  byAgentId: Map<string, AgentSubagentIndexEntry>;
-  byWorkspaceId: Map<string, AgentSubagentIndexEntry[]>;
-}> {
-  const byAgentId = new Map<string, AgentSubagentIndexEntry>();
-  const byWorkspaceId = new Map<string, AgentSubagentIndexEntry[]>();
-  const agentsRoot = path.join(os.homedir(), ".paseo", "agents");
-  try {
-    const buckets = await fs.readdir(agentsRoot, { withFileTypes: true });
-    await Promise.all(
-      buckets.map(async (bucket) => {
-        if (!bucket.isDirectory() || bucket.name === "archived") return;
-        const bPath = path.join(agentsRoot, bucket.name);
-        let files: string[] = [];
-        try {
-          files = await fs.readdir(bPath);
-        } catch {
-          return;
-        }
-        await Promise.all(
-          files.map(async (f) => {
-            if (!f.endsWith(".json")) return;
-            try {
-              const rec = JSON.parse(
-                await fs.readFile(path.join(bPath, f), "utf8"),
-              ) as FullRawAgentRecord;
-              const aid = (rec.id ?? "").trim();
-              if (!aid || rec.archivedAt) return;
-              const wsKey = normalizeServerWorkspaceKey(rec.workspaceId);
-              const cid = extractProviderSessionId(rec);
-              const entry: AgentSubagentIndexEntry = {
-                agentId: aid,
-                workspaceId: wsKey,
-                provider: String(rec.provider ?? ""),
-                conversationId: cid,
-              };
-              byAgentId.set(aid, entry);
-              if (wsKey) {
-                const list = byWorkspaceId.get(wsKey) ?? [];
-                list.push(entry);
-                byWorkspaceId.set(wsKey, list);
-              }
-            } catch {
-              // ignore
-            }
-          }),
-        );
-      }),
-    );
-  } catch {
-    // ignore
-  }
-  AGENT_SUBAGENT_INDEX_CACHE = { builtAtMs: Date.now(), byAgentId, byWorkspaceId };
-  return AGENT_SUBAGENT_INDEX_CACHE;
-}
-
-async function getAgentSubagentIndex(): Promise<{
-  byAgentId: Map<string, AgentSubagentIndexEntry>;
-  byWorkspaceId: Map<string, AgentSubagentIndexEntry[]>;
-}> {
-  const now = Date.now();
-  if (AGENT_SUBAGENT_INDEX_CACHE) {
-    if (now - AGENT_SUBAGENT_INDEX_CACHE.builtAtMs >= 15_000 && !AGENT_SUBAGENT_INDEX_IN_FLIGHT) {
-      AGENT_SUBAGENT_INDEX_IN_FLIGHT = buildAgentSubagentIndex().finally(() => {
-        AGENT_SUBAGENT_INDEX_IN_FLIGHT = null;
-      });
-    }
-    return AGENT_SUBAGENT_INDEX_CACHE;
-  }
-  if (!AGENT_SUBAGENT_INDEX_IN_FLIGHT) {
-    AGENT_SUBAGENT_INDEX_IN_FLIGHT = buildAgentSubagentIndex().finally(() => {
-      AGENT_SUBAGENT_INDEX_IN_FLIGHT = null;
-    });
-  }
-  return AGENT_SUBAGENT_INDEX_IN_FLIGHT;
-}
-
-async function hasTranscriptSubagentOrTimerActivity(conversationId: string): Promise<boolean> {
-  const cid = conversationId.trim();
-  if (!cid || !/^[A-Za-z0-9-]+$/.test(cid)) return false;
-  const home = os.homedir();
-  const candidates = [
-    path.join(
-      home,
-      ".gemini",
-      "antigravity-cli",
-      "brain",
-      cid,
-      ".system_generated",
-      "logs",
-      "transcript.jsonl",
-    ),
-    path.join(
-      home,
-      ".gemini",
-      "antigravity",
-      "brain",
-      cid,
-      ".system_generated",
-      "logs",
-      "transcript.jsonl",
-    ),
-  ];
-  for (const tPath of candidates) {
-    try {
-      const st = await fs.stat(tPath);
-      const cached = TRANSCRIPT_ACTIVITY_CACHE.get(tPath);
-      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-        if (cached.hasActivity) return true;
-        continue;
-      }
-      const raw = await fs.readFile(tPath, "utf8");
-      const swarmMembersPath = path.join(path.dirname(path.dirname(tPath)), "swarm", "members.json");
-      let hasSwarmMembers = false;
-      try {
-        await fs.access(swarmMembersPath);
-        hasSwarmMembers = true;
-      } catch {
-        hasSwarmMembers = false;
-      }
-      const hasActivity =
-        hasSwarmMembers || /"name"\s*:\s*"(?:invoke_subagent|swarm)"/.test(raw);
-      TRANSCRIPT_ACTIVITY_CACHE.set(tPath, {
-        mtimeMs: st.mtimeMs,
-        size: st.size,
-        hasActivity,
-      });
-      if (hasActivity) return true;
-    } catch {
-      // file does not exist
-    }
-  }
-  return false;
+  return normalizeAgentWorkspaceKey(raw);
 }
 
 async function canSmartSkipSubagentCli(input: RpcInput<typeof manageSubagentsRpc>): Promise<boolean> {
@@ -1528,29 +3137,29 @@ async function canSmartSkipSubagentCli(input: RpcInput<typeof manageSubagentsRpc
   const reqWs = normalizeServerWorkspaceKey(input.workspaceId);
   if (!reqAgent && !reqWs) return false;
 
-  const idx = await getAgentSubagentIndex();
-  const candidates: AgentSubagentIndexEntry[] = [];
+  const idx = await getAgentIndex();
+  const candidates: CachedAgentRecord[] = [];
   if (reqAgent) {
-    const exact = idx.byAgentId.get(reqAgent);
-    if (exact) {
+    const exact = idx.byId.get(reqAgent);
+    if (exact && !exact.archived) {
       candidates.push(exact);
     } else {
-      for (const entry of idx.byAgentId.values()) {
-        if (entry.agentId.startsWith(reqAgent)) candidates.push(entry);
+      for (const entry of idx.activeRecords) {
+        if (entry.id.startsWith(reqAgent)) candidates.push(entry);
       }
     }
   }
   if (reqWs) {
-    const wsEntries = idx.byWorkspaceId.get(reqWs) ?? [];
+    const wsEntries = idx.byNormalizedWorkspaceId.get(reqWs) ?? [];
     for (const entry of wsEntries) {
-      if (!candidates.some((c) => c.agentId === entry.agentId)) {
+      if (!entry.archived && !candidates.some((c) => c.id === entry.id)) {
         candidates.push(entry);
       }
     }
   }
   if (reqAgent.startsWith("vec-subagent:")) {
     const subCid = reqAgent.slice("vec-subagent:".length).trim();
-    if (subCid && (await hasTranscriptSubagentOrTimerActivity(subCid))) {
+    if (subCid && (await transcriptHasSubagentOrSwarmActivity(subCid))) {
       return false;
     }
     if (!reqWs) return true;
@@ -1561,118 +3170,226 @@ async function canSmartSkipSubagentCli(input: RpcInput<typeof manageSubagentsRpc
   }
   for (const cand of candidates) {
     if (!cand.conversationId) continue;
-    if (await hasTranscriptSubagentOrTimerActivity(cand.conversationId)) {
+    if (await transcriptHasSubagentOrSwarmActivity(cand.conversationId)) {
       return false;
     }
   }
   return true;
 }
 
-async function executeManageSubagentsCli(
-  input: RpcInput<typeof manageSubagentsRpc>,
-  startMs: number,
-) {
-  const action = input.action ?? "status";
-  const cliArgs = ["subagents", action, "--json"];
-  if (input.agentId && input.agentId.trim()) {
-    cliArgs.push("--agent", input.agentId.trim());
-  }
-  if (input.workspaceId && input.workspaceId.trim()) {
-    cliArgs.push("--workspace", input.workspaceId.trim());
-  }
-  if (input.conversationId && input.conversationId.trim()) {
-    cliArgs.push("--cid", input.conversationId.trim());
-  }
-  if (input.includeTimeline || action === "inspect" || action === "timeline") {
-    cliArgs.push("--timeline");
-  }
-  if (typeof input.limit === "number") {
-    cliArgs.push("--limit", String(input.limit));
-  }
-
-  const res = await execCommand(ANTIGRAVITY_OPS_BIN, cliArgs, { timeout: 20_000 });
-  const parsed = JSON.parse(res.stdout || "{}") as Record<string, unknown>;
-  const summaryRaw = (parsed.summary ?? {}) as Record<string, unknown>;
-  const rawTrees = Array.isArray(parsed.trees) ? parsed.trees : [];
-  const trees: SubagentAgentTree[] = rawTrees.map((t) => {
-    const tr = (t ?? {}) as Record<string, unknown>;
-    const subSum = (tr.subagentSummary ?? {}) as Record<string, unknown>;
-    const rawFlat = Array.isArray(tr.flatSubagents) ? tr.flatSubagents : [];
-    const flatSubagents: FlatSubagentNode[] = [];
-    for (const item of rawFlat) {
-      const norm = normalizeFlatSubagentNode(item);
-      if (norm) flatSubagents.push(norm);
-    }
-    return {
-      agentId: String(tr.agentId ?? ""),
-      workspaceId: String(tr.workspaceId ?? ""),
-      workspaceName: String(tr.workspaceName ?? ""),
-      title: String(tr.title ?? ""),
-      cwd: String(tr.cwd ?? ""),
-      model: String(tr.model ?? "default"),
-      agentStatus: String(tr.agentStatus ?? "idle"),
-      archived: Boolean(tr.archived ?? false),
-      rootConversationId: String(tr.rootConversationId ?? ""),
-      rootStepCount: Number(tr.rootStepCount ?? 0),
-      rootToolCallCount: Number(tr.rootToolCallCount ?? 0),
-      rootLastMessagePreview: String(tr.rootLastMessagePreview ?? ""),
-      rootTimersAndTasks: normalizeTimersAndTasks(tr.rootTimersAndTasks),
-      updatedAt: String(tr.updatedAt ?? ""),
-      subagentSummary: {
-        total: Number(subSum.total ?? flatSubagents.length),
-        running: Number(subSum.running ?? 0),
-        completed: Number(subSum.completed ?? 0),
-        failed: Number(subSum.failed ?? 0),
-        maxDepth: Number(subSum.maxDepth ?? 0),
-        totalSubagentSteps: Number(subSum.totalSubagentSteps ?? 0),
-      },
-      flatSubagents,
-      rootTimeline: normalizeTimelineItems(tr.rootTimeline),
-    };
-  });
-
-  const singleConversation = normalizeFlatSubagentNode(
-    parsed.singleConversation ?? parsed.focusedConversation,
-  );
-  const totalSubagents = Number(summaryRaw.totalSubagents ?? 0);
-  const runningSubagents = Number(summaryRaw.runningSubagents ?? 0);
-  const completedSubagents = Number(summaryRaw.completedSubagents ?? 0);
-  const failedSubagents = Number(summaryRaw.failedSubagents ?? 0);
-  const durationMs = Date.now() - startMs;
-
-  return {
-    ok: Boolean(parsed.ok ?? true),
-    action,
-    targetAgentId: typeof parsed.targetAgentId === "string" ? parsed.targetAgentId : null,
-    targetWorkspaceId:
-      typeof parsed.targetWorkspaceId === "string" ? parsed.targetWorkspaceId : null,
-    targetConversationId:
-      typeof parsed.targetConversationId === "string" ? parsed.targetConversationId : null,
-    summary: {
-      agentsWithSubagents: Number(summaryRaw.agentsWithSubagents ?? trees.length),
-      totalSubagents,
-      runningSubagents,
-      completedSubagents,
-      failedSubagents,
-    },
-    trees,
-    singleConversation,
-    message: `Subagent Tree: ${trees.length} session(s) · ${totalSubagents} subagents (Running=${runningSubagents}, Done=${completedSubagents}, Failed=${failedSubagents})`,
-    durationMs,
-  };
+function buildSubagentCacheKey(params: {
+  action: SubagentAction;
+  agentId?: string | null;
+  workspaceId?: string | null;
+  includeWorkspaceIds?: string[] | null;
+  conversationId?: string | null;
+  includeTimeline?: boolean;
+  compact?: boolean;
+  limit?: number | string | null;
+}): string {
+  const wsListKey =
+    params.includeWorkspaceIds && params.includeWorkspaceIds.length > 0
+      ? Array.from(
+          new Set(
+            params.includeWorkspaceIds
+              .map((w) => normalizeServerWorkspaceKey(w))
+              .filter(Boolean),
+          ),
+        )
+          .sort()
+          .join(",")
+      : "";
+  return `${params.action}:${(params.agentId ?? "").trim()}:${normalizeServerWorkspaceKey(
+    params.workspaceId,
+  )}:${wsListKey}:${(params.conversationId ?? "").trim()}:${Boolean(params.includeTimeline)}:${Boolean(params.compact)}:${params.limit ?? ""}`;
 }
 
-export async function handleManageSubagents(
+function populatePerScopeSubagentCache(
+  action: string,
+  input: RpcInput<typeof manageSubagentsRpc>,
+  payload: SubagentRpcPayload,
+  finishedAt: number,
+): void {
+  if (
+    action === "tree" &&
+    !input.includeTimeline &&
+    !input.agentId &&
+    !input.workspaceId &&
+    !input.conversationId
+  ) {
+    for (const tr of payload.trees) {
+      const singlePayload: SubagentRpcPayload = {
+        ...payload,
+        targetAgentId: tr.agentId,
+        targetWorkspaceId: tr.workspaceId,
+        summary: {
+          agentsWithSubagents: 1,
+          totalSubagents: tr.subagentSummary.total,
+          runningSubagents: tr.subagentSummary.running,
+          completedSubagents: tr.subagentSummary.completed,
+          failedSubagents: tr.subagentSummary.failed,
+        },
+        trees: [tr],
+      };
+      const wsKey = normalizeServerWorkspaceKey(tr.workspaceId);
+      const compact = Array.isArray(input.includeWorkspaceIds);
+      for (const lim of ["", "5", "20"]) {
+        if (tr.agentId) {
+          const k = buildSubagentCacheKey({
+            action: "tree",
+            agentId: tr.agentId,
+            includeTimeline: false,
+            compact,
+            limit: lim,
+          });
+          const prev = SUBAGENT_RPC_CACHE.get(k);
+          SUBAGENT_RPC_CACHE.set(k, {
+            fetchedAtMs: finishedAt,
+            hasRunning: tr.subagentSummary.running > 0 || Boolean(tr.swarmMeta?.inProgress),
+            payload: singlePayload,
+            inFlight: prev?.inFlight,
+          });
+        }
+        if (wsKey) {
+          const k = buildSubagentCacheKey({
+            action: "tree",
+            workspaceId: wsKey,
+            includeTimeline: false,
+            compact,
+            limit: lim,
+          });
+          const prev = SUBAGENT_RPC_CACHE.get(k);
+          SUBAGENT_RPC_CACHE.set(k, {
+            fetchedAtMs: finishedAt,
+            hasRunning: tr.subagentSummary.running > 0 || Boolean(tr.swarmMeta?.inProgress),
+            payload: singlePayload,
+            inFlight: prev?.inFlight,
+          });
+        }
+        if (tr.agentId && wsKey) {
+          const k = buildSubagentCacheKey({
+            action: "tree",
+            agentId: tr.agentId,
+            workspaceId: wsKey,
+            includeTimeline: false,
+            compact,
+            limit: lim,
+          });
+          const prev = SUBAGENT_RPC_CACHE.get(k);
+          SUBAGENT_RPC_CACHE.set(k, {
+            fetchedAtMs: finishedAt,
+            hasRunning: tr.subagentSummary.running > 0 || Boolean(tr.swarmMeta?.inProgress),
+            payload: singlePayload,
+            inFlight: prev?.inFlight,
+          });
+        }
+      }
+    }
+  }
+}
+
+export interface ManageSubagentsDeps {
+  executeCli?: (
+    input: RpcInput<typeof manageSubagentsRpc>,
+    startMs: number,
+  ) => Promise<SubagentRpcPayload>;
+  canSmartSkip?: (input: RpcInput<typeof manageSubagentsRpc>) => Promise<boolean>;
+  nowMs?: () => number;
+}
+
+type SubagentAction = NonNullable<RpcInput<typeof manageSubagentsRpc>["action"]>;
+
+function startSubagentRpcRefresh(
+  cacheKey: string,
+  action: SubagentAction,
+  input: RpcInput<typeof manageSubagentsRpc>,
+  startMs: number,
+  cached: SubagentRpcCacheEntry | undefined,
+  executeCli: (
+    input: RpcInput<typeof manageSubagentsRpc>,
+    startMs: number,
+  ) => Promise<SubagentRpcPayload>,
+  nowFn: () => number,
+): Promise<SubagentRpcPayload> {
+  const isRowSet = isRowSetCacheInput(input);
+  const inFlight = executeCli(input, startMs)
+    .then((payload) => {
+      const finishedAt = nowFn();
+      SUBAGENT_RPC_CACHE.set(cacheKey, {
+        fetchedAtMs: finishedAt,
+        hasRunning:
+          payload.summary.runningSubagents > 0 ||
+          payload.trees.some((t) => Boolean(t.swarmMeta?.inProgress)),
+        payload,
+      });
+      touchSubagentRowSetCacheKey(cacheKey, isRowSet);
+      populatePerScopeSubagentCache(action, input, payload, finishedAt);
+      return payload;
+    })
+    .catch((err) => {
+      const cur = SUBAGENT_RPC_CACHE.get(cacheKey);
+      if (cur && cur.inFlight === inFlight) {
+        if (cur.fetchedAtMs > 0) {
+          SUBAGENT_RPC_CACHE.set(cacheKey, {
+            fetchedAtMs: cur.fetchedAtMs,
+            hasRunning: cur.hasRunning,
+            payload: cur.payload,
+          });
+        } else {
+          SUBAGENT_RPC_CACHE.delete(cacheKey);
+          SUBAGENT_ROW_SET_CACHE_KEYS.delete(cacheKey);
+        }
+      }
+      throw err;
+    });
+
+  SUBAGENT_RPC_CACHE.set(cacheKey, {
+    fetchedAtMs: cached?.fetchedAtMs ?? 0,
+    hasRunning: cached?.hasRunning ?? false,
+    payload:
+      cached?.payload ?? {
+        ok: true,
+        action,
+        targetAgentId: input.agentId ?? null,
+        targetWorkspaceId: input.workspaceId ?? null,
+        targetConversationId: input.conversationId ?? null,
+        summary: {
+          agentsWithSubagents: 0,
+          totalSubagents: 0,
+          runningSubagents: 0,
+          completedSubagents: 0,
+          failedSubagents: 0,
+        },
+        trees: [],
+        singleConversation: null,
+        message: "",
+        durationMs: 0,
+      },
+    inFlight,
+  });
+  touchSubagentRowSetCacheKey(cacheKey, isRowSet);
+
+  return inFlight;
+}
+
+export async function handleManageSubagentsWithDeps(
   input: RpcInput<typeof manageSubagentsRpc>,
   _context: PluginHandlerContext,
+  deps?: ManageSubagentsDeps,
 ) {
-  const startMs = Date.now();
-  const action = input.action ?? "status";
+  const nowFn = deps?.nowMs ?? Date.now;
+  const startMs = nowFn();
+  const action: SubagentAction = input.action ?? "status";
+  const skipCheck = deps?.canSmartSkip ?? canSmartSkipSubagentCli;
+  const executeCli =
+    deps?.executeCli ??
+    ((inp: RpcInput<typeof manageSubagentsRpc>, sMs: number) =>
+      executeManageSubagentsNative(inp, sMs, { nowMs: nowFn }));
   try {
     // Pattern #6 Smart Skip: if querying `tree` or `status` for a specific workspace/agent whose
-    // transcript has zero `invoke_subagent` / `schedule` calls, return empty in <1ms without spawning Python.
-    if (await canSmartSkipSubagentCli(input)) {
-      const durationMs = Date.now() - startMs;
+    // transcript has zero `invoke_subagent` / `schedule` calls, return empty in <1ms without spawning a subprocess.
+    if (await skipCheck(input)) {
+      const durationMs = Math.max(0, nowFn() - startMs);
       return {
         ok: true,
         action,
@@ -1693,110 +3410,72 @@ export async function handleManageSubagents(
       };
     }
 
-    const cacheKey = `${action}:${(input.agentId ?? "").trim()}:${normalizeServerWorkspaceKey(
-      input.workspaceId,
-    )}:${(input.conversationId ?? "").trim()}:${Boolean(input.includeTimeline)}:${input.limit ?? ""}`;
-    const now = Date.now();
+    const cacheKey = buildSubagentCacheKey({
+      action,
+      agentId: input.agentId,
+      workspaceId: input.workspaceId,
+      includeWorkspaceIds: input.includeWorkspaceIds,
+      conversationId: input.conversationId,
+      includeTimeline: input.includeTimeline,
+      compact: action === "tree" && !input.includeTimeline && Array.isArray(input.includeWorkspaceIds),
+      limit: input.limit,
+    });
+    const now = nowFn();
+    const isRowSet = isRowSetCacheInput(input);
     const cached = SUBAGENT_RPC_CACHE.get(cacheKey);
     const isBatchTree =
       action === "tree" && !input.agentId && !input.workspaceId && !input.conversationId;
     const ttlMs = cached?.hasRunning ? (isBatchTree ? 8_000 : 5_000) : 30_000;
-    if (cached && now - cached.fetchedAtMs < ttlMs) {
+    if (cached && cached.fetchedAtMs > 0 && now - cached.fetchedAtMs < ttlMs) {
+      touchSubagentRowSetCacheKey(cacheKey, isRowSet);
       return {
         ...cached.payload,
-        durationMs: Date.now() - startMs,
+        durationMs: Math.max(0, nowFn() - startMs),
       };
     }
+
+    // Stale-While-Revalidate (SWR): for non-timeline tree/status polling, serve the cached snapshot
+    // immediately (<1ms) while refreshing in the background so subprocess startup (~1.5-2.5s) never
+    // triggers `[finder.rpc-slow]` on periodic UI refreshes.
+    if (
+      cached &&
+      cached.fetchedAtMs > 0 &&
+      !input.includeTimeline &&
+      (action === "tree" || action === "status") &&
+      now - cached.fetchedAtMs < SUBAGENT_RPC_SWR_MAX_STALE_MS
+    ) {
+      if (!cached.inFlight) {
+        void startSubagentRpcRefresh(
+          cacheKey,
+          action,
+          input,
+          startMs,
+          cached,
+          executeCli,
+          nowFn,
+        ).catch(() => {});
+      }
+      return {
+        ...cached.payload,
+        durationMs: Math.max(0, nowFn() - startMs),
+      };
+    }
+
     if (cached?.inFlight) {
       return await cached.inFlight;
     }
 
-    const inFlight = executeManageSubagentsCli(input, startMs).then((payload) => {
-      const finishedAt = Date.now();
-      SUBAGENT_RPC_CACHE.set(cacheKey, {
-        fetchedAtMs: finishedAt,
-        hasRunning: payload.summary.runningSubagents > 0,
-        payload,
-      });
-      // When a batch tree call completes without timeline, pre-populate per-workspace and per-agent cache keys
-      if (
-        action === "tree" &&
-        !input.includeTimeline &&
-        !input.agentId &&
-        !input.workspaceId &&
-        !input.conversationId
-      ) {
-        for (const tr of payload.trees) {
-          const singlePayload = {
-            ...payload,
-            targetAgentId: tr.agentId,
-            targetWorkspaceId: tr.workspaceId,
-            summary: {
-              agentsWithSubagents: 1,
-              totalSubagents: tr.subagentSummary.total,
-              runningSubagents: tr.subagentSummary.running,
-              completedSubagents: tr.subagentSummary.completed,
-              failedSubagents: tr.subagentSummary.failed,
-            },
-            trees: [tr],
-          };
-          const wsKey = normalizeServerWorkspaceKey(tr.workspaceId);
-          for (const lim of ["", "5", "20"]) {
-            if (tr.agentId) {
-              SUBAGENT_RPC_CACHE.set(`tree:${tr.agentId}::false:${lim}`, {
-                fetchedAtMs: finishedAt,
-                hasRunning: tr.subagentSummary.running > 0,
-                payload: singlePayload,
-              });
-            }
-            if (wsKey) {
-              SUBAGENT_RPC_CACHE.set(`tree::${wsKey}::false:${lim}`, {
-                fetchedAtMs: finishedAt,
-                hasRunning: tr.subagentSummary.running > 0,
-                payload: singlePayload,
-              });
-            }
-            if (tr.agentId && wsKey) {
-              SUBAGENT_RPC_CACHE.set(`tree:${tr.agentId}:${wsKey}::false:${lim}`, {
-                fetchedAtMs: finishedAt,
-                hasRunning: tr.subagentSummary.running > 0,
-                payload: singlePayload,
-              });
-            }
-          }
-        }
-      }
-      return payload;
-    });
-
-    SUBAGENT_RPC_CACHE.set(cacheKey, {
-      fetchedAtMs: cached?.fetchedAtMs ?? 0,
-      hasRunning: cached?.hasRunning ?? false,
-      payload:
-        cached?.payload ?? {
-          ok: true,
-          action,
-          targetAgentId: input.agentId ?? null,
-          targetWorkspaceId: input.workspaceId ?? null,
-          targetConversationId: input.conversationId ?? null,
-          summary: {
-            agentsWithSubagents: 0,
-            totalSubagents: 0,
-            runningSubagents: 0,
-            completedSubagents: 0,
-            failedSubagents: 0,
-          },
-          trees: [],
-          singleConversation: null,
-          message: "",
-          durationMs: 0,
-        },
-      inFlight,
-    });
-
-    return await inFlight;
+    return await startSubagentRpcRefresh(
+      cacheKey,
+      action,
+      input,
+      startMs,
+      cached,
+      executeCli,
+      nowFn,
+    );
   } catch (err) {
-    const durationMs = Date.now() - startMs;
+    const durationMs = Math.max(0, nowFn() - startMs);
     const errMsg = err instanceof Error ? err.message : String(err);
     return {
       ok: false,
@@ -1817,6 +3496,13 @@ export async function handleManageSubagents(
       durationMs,
     };
   }
+}
+
+export async function handleManageSubagents(
+  input: RpcInput<typeof manageSubagentsRpc>,
+  context: PluginHandlerContext,
+) {
+  return handleManageSubagentsWithDeps(input, context);
 }
 
 interface FullRawWorkspaceRecord {
@@ -1860,6 +3546,7 @@ interface FullRawAgentRecord {
       pluginProviderPersistence?: {
         data?: {
           conversationId?: string | null;
+          sessionId?: string | null;
         };
       };
     };
@@ -1867,7 +3554,9 @@ interface FullRawAgentRecord {
 }
 
 function extractProviderSessionId(rec: FullRawAgentRecord): string | null {
-  const convId = rec.persistence?.metadata?.pluginProviderPersistence?.data?.conversationId;
+  const persisted = rec.persistence?.metadata?.pluginProviderPersistence?.data;
+  // Paseo 0.17+ ACP persistence stores the agy conversation id as data.sessionId (2026-11-22)
+  const convId = persisted?.conversationId ?? persisted?.sessionId;
   if (typeof convId === "string" && convId.trim()) {
     return convId.trim();
   }
@@ -1877,10 +3566,11 @@ function extractProviderSessionId(rec: FullRawAgentRecord): string | null {
     if (trimmed.startsWith("plugin:")) {
       try {
         const parsed = JSON.parse(trimmed.slice("plugin:".length)) as {
-          data?: { conversationId?: string };
+          data?: { conversationId?: string; sessionId?: string };
         };
-        if (parsed?.data?.conversationId) {
-          return String(parsed.data.conversationId).trim();
+        const pcid = parsed?.data?.conversationId ?? parsed?.data?.sessionId;
+        if (pcid) {
+          return String(pcid).trim();
         }
       } catch {
         // Ignore
@@ -1898,6 +3588,191 @@ interface IntakeTaskStateEntry {
   report?: string;
   agent_id?: string;
   state?: string;
+}
+
+interface ExternalConvCacheEntry {
+  fetchedAtMs: number;
+  node: SessionLineageNode | null;
+}
+
+const EXTERNAL_CONV_CACHE = new Map<string, ExternalConvCacheEntry>();
+
+function cleanExternalConversationTitle(rawText: string, fallbackId: string): string {
+  let txt = rawText
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<\/?USER_REQUEST>/gi, " ")
+    .replace(/<system starter prompt[\s\S]*?(?=<user prompt>:|$)/gi, " ")
+    .replace(/<user prompt>:\s*/gi, " ")
+    .replace(/<SKILL\b[\s\S]*?<\/SKILL>/gi, " ")
+    .replace(/^\s*[-*#>]+\s*/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!txt) return fallbackId.slice(0, 8);
+  if (txt.length > 96) txt = `${txt.slice(0, 93).trim()}...`;
+  return txt;
+}
+
+async function readHeadText(filePath: string, maxBytes = 16_384): Promise<string> {
+  const fh = await fs.open(filePath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const { bytesRead } = await fh.read(buf, 0, maxBytes, 0);
+    return buf.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    await fh.close();
+  }
+}
+
+export async function resolveExternalAntigravityConversationNode(
+  rawToken: string,
+  opts?: { homeDir?: string },
+): Promise<SessionLineageNode | null> {
+  const cleaned = rawToken
+    .trim()
+    .replace(/^[`"'(<\[]+|[`"')>\],.;:!?]+$/g, "")
+    .replace(/^conversation:\/\//i, "")
+    .replace(/^paseo:\/\/(?:agent|workspace)\//i, "")
+    .replace(/^#/, "")
+    .trim()
+    .toLowerCase();
+  if (!cleaned || !/^[0-9a-f-]{7,36}$/i.test(cleaned)) return null;
+
+  const home = opts?.homeDir ?? os.homedir();
+  const cacheKey = `${home}:${cleaned}`;
+  const cached = EXTERNAL_CONV_CACHE.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAtMs < 60_000) {
+    return cached.node;
+  }
+
+  const roots: Array<{ dir: string; source: "antigravity-ide" | "antigravity-cli" }> = [
+    { dir: path.join(home, ".gemini", "antigravity", "brain"), source: "antigravity-ide" },
+    { dir: path.join(home, ".gemini", "antigravity-cli", "brain"), source: "antigravity-cli" },
+    {
+      dir: path.join(home, ".gemini", "antigravity-cli", "conversation_vault", "transcript_shelf"),
+      source: "antigravity-cli",
+    },
+    {
+      dir: path.join(home, ".gemini", "antigravity", "conversation_vault", "transcript_shelf"),
+      source: "antigravity-ide",
+    },
+  ];
+
+  const isFullUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+    cleaned,
+  );
+
+  for (const root of roots) {
+    let matchedCid: string | null = null;
+    const candidateDir = path.join(root.dir, cleaned);
+    if (isFullUuid && (await fileExists(candidateDir))) {
+      matchedCid = cleaned;
+    } else if (!isFullUuid) {
+      try {
+        const entries = await fs.readdir(root.dir);
+        const hit = entries.find((e) => e.toLowerCase().startsWith(cleaned));
+        if (hit && /^[0-9a-f-]{8,36}$/i.test(hit)) {
+          matchedCid = hit.toLowerCase();
+        }
+      } catch {
+        // Ignore missing root
+      }
+    }
+    if (!matchedCid) continue;
+
+    const convDir = path.join(root.dir, matchedCid);
+    const tpPaths = [
+      path.join(convDir, ".system_generated", "logs", "transcript.jsonl"),
+      path.join(convDir, ".system_generated", "logs", "transcript_full.jsonl"),
+    ];
+    let title = "";
+    let updatedIso: string | null = null;
+    let mtimeMs = 0;
+
+    for (const tp of tpPaths) {
+      try {
+        const st = await fs.stat(tp);
+        mtimeMs = Math.max(mtimeMs, st.mtimeMs);
+        updatedIso = new Date(st.mtimeMs).toISOString();
+        const head = await readHeadText(tp, 16_384);
+        for (const line of head.split("\n")) {
+          if (!line.trim()) continue;
+          try {
+            const obj = JSON.parse(line) as { type?: string; content?: string };
+            if (obj.type === "USER_INPUT" && typeof obj.content === "string" && obj.content.trim()) {
+              title = cleanExternalConversationTitle(obj.content, matchedCid);
+              break;
+            }
+          } catch {
+            // Partial trailing line in 16KB head slice
+          }
+        }
+        if (title) break;
+      } catch {
+        // Try next transcript file
+      }
+    }
+
+    if (!title) {
+      for (const mdName of ["summary.md", "task.md", "findings.md"]) {
+        try {
+          const mdPath = path.join(convDir, mdName);
+          const st = await fs.stat(mdPath);
+          mtimeMs = Math.max(mtimeMs, st.mtimeMs);
+          if (!updatedIso) updatedIso = new Date(st.mtimeMs).toISOString();
+          const head = await readHeadText(mdPath, 2048);
+          const h1 = head.match(/^#\s+(.+)$/m)?.[1] ?? head;
+          title = cleanExternalConversationTitle(h1, matchedCid);
+          if (title && title !== matchedCid.slice(0, 8)) break;
+        } catch {
+          // Ignore
+        }
+      }
+    }
+
+    if (!updatedIso) {
+      try {
+        const st = await fs.stat(convDir);
+        mtimeMs = st.mtimeMs;
+        updatedIso = new Date(st.mtimeMs).toISOString();
+      } catch {
+        // Ignore
+      }
+    }
+
+    const node: SessionLineageNode = {
+      agentId: matchedCid,
+      shortId: matchedCid.slice(0, 8),
+      agentTitle: title || matchedCid.slice(0, 8),
+      workspaceId: "",
+      workspaceTitle: title || matchedCid.slice(0, 8),
+      projectId: null,
+      projectName: root.source === "antigravity-ide" ? "Antigravity IDE" : "Antigravity CLI",
+      status: mtimeMs > 0 && Date.now() - mtimeMs < 120_000 ? "running" : "done",
+      provider: root.source,
+      model: "antigravity",
+      providerSessionId: matchedCid,
+      externalSource: root.source,
+      relationKind: "referenced",
+      routedByAgentId: null,
+      createdAt: updatedIso,
+      updatedAt: updatedIso,
+      briefPath: null,
+      reportPath: null,
+      reportExists: false,
+      notionUrl: null,
+      notionTaskId: null,
+    };
+    EXTERNAL_CONV_CACHE.set(cacheKey, { fetchedAtMs: Date.now(), node });
+    return node;
+  }
+
+  EXTERNAL_CONV_CACHE.set(cacheKey, { fetchedAtMs: Date.now(), node: null });
+  return null;
+}
+
+async function loadLineageAgentRecords(agentsRoot: string): Promise<CachedAgentRecord[]> {
+  const index = await getAgentIndex({ agentsRoot });
+  return index.records;
 }
 
 export async function handleManageSessionLineage(
@@ -1931,45 +3806,52 @@ export async function handleManageSessionLineage(
       }
     }
 
-    // 1. Load projects.json & workspaces.json
+    // 1-3. Load projects.json, workspaces.json, vec-intake/state.json, shared agent index, and peer outbox in parallel
+    const agentsRoot = path.join(paseoDir, "agents");
+    const peersHome = process.env.PASEO_PEERS_USER_HOME || home;
+    const outboxDir = path.join(
+      peersHome,
+      "Library",
+      "Application Support",
+      "com.vec.paseo-peers",
+      "outbox",
+    );
+
+    const [projRaw, wsRaw, stateRaw, scannedRecords, outboxPairs] = await Promise.all([
+      readJsonFileCached<unknown>(path.join(paseoDir, "projects", "projects.json"), {
+        statTtlMs: 2_000,
+      }),
+      readJsonFileCached<unknown>(path.join(paseoDir, "projects", "workspaces.json"), {
+        statTtlMs: 2_000,
+      }),
+      readJsonFileCached<{ tasks?: Record<string, IntakeTaskStateEntry> }>(
+        path.join(paseoDir, "vec-intake", "state.json"),
+        { statTtlMs: 2_000 },
+      ),
+      loadLineageAgentRecords(agentsRoot),
+      readPeerOutboxPairsCached(outboxDir, 2_000),
+    ]);
+
     const projectsById = new Map<string, FullRawProjectRecord>();
-    try {
-      const projRaw = JSON.parse(
-        await fs.readFile(path.join(paseoDir, "projects", "projects.json"), "utf8"),
-      ) as unknown;
-      if (Array.isArray(projRaw)) {
-        for (const p of projRaw as FullRawProjectRecord[]) {
-          if (p.projectId) projectsById.set(p.projectId, p);
-        }
+    if (Array.isArray(projRaw)) {
+      for (const p of projRaw as FullRawProjectRecord[]) {
+        if (p.projectId) projectsById.set(p.projectId, p);
       }
-    } catch {
-      // Ignore
     }
 
     const workspacesById = new Map<string, FullRawWorkspaceRecord>();
-    try {
-      const wsRaw = JSON.parse(
-        await fs.readFile(path.join(paseoDir, "projects", "workspaces.json"), "utf8"),
-      ) as unknown;
-      if (Array.isArray(wsRaw)) {
-        for (const w of wsRaw as FullRawWorkspaceRecord[]) {
-          const wsId = (w.workspaceId ?? w.id ?? "").trim();
-          if (wsId) workspacesById.set(wsId, w);
-        }
+    if (Array.isArray(wsRaw)) {
+      for (const w of wsRaw as FullRawWorkspaceRecord[]) {
+        const wsId = (w.workspaceId ?? w.id ?? "").trim();
+        if (wsId) workspacesById.set(wsId, w);
       }
-    } catch {
-      // Ignore
     }
 
-    // 2. Load Intake state.json for brief/report/Notion links
     const intakeByAgentId = new Map<string, IntakeTaskStateEntry>();
     const intakeByBriefStem = new Map<string, IntakeTaskStateEntry>();
     const intakeByPageSuffix = new Map<string, IntakeTaskStateEntry>();
-    try {
-      const stateRaw = JSON.parse(
-        await fs.readFile(path.join(paseoDir, "vec-intake", "state.json"), "utf8"),
-      ) as { tasks?: Record<string, IntakeTaskStateEntry> };
-      for (const [pageId, entry] of Object.entries(stateRaw.tasks ?? {})) {
+    if (stateRaw?.tasks) {
+      for (const [pageId, entry] of Object.entries(stateRaw.tasks)) {
         const fullPageId = (entry.page_id ?? pageId).trim();
         const enriched: IntakeTaskStateEntry = { ...entry, page_id: fullPageId };
         const cleanHex = fullPageId.replace(/-/g, "").toLowerCase();
@@ -1986,53 +3868,35 @@ export async function handleManageSessionLineage(
           intakeByBriefStem.set(stem, enriched);
         }
       }
-    } catch {
-      // Ignore
     }
 
-    // 3. Scan ~/.paseo/agents/*/*.json
-    const agentsRoot = path.join(paseoDir, "agents");
-    const agentsById = new Map<string, FullRawAgentRecord>();
-    const agentsByShortId = new Map<string, FullRawAgentRecord[]>();
-    const agentsByWorkspaceId = new Map<string, FullRawAgentRecord[]>();
+    // Build O(1) lookup maps from the shared incremental agent index
+    const agentsById = new Map<string, CachedAgentRecord>();
+    const agentsByShortId = new Map<string, CachedAgentRecord[]>();
+    const agentsByWorkspaceId = new Map<string, CachedAgentRecord[]>();
+    const agentsByProviderSid = new Map<string, CachedAgentRecord>();
+    const agentsByProviderShort = new Map<string, CachedAgentRecord[]>();
+    const lineageRecords: CachedAgentRecord[] = [];
 
-    try {
-      const buckets = await fs.readdir(agentsRoot, { withFileTypes: true });
-      for (const bucket of buckets) {
-        if (!bucket.isDirectory()) continue;
-        const bPath = path.join(agentsRoot, bucket.name);
-        const files = await fs.readdir(bPath);
-        for (const f of files) {
-          if (!f.endsWith(".json")) continue;
-          try {
-            const rec = JSON.parse(
-              await fs.readFile(path.join(bPath, f), "utf8"),
-            ) as FullRawAgentRecord;
-            const aid = (rec.id ?? "").trim();
-            if (!aid) continue;
-            if (bucket.name === "archived" && !rec.archivedAt) {
-              rec.archivedAt = rec.updatedAt ?? "archived";
-            }
-            if (rec.labels?.["paseo.internal"] === "true") continue;
-            const sysPrompt = rec.config?.systemPrompt ?? "";
-            if (sysPrompt.includes("Generates a short title for a coding workspace")) continue;
-            agentsById.set(aid, rec);
-            const sid = aid.slice(0, 8);
-            const shortList = agentsByShortId.get(sid) ?? [];
-            shortList.push(rec);
-            agentsByShortId.set(sid, shortList);
-            if (!rec.archivedAt && rec.workspaceId) {
-              const wsList = agentsByWorkspaceId.get(rec.workspaceId) ?? [];
-              wsList.push(rec);
-              agentsByWorkspaceId.set(rec.workspaceId, wsList);
-            }
-          } catch {
-            // Ignore malformed agent json
-          }
-        }
+    for (const rec of scannedRecords) {
+      if (!rec.id || rec.internal || rec.isTitleGenerator) continue;
+      lineageRecords.push(rec);
+      agentsById.set(rec.id, rec);
+      const shortList = agentsByShortId.get(rec.shortId);
+      if (shortList) shortList.push(rec);
+      else agentsByShortId.set(rec.shortId, [rec]);
+      if (!rec.archived && rec.workspaceId) {
+        const wsList = agentsByWorkspaceId.get(rec.workspaceId);
+        if (wsList) wsList.push(rec);
+        else agentsByWorkspaceId.set(rec.workspaceId, [rec]);
       }
-    } catch {
-      // Ignore
+      if (rec.providerSessionId) {
+        agentsByProviderSid.set(rec.providerSessionId, rec);
+        const pShort = rec.providerSessionId.slice(0, 8).toLowerCase();
+        const pList = agentsByProviderShort.get(pShort);
+        if (pList) pList.push(rec);
+        else agentsByProviderShort.set(pShort, [rec]);
+      }
     }
 
     // 4. Auto-reconcile any active workspace whose title is null/empty ('main') using its primary agent's title
@@ -2049,12 +3913,12 @@ export async function handleManageSessionLineage(
       const curTitle = (ws.title ?? "").trim();
       if (curTitle) continue;
       const wsAgents = [...(agentsByWorkspaceId.get(wsId) ?? [])].sort((a, b) =>
-        String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? "")),
+        (a.createdAtMs ?? 0) - (b.createdAtMs ?? 0),
       );
-      const titledAgent = wsAgents.find((a) => Boolean((a.title ?? "").trim()));
-      if (!titledAgent || !titledAgent.id) continue;
+      const titledAgent = wsAgents.find((a) => Boolean(a.title));
+      if (!titledAgent) continue;
       untitledFound += 1;
-      const nextTitle = String(titledAgent.title ?? "").trim().slice(0, 80);
+      const nextTitle = (titledAgent.title ?? "").slice(0, 80);
       if (autoFixTitles || action === "reconcile") {
         try {
           await context.paseo.workspaces.ref(wsId).setTitle(nextTitle);
@@ -2086,58 +3950,154 @@ export async function handleManageSessionLineage(
       }
     }
 
-    const resolveAgentByIdOrPrefix = (idOrPrefix?: string | null): FullRawAgentRecord | null => {
+    const resolvePrefixCache = new Map<string, CachedAgentRecord | null>();
+    const resolveAgentByIdOrPrefix = (idOrPrefix?: string | null): CachedAgentRecord | null => {
       const needle = (idOrPrefix ?? "").trim().replace(/^#/, "");
       if (!needle) return null;
       const exact = agentsById.get(needle);
       if (exact) return exact;
+      const byProvExact = agentsByProviderSid.get(needle);
+      if (byProvExact) return byProvExact;
+      if (resolvePrefixCache.has(needle)) return resolvePrefixCache.get(needle)!;
+
+      let hit: CachedAgentRecord | null = null;
       const byShort = agentsByShortId.get(needle.slice(0, 8));
-      if (byShort && byShort.length === 1) return byShort[0];
-      for (const [id, rec] of agentsById.entries()) {
-        if (id.startsWith(needle)) return rec;
-        const pSid = extractProviderSessionId(rec);
-        if (pSid && (pSid === needle || pSid.startsWith(needle))) return rec;
+      if (byShort) {
+        if (byShort.length === 1 && (needle.length <= 8 || byShort[0]!.id.startsWith(needle))) {
+          hit = byShort[0]!;
+        } else {
+          hit = byShort.find((r) => r.id.startsWith(needle)) ?? null;
+        }
       }
-      return null;
+      if (!hit) {
+        const pShort = agentsByProviderShort.get(needle.slice(0, 8).toLowerCase());
+        if (pShort) {
+          const lowerNeedle = needle.toLowerCase();
+          hit =
+            pShort.find((r) => (r.providerSessionId ?? "").toLowerCase().startsWith(lowerNeedle)) ??
+            null;
+        }
+      }
+      if (!hit && needle.length < 8) {
+        for (const rec of lineageRecords) {
+          if (rec.id.startsWith(needle)) {
+            hit = rec;
+            break;
+          }
+          if (rec.providerSessionId && rec.providerSessionId.startsWith(needle)) {
+            hit = rec;
+            break;
+          }
+        }
+      }
+      resolvePrefixCache.set(needle, hit);
+      return hit;
     };
 
-    const isIntakeOrRoutedAgent = (rec: FullRawAgentRecord): boolean =>
-      nonSubagentRelation(rec) === "intake-routed";
+    const nonSubRelCache = new Map<string, ReturnType<typeof nonSubagentRelation>>();
+    const getNonSubRel = (rec: CachedAgentRecord) => {
+      if (nonSubRelCache.has(rec.id)) return nonSubRelCache.get(rec.id)!;
+      const rel = nonSubagentRelation(rec);
+      nonSubRelCache.set(rec.id, rel);
+      return rel;
+    };
 
-    const isColleagueLabeledAgent = (rec: FullRawAgentRecord): boolean =>
-      nonSubagentRelation(rec) === "colleague";
+    const isIntakeOrRoutedAgent = (rec: CachedAgentRecord): boolean =>
+      getNonSubRel(rec) === "intake-routed";
 
-    // Only genuine spawned subagents (not Intake queue tasks, not colleague sessions, and not referenced sessions) have a Subagent parent
-    const resolveParentOfAgent = (rec: FullRawAgentRecord): FullRawAgentRecord | null => {
-      if (nonSubagentRelation(rec) !== null) {
+    const isColleagueLabeledAgent = (rec: CachedAgentRecord): boolean =>
+      getNonSubRel(rec) === "colleague";
+
+    // Precompute intake fallbacks ONCE (O(N)) instead of rescanning/sorting all agents inside O(N) loops (O(N^2))
+    let firstRoutedByOrigin: CachedAgentRecord | null = null;
+    const latestNonIntakeRootByCwd = new Map<string, CachedAgentRecord>();
+    let latestNonIntakeRootAny: CachedAgentRecord | null = null;
+    for (const cand of lineageRecords) {
+      if (!firstRoutedByOrigin) {
+        const originId = (cand.labels?.["routed-by-agent-id"] ?? "").trim();
+        if (originId && originId !== "outside-paseo") {
+          const found = resolveAgentByIdOrPrefix(originId);
+          if (found && found.id !== cand.id) {
+            firstRoutedByOrigin = found;
+          }
+        }
+      }
+      if (!cand.archived && !isIntakeOrRoutedAgent(cand) && !isColleagueLabeledAgent(cand)) {
+        if (!latestNonIntakeRootAny || cand.updatedAtMs > latestNonIntakeRootAny.updatedAtMs) {
+          latestNonIntakeRootAny = cand;
+        }
+        const cwdKey = cand.cwd ?? "";
+        if (cwdKey) {
+          const prev = latestNonIntakeRootByCwd.get(cwdKey);
+          if (!prev || cand.updatedAtMs > prev.updatedAtMs) {
+            latestNonIntakeRootByCwd.set(cwdKey, cand);
+          }
+        }
+      }
+    }
+    const preferredCoworkCoordinator = (() => {
+      const preferred = agentsById.get("3e907bec-8da9-4d52-a28c-3fa4b4b121a5");
+      return preferred && !preferred.archived ? preferred : null;
+    })();
+
+    // Memoize earliest agent per workspace for parent-workspace resolution
+    const earliestAgentByWorkspace = new Map<string, CachedAgentRecord | null>();
+    const getEarliestWsAgent = (wsId: string): CachedAgentRecord | null => {
+      if (earliestAgentByWorkspace.has(wsId)) return earliestAgentByWorkspace.get(wsId)!;
+      const list = agentsByWorkspaceId.get(wsId);
+      if (!list || list.length === 0) {
+        earliestAgentByWorkspace.set(wsId, null);
+        return null;
+      }
+      let best = list[0]!;
+      for (let i = 1; i < list.length; i += 1) {
+        if ((list[i]!.createdAtMs ?? 0) < (best.createdAtMs ?? 0)) best = list[i]!;
+      }
+      earliestAgentByWorkspace.set(wsId, best);
+      return best;
+    };
+
+    const parentCache = new Map<string, CachedAgentRecord | null>();
+    const resolveParentOfAgent = (rec: CachedAgentRecord): CachedAgentRecord | null => {
+      if (parentCache.has(rec.id)) return parentCache.get(rec.id)!;
+      if (getNonSubRel(rec) !== null) {
+        parentCache.set(rec.id, null);
         return null;
       }
       const labels = rec.labels ?? {};
       const parentLabel = (labels["paseo.parent-agent-id"] ?? "").trim();
       if (parentLabel) {
         const found = resolveAgentByIdOrPrefix(parentLabel);
-        if (found && found.id !== rec.id) return found;
+        if (found && found.id !== rec.id) {
+          parentCache.set(rec.id, found);
+          return found;
+        }
       }
       const spawnedBy = (labels["spawned-by"] ?? "").trim();
       if (spawnedBy && spawnedBy !== "outside-paseo") {
         const found = resolveAgentByIdOrPrefix(spawnedBy);
-        if (found && found.id !== rec.id) return found;
+        if (found && found.id !== rec.id) {
+          parentCache.set(rec.id, found);
+          return found;
+        }
       }
       const parentWsId = (labels["parent-workspace"] ?? "").trim();
       if (parentWsId && parentWsId !== rec.workspaceId) {
-        const parentWsAgents = [...(agentsByWorkspaceId.get(parentWsId) ?? [])].sort((a, b) =>
-          String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? "")),
-        );
-        if (parentWsAgents[0] && parentWsAgents[0].id !== rec.id) {
-          return parentWsAgents[0];
+        const earliest = getEarliestWsAgent(parentWsId);
+        if (earliest && earliest.id !== rec.id) {
+          parentCache.set(rec.id, earliest);
+          return earliest;
         }
       }
+      parentCache.set(rec.id, null);
       return null;
     };
 
-    // For Intake-routed or Colleague sessions, resolve the triggering / initiating colleague session
-    const resolveRoutedOriginOfAgent = (rec: FullRawAgentRecord): FullRawAgentRecord | null => {
+    const routedOriginCache = new Map<string, CachedAgentRecord | null>();
+    const resolveRoutedOriginOfAgent = (rec: CachedAgentRecord): CachedAgentRecord | null => {
+      if (routedOriginCache.has(rec.id)) return routedOriginCache.get(rec.id)!;
       if (!isIntakeOrRoutedAgent(rec) && !isColleagueLabeledAgent(rec)) {
+        routedOriginCache.set(rec.id, null);
         return null;
       }
       const labels = rec.labels ?? {};
@@ -2152,49 +4112,34 @@ export async function handleManageSessionLineage(
         const cleaned = (raw ?? "").trim();
         if (!cleaned || cleaned === "outside-paseo") continue;
         const found = resolveAgentByIdOrPrefix(cleaned);
-        if (found && found.id !== rec.id) return found;
+        if (found && found.id !== rec.id) {
+          routedOriginCache.set(rec.id, found);
+          return found;
+        }
       }
 
       if (isIntakeOrRoutedAgent(rec)) {
-        // Fallback 1: check if another intake-routed session already points to a valid coordinator
-        for (const other of agentsById.values()) {
-          if (!other.id || other.id === rec.id) continue;
-          const otherOriginId = (other.labels?.["routed-by-agent-id"] ?? "").trim();
-          if (otherOriginId && otherOriginId !== "outside-paseo") {
-            const found = resolveAgentByIdOrPrefix(otherOriginId);
-            if (found && found.id !== rec.id) return found;
-          }
+        if (firstRoutedByOrigin && firstRoutedByOrigin.id !== rec.id) {
+          routedOriginCache.set(rec.id, firstRoutedByOrigin);
+          return firstRoutedByOrigin;
         }
-        // Fallback 2: explicit Cowork intake coordinator if present
-        const preferred = agentsById.get("3e907bec-8da9-4d52-a28c-3fa4b4b121a5");
-        if (preferred && preferred.id !== rec.id && !preferred.archivedAt) {
-          return preferred;
+        if (preferredCoworkCoordinator && preferredCoworkCoordinator.id !== rec.id) {
+          routedOriginCache.set(rec.id, preferredCoworkCoordinator);
+          return preferredCoworkCoordinator;
         }
-        // Fallback 3: most recent non-Intake root session in the same cwd/project
-        const recCwd = (rec.cwd ?? "").trim();
-        const sameProjectRoots = Array.from(agentsById.values()).filter(
-          (cand) =>
-            cand.id &&
-            cand.id !== rec.id &&
-            !cand.archivedAt &&
-            !isIntakeOrRoutedAgent(cand) &&
-            !isColleagueLabeledAgent(cand) &&
-            (recCwd ? (cand.cwd ?? "").trim() === recCwd : true),
-        );
-        if (sameProjectRoots.length > 0) {
-          sameProjectRoots.sort((a, b) =>
-            String(b.updatedAt ?? b.createdAt ?? "").localeCompare(
-              String(a.updatedAt ?? a.createdAt ?? ""),
-            ),
-          );
-          return sameProjectRoots[0];
+        const fallbackRoot = rec.cwd
+          ? latestNonIntakeRootByCwd.get(rec.cwd) ?? null
+          : latestNonIntakeRootAny;
+        if (fallbackRoot && fallbackRoot.id !== rec.id) {
+          routedOriginCache.set(rec.id, fallbackRoot);
+          return fallbackRoot;
         }
       }
+      routedOriginCache.set(rec.id, null);
       return null;
     };
 
-    // Load peer message outbox (`~/Library/Application Support/com.vec.paseo-peers/outbox/*.json`)
-    // to identify genuine message-exchanged Colleague sessions (`from` <-> `to`)
+    // Build genuine message-exchanged Colleague map from cached outbox pairs
     const peerExchangedByAgentId = new Map<string, Set<string>>();
     const addPeerExchange = (aId: string, bId: string) => {
       if (!aId || !bId || aId === bId) return;
@@ -2205,37 +4150,16 @@ export async function handleManageSessionLineage(
       setB.add(aId);
       peerExchangedByAgentId.set(bId, setB);
     };
-    try {
-      const peersHome = process.env.PASEO_PEERS_USER_HOME || home;
-      const outboxDir = path.join(
-        peersHome,
-        "Library",
-        "Application Support",
-        "com.vec.paseo-peers",
-        "outbox",
-      );
-      const outboxFiles = await fs.readdir(outboxDir);
-      for (const fn of outboxFiles) {
-        if (!fn.endsWith(".json")) continue;
-        try {
-          const msgRec = JSON.parse(
-            await fs.readFile(path.join(outboxDir, fn), "utf8"),
-          ) as { from?: string | null; to?: string | null; status?: string | null };
-          const fromAg = resolveAgentByIdOrPrefix(msgRec.from);
-          const toAg = resolveAgentByIdOrPrefix(msgRec.to);
-          if (fromAg?.id && toAg?.id && fromAg.id !== toAg.id) {
-            addPeerExchange(fromAg.id, toAg.id);
-          }
-        } catch {
-          // Ignore malformed outbox json
-        }
+    for (const pair of outboxPairs) {
+      const fromAg = resolveAgentByIdOrPrefix(pair.from);
+      const toAg = resolveAgentByIdOrPrefix(pair.to);
+      if (fromAg && toAg && fromAg.id !== toAg.id) {
+        addPeerExchange(fromAg.id, toAg.id);
       }
-    } catch {
-      // Ignore missing outbox directory
     }
 
     const resolveNotionTaskIdForRecord = (
-      rec: FullRawAgentRecord,
+      rec: CachedAgentRecord,
       intakeEntry?: IntakeTaskStateEntry,
     ): string | null => {
       if (intakeEntry?.page_id) {
@@ -2254,38 +4178,39 @@ export async function handleManageSessionLineage(
       return null;
     };
 
+    const nowMs = Date.now();
+    const effectiveStatusById = new Map<string, string>();
     const resolveEffectiveAgentStatus = (
-      rec: FullRawAgentRecord,
+      rec: CachedAgentRecord,
       ws?: FullRawWorkspaceRecord,
     ): string => {
-      if (rec.archivedAt || (ws?.archivedAt && !ws?.pinnedAt)) {
-        return "archived";
-      }
-      const rawStatus = String(rec.lastStatus ?? "idle")
-        .trim()
-        .toLowerCase();
-      if (rawStatus === "running" || rawStatus === "starting") {
-        const updatedMs = Date.parse(rec.updatedAt ?? rec.createdAt ?? "") || 0;
-        if (updatedMs > 0 && Date.now() - updatedMs > 120_000) {
-          return "done";
+      const cachedStatus = effectiveStatusById.get(rec.id);
+      if (cachedStatus !== undefined) return cachedStatus;
+      let status: string;
+      if (rec.archived || (ws?.archivedAt && !ws?.pinnedAt)) {
+        status = "archived";
+      } else {
+        const rawStatus = String(rec.lastStatus ?? "idle").trim().toLowerCase();
+        if (rawStatus === "running" || rawStatus === "starting") {
+          status = rec.updatedAtMs > 0 && nowMs - rec.updatedAtMs > 120_000 ? "done" : "running";
+        } else if (rawStatus === "failed" || rawStatus === "error") {
+          status = "failed";
+        } else if (rawStatus === "idle" || rawStatus === "closed" || rawStatus === "completed") {
+          status = "done";
+        } else {
+          status = rawStatus || "done";
         }
-        return "running";
       }
-      if (rawStatus === "failed" || rawStatus === "error") {
-        return "failed";
-      }
-      if (rawStatus === "idle" || rawStatus === "closed" || rawStatus === "completed") {
-        return "done";
-      }
-      return rawStatus || "done";
+      effectiveStatusById.set(rec.id, status);
+      return status;
     };
 
-    const toLineageNode = async (rec: FullRawAgentRecord): Promise<SessionLineageNode> => {
-      const aid = String(rec.id ?? "");
-      const wsId = String(rec.workspaceId ?? "");
-      const ws = workspacesById.get(wsId);
+    const toLineageNode = async (rec: CachedAgentRecord): Promise<SessionLineageNode> => {
+      const aid = rec.id;
+      const wsId = rec.workspaceId ?? "";
+      const ws = wsId ? workspacesById.get(wsId) : undefined;
       const proj = ws?.projectId ? projectsById.get(ws.projectId) : undefined;
-      const agentTitle = String(rec.title ?? "").trim() || aid.slice(0, 8);
+      const agentTitle = rec.title || rec.shortId;
       const workspaceTitle =
         String(ws?.title ?? "").trim() ||
         (ws?.displayName && ws.displayName !== "main" ? String(ws.displayName) : agentTitle);
@@ -2297,12 +4222,12 @@ export async function handleManageSessionLineage(
       const briefStem = (labels.brief ?? "").trim();
       const intakeEntry =
         intakeByAgentId.get(aid) ??
-        intakeByAgentId.get(aid.slice(0, 8)) ??
+        intakeByAgentId.get(rec.shortId) ??
         (briefStem ? intakeByBriefStem.get(briefStem) : undefined);
 
       let briefPath: string | null = intakeEntry?.brief ?? null;
       let reportPath: string | null = intakeEntry?.report ?? null;
-      const cwdDir = typeof rec.cwd === "string" && rec.cwd.trim() ? rec.cwd.trim() : "";
+      const cwdDir = rec.cwd ?? "";
       if (!briefPath && briefStem) {
         const briefCandidates = [
           path.join(paseoDir, "vec-intake", "briefs", `${briefStem}.md`),
@@ -2359,20 +4284,20 @@ export async function handleManageSessionLineage(
 
       return {
         agentId: aid,
-        shortId: aid.slice(0, 8),
+        shortId: rec.shortId,
         agentTitle,
         workspaceId: wsId,
         workspaceTitle,
         projectId: ws?.projectId ?? null,
         projectName,
         status: resolveEffectiveAgentStatus(rec, ws),
-        provider: String(rec.provider ?? "antigravity"),
-        model: String(rec.config?.model ?? "default"),
-        providerSessionId: extractProviderSessionId(rec),
+        provider: rec.provider || "antigravity",
+        model: rec.model ?? "default",
+        providerSessionId: rec.providerSessionId,
         relationKind: defaultRelKind,
         routedByAgentId: originRec?.id ?? null,
-        createdAt: rec.createdAt ?? null,
-        updatedAt: rec.updatedAt ?? null,
+        createdAt: rec.createdAt,
+        updatedAt: rec.updatedAt,
         briefPath,
         reportPath,
         reportExists,
@@ -2381,12 +4306,12 @@ export async function handleManageSessionLineage(
       };
     };
 
-    const toLightDirectoryNode = (rec: FullRawAgentRecord): SessionLineageNode => {
-      const aid = String(rec.id ?? "");
-      const wsId = String(rec.workspaceId ?? "");
-      const ws = workspacesById.get(wsId);
+    const toLightDirectoryNode = (rec: CachedAgentRecord): SessionLineageNode => {
+      const aid = rec.id;
+      const wsId = rec.workspaceId ?? "";
+      const ws = wsId ? workspacesById.get(wsId) : undefined;
       const proj = ws?.projectId ? projectsById.get(ws.projectId) : undefined;
-      const agentTitle = String(rec.title ?? "").trim() || aid.slice(0, 8);
+      const agentTitle = rec.title || rec.shortId;
       const workspaceTitle =
         String(ws?.title ?? "").trim() ||
         (ws?.displayName && ws.displayName !== "main" ? String(ws.displayName) : agentTitle);
@@ -2396,7 +4321,7 @@ export async function handleManageSessionLineage(
       const briefStem = (rec.labels?.brief ?? "").trim();
       const intakeEntry =
         intakeByAgentId.get(aid) ??
-        intakeByAgentId.get(aid.slice(0, 8)) ??
+        intakeByAgentId.get(rec.shortId) ??
         (briefStem ? intakeByBriefStem.get(briefStem) : undefined);
       const notionTaskId = resolveNotionTaskIdForRecord(rec, intakeEntry);
       const notionUrl =
@@ -2412,20 +4337,20 @@ export async function handleManageSessionLineage(
             : "project-peer";
       return {
         agentId: aid,
-        shortId: aid.slice(0, 8),
+        shortId: rec.shortId,
         agentTitle,
         workspaceId: wsId,
         workspaceTitle,
         projectId: ws?.projectId ?? null,
         projectName,
         status: resolveEffectiveAgentStatus(rec, ws),
-        provider: String(rec.provider ?? "antigravity"),
-        model: String(rec.config?.model ?? "default"),
-        providerSessionId: extractProviderSessionId(rec),
+        provider: rec.provider || "antigravity",
+        model: rec.model ?? "default",
+        providerSessionId: rec.providerSessionId,
         relationKind: defaultRelKind,
         routedByAgentId: null,
-        createdAt: rec.createdAt ?? null,
-        updatedAt: rec.updatedAt ?? null,
+        createdAt: rec.createdAt,
+        updatedAt: rec.updatedAt,
         briefPath: intakeEntry?.brief ?? null,
         reportPath: intakeEntry?.report ?? null,
         reportExists: false,
@@ -2435,7 +4360,7 @@ export async function handleManageSessionLineage(
     };
 
     // 5. Resolve target current agent
-    let currentAgent: FullRawAgentRecord | null = null;
+    let currentAgent: CachedAgentRecord | null = null;
     const targetWs = input.workspaceId
       ? input.workspaceId.replace(/^[^:]+:/, "").trim()
       : "";
@@ -2449,8 +4374,8 @@ export async function handleManageSessionLineage(
       }
     }
     if (!currentAgent && targetWs) {
-      const wsAgents = [...(agentsByWorkspaceId.get(targetWs) ?? [])].sort((a, b) =>
-        String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? "")),
+      const wsAgents = [...(agentsByWorkspaceId.get(targetWs) ?? [])].sort(
+        (a, b) => (a.createdAtMs ?? 0) - (b.createdAtMs ?? 0),
       );
       currentAgent =
         wsAgents.find((a) => {
@@ -2469,37 +4394,37 @@ export async function handleManageSessionLineage(
     const siblingNodes: SessionLineageNode[] = [];
     const projectPeerNodes: SessionLineageNode[] = [];
 
-    if (currentAgent && currentAgent.id) {
+    if (currentAgent) {
       currentNode = await toLineageNode(currentAgent);
       const parentRec = resolveParentOfAgent(currentAgent);
+      const currentOriginRec = parentRec ? null : resolveRoutedOriginOfAgent(currentAgent);
       if (parentRec) {
         parentNode = { ...(await toLineageNode(parentRec)), relationKind: "parent" };
-      } else {
-        const originRec = resolveRoutedOriginOfAgent(currentAgent);
-        if (originRec) {
-          routedOriginNode = {
-            ...(await toLineageNode(originRec)),
-            relationKind: isIntakeOrRoutedAgent(currentAgent) ? "intake-routed" : "colleague",
-          };
-        }
+      } else if (currentOriginRec) {
+        routedOriginNode = {
+          ...(await toLineageNode(currentOriginRec)),
+          relationKind: isIntakeOrRoutedAgent(currentAgent) ? "intake-routed" : "colleague",
+        };
       }
 
       const curId = currentAgent.id;
       const curWsId = currentAgent.workspaceId ?? "";
       const curWs = curWsId ? workspacesById.get(curWsId) : undefined;
       const curProjectId = curWs?.projectId ?? null;
-      const curCwd = (currentAgent.cwd ?? "").trim();
+      const curCwd = currentAgent.cwd ?? "";
+      const curIsColleague = isColleagueLabeledAgent(currentAgent);
+      const curColleagueOriginId = curIsColleague ? resolveRoutedOriginOfAgent(currentAgent)?.id ?? null : null;
       const exchangedPeerIds = peerExchangedByAgentId.get(curId) ?? new Set<string>();
-      const rawChildren: FullRawAgentRecord[] = [];
-      const rawColleagues: FullRawAgentRecord[] = [];
-      const rawSiblings: FullRawAgentRecord[] = [];
-      const rawProjectPeers: FullRawAgentRecord[] = [];
+      const rawChildren: CachedAgentRecord[] = [];
+      const rawColleagues: CachedAgentRecord[] = [];
+      const rawSiblings: CachedAgentRecord[] = [];
+      const rawProjectPeers: CachedAgentRecord[] = [];
 
-      for (const candidate of agentsById.values()) {
-        if (!candidate.id || candidate.id === curId) continue;
+      for (const candidate of lineageRecords) {
+        if (candidate.id === curId) continue;
         const candWs = candidate.workspaceId ? workspacesById.get(candidate.workspaceId) : undefined;
         const isArchivedCandidate = Boolean(
-          candidate.archivedAt || (candWs?.archivedAt && !candWs?.pinnedAt),
+          candidate.archived || (candWs?.archivedAt && !candWs?.pinnedAt),
         );
 
         const candParent = resolveParentOfAgent(candidate);
@@ -2514,12 +4439,10 @@ export async function handleManageSessionLineage(
               (curWsId && candParentWs === curWsId && candidate.workspaceId !== curWsId),
           );
 
-        const candOrigin = resolveRoutedOriginOfAgent(candidate);
         const isColleagueOfCurrent =
           exchangedPeerIds.has(candidate.id) ||
-          (isColleagueLabeledAgent(candidate) && candOrigin?.id === curId) ||
-          (isColleagueLabeledAgent(currentAgent) &&
-            resolveRoutedOriginOfAgent(currentAgent)?.id === candidate.id);
+          (isColleagueLabeledAgent(candidate) && resolveRoutedOriginOfAgent(candidate)?.id === curId) ||
+          (curIsColleague && curColleagueOriginId === candidate.id);
 
         if (isGenuineSubagentChild) {
           rawChildren.push(candidate);
@@ -2535,70 +4458,115 @@ export async function handleManageSessionLineage(
         } else if (!isArchivedCandidate) {
           const sameProject =
             (curProjectId && candWs?.projectId === curProjectId) ||
-            (curCwd && (candidate.cwd ?? "").trim() === curCwd);
+            (curCwd && (candidate.cwd ?? "") === curCwd);
           if (sameProject) {
             rawProjectPeers.push(candidate);
           }
         }
       }
 
-      rawChildren.sort((a, b) =>
-        String(b.updatedAt ?? b.createdAt ?? "").localeCompare(
-          String(a.updatedAt ?? a.createdAt ?? ""),
-        ),
-      );
-      rawColleagues.sort((a, b) =>
-        String(b.updatedAt ?? b.createdAt ?? "").localeCompare(
-          String(a.updatedAt ?? a.createdAt ?? ""),
-        ),
-      );
-      rawSiblings.sort((a, b) =>
-        String(b.updatedAt ?? b.createdAt ?? "").localeCompare(
-          String(a.updatedAt ?? a.createdAt ?? ""),
-        ),
-      );
+      rawChildren.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+      rawColleagues.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+      rawSiblings.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
       rawProjectPeers.sort((a, b) => {
         const aWs = a.workspaceId ? workspacesById.get(a.workspaceId) : undefined;
         const bWs = b.workspaceId ? workspacesById.get(b.workspaceId) : undefined;
         const aRun = resolveEffectiveAgentStatus(a, aWs) === "running" ? 1 : 0;
         const bRun = resolveEffectiveAgentStatus(b, bWs) === "running" ? 1 : 0;
         if (aRun !== bRun) return bRun - aRun;
-        return String(b.updatedAt ?? b.createdAt ?? "").localeCompare(
-          String(a.updatedAt ?? a.createdAt ?? ""),
-        );
+        return b.updatedAtMs - a.updatedAtMs;
       });
 
-      for (const ch of rawChildren.slice(0, 24)) {
-        childNodes.push({ ...(await toLineageNode(ch)), relationKind: "subagent" });
-      }
-      for (const col of rawColleagues.slice(0, 24)) {
-        colleagueNodes.push({ ...(await toLineageNode(col)), relationKind: "colleague" });
-      }
-      for (const sb of rawSiblings.slice(0, 12)) {
-        siblingNodes.push({ ...(await toLineageNode(sb)), relationKind: "subagent" });
-      }
+      const [builtChildren, builtColleagues, builtSiblings] = await Promise.all([
+        Promise.all(rawChildren.slice(0, 24).map(toLineageNode)),
+        Promise.all(rawColleagues.slice(0, 24).map(toLineageNode)),
+        Promise.all(rawSiblings.slice(0, 12).map(toLineageNode)),
+      ]);
+      for (const ch of builtChildren) childNodes.push({ ...ch, relationKind: "subagent" });
+      for (const col of builtColleagues) colleagueNodes.push({ ...col, relationKind: "colleague" });
+      for (const sb of builtSiblings) siblingNodes.push({ ...sb, relationKind: "subagent" });
       for (const pp of rawProjectPeers.slice(0, 16)) {
         projectPeerNodes.push({ ...toLightDirectoryNode(pp), relationKind: "project-peer" });
       }
     }
 
-    const activeDirectoryRecords = Array.from(agentsById.values()).filter((a) => Boolean(a.id));
-    activeDirectoryRecords.sort((a, b) => {
-      const aWs = a.workspaceId ? workspacesById.get(a.workspaceId) : undefined;
-      const bWs = b.workspaceId ? workspacesById.get(b.workspaceId) : undefined;
-      const aSt = resolveEffectiveAgentStatus(a, aWs);
-      const bSt = resolveEffectiveAgentStatus(b, bWs);
-      const aArch = aSt === "archived" ? 1 : 0;
-      const bArch = bSt === "archived" ? 1 : 0;
-      if (aArch !== bArch) return aArch - bArch;
-      const aRun = aSt === "running" ? 1 : 0;
-      const bRun = bSt === "running" ? 1 : 0;
-      if (aRun !== bRun) return bRun - aRun;
-      return String(b.updatedAt ?? b.createdAt ?? "").localeCompare(
-        String(a.updatedAt ?? a.createdAt ?? ""),
-      );
+    // Precompute sort keys once (O(N)) before sorting lineage directory (zero Date.parse inside comparator)
+    const dirWithKeys = lineageRecords.map((rec) => {
+      const ws = rec.workspaceId ? workspacesById.get(rec.workspaceId) : undefined;
+      const st = resolveEffectiveAgentStatus(rec, ws);
+      return {
+        rec,
+        archRank: st === "archived" ? 1 : 0,
+        runRank: st === "running" ? 1 : 0,
+        ts: rec.updatedAtMs,
+      };
     });
+    dirWithKeys.sort((a, b) => {
+      if (a.archRank !== b.archRank) return a.archRank - b.archRank;
+      if (a.runRank !== b.runRank) return b.runRank - a.runRank;
+      return b.ts - a.ts;
+    });
+    const activeDirectoryRecords = dirWithKeys.map((d) => d.rec);
     const directoryNodes = activeDirectoryRecords.slice(0, 260).map(toLightDirectoryNode);
+    const directoryIdSet = new Set(directoryNodes.map((n) => n.agentId));
+
+    const referencedNodes: SessionLineageNode[] = [];
+    const seenRefIds = new Set<string>();
+    const rawRefs = Array.isArray(input.referencedIds) ? input.referencedIds.slice(0, 40) : [];
+    for (const rawRef of rawRefs) {
+      const cleanedRef = String(rawRef ?? "")
+        .trim()
+        .replace(/^[`"'(<\[]+|[`"')>\],.;:!?]+$/g, "")
+        .replace(/^conversation:\/\//i, "")
+        .replace(/^paseo:\/\/(?:agent|workspace)\//i, "")
+        .replace(/^(?:agent|workspace):[^:]+:/i, "")
+        .replace(/^local:/i, "")
+        .replace(/^#/, "")
+        .trim()
+        .toLowerCase();
+      if (!cleanedRef || cleanedRef.length < 6) continue;
+
+      let resolvedNode: SessionLineageNode | null = null;
+      let matchedRec: CachedAgentRecord | null = resolveAgentByIdOrPrefix(cleanedRef);
+      if (!matchedRec && cleanedRef.startsWith("wks_")) {
+        matchedRec =
+          activeDirectoryRecords.find((a) =>
+            (a.workspaceId ?? "").toLowerCase().startsWith(cleanedRef),
+          ) ?? null;
+      }
+      if (!matchedRec) {
+        for (const rec of activeDirectoryRecords) {
+          if (
+            rec.id.toLowerCase().startsWith(cleanedRef) ||
+            (rec.providerSessionId && rec.providerSessionId.toLowerCase().startsWith(cleanedRef))
+          ) {
+            matchedRec = rec;
+            break;
+          }
+        }
+      }
+
+      if (matchedRec && matchedRec.id !== currentNode?.agentId) {
+        resolvedNode = {
+          ...toLightDirectoryNode(matchedRec),
+          relationKind: "referenced",
+        };
+      } else {
+        const extNode = await resolveExternalAntigravityConversationNode(cleanedRef);
+        if (extNode && extNode.agentId !== currentNode?.agentId) {
+          resolvedNode = extNode;
+        }
+      }
+
+      if (resolvedNode && !seenRefIds.has(resolvedNode.agentId)) {
+        seenRefIds.add(resolvedNode.agentId);
+        referencedNodes.push(resolvedNode);
+        if (!directoryIdSet.has(resolvedNode.agentId)) {
+          directoryIdSet.add(resolvedNode.agentId);
+          directoryNodes.push(resolvedNode);
+        }
+      }
+    }
 
     const durationMs = Date.now() - startMs;
     const unlinkedFound = Number(cliReconcileRaw?.unlinked_found ?? 0);
@@ -2616,6 +4584,7 @@ export async function handleManageSessionLineage(
       colleagues: colleagueNodes,
       projectPeers: projectPeerNodes,
       directory: directoryNodes,
+      referencedNodes,
       reconcileSummary: {
         untitledFound: Math.max(untitledFound, renamedWorkspaces.length),
         renamedCount: renamedWorkspaces.length,

@@ -141,6 +141,9 @@ export const inspectSwarmWorkflowRpc = defineRpc({
     ok: z.boolean(),
     action: z.string(),
     resolvedConversationId: z.string().nullable(),
+    resolvedWorkspaceId: z.string().nullable().optional(),
+    scopeStatus: z.enum(["owned", "awaiting_swarm", "unscoped", "manual_other"]).optional(),
+    autoHealedCacheMisses: z.number().optional(),
     bridge: SwarmBoardBridgeStatusSchema,
     swarms: z.array(LocalSwarmSummarySchema),
     workflows: z.array(LocalWorkflowRunSchema),
@@ -241,9 +244,11 @@ function parsePluginSessionHandleConversationId(sessionId: unknown): string | nu
   if (raw.startsWith("plugin:")) {
     try {
       const parsed = JSON.parse(raw.slice("plugin:".length)) as {
-        data?: { conversationId?: unknown };
+        data?: { conversationId?: unknown; sessionId?: unknown };
       };
-      const cid = readNonEmptyStr(parsed?.data?.conversationId);
+      const cid =
+        readNonEmptyStr(parsed?.data?.conversationId) ??
+        readNonEmptyStr(parsed?.data?.sessionId);
       if (cid && ANTIGRAVITY_CONV_ID_RE.test(cid)) return cid;
     } catch {
       return null;
@@ -255,9 +260,9 @@ function parsePluginSessionHandleConversationId(sessionId: unknown): string | nu
 
 /**
  * Extracts the Antigravity conversation UUID from any Paseo agent JSON shape:
- *   1. `persistence.metadata.pluginProviderPersistence.data.conversationId` (Paseo 0.16+)
- *   2. `persistence.data.conversationId` (legacy / test fixtures)
- *   3. `persistence.sessionId` / `runtimeInfo.sessionId` (`plugin:{"version":1,"data":{"conversationId":"..."}}`)
+ *   1. `persistence.metadata.pluginProviderPersistence.data.{conversationId,sessionId}` (Paseo 0.16+ & 0.17.4+ ACP)
+ *   2. `persistence.data.{conversationId,sessionId}` (legacy / test fixtures)
+ *   3. `persistence.sessionId` / `runtimeInfo.sessionId` (`plugin:{"version":1,"data":{"conversationId"|"sessionId":"..."}}`)
  */
 export function extractAntigravityConversationIdFromAgentDoc(doc: unknown): string | null {
   const rec = asObjRecord(doc);
@@ -271,7 +276,9 @@ export function extractAntigravityConversationIdFromAgentDoc(doc: unknown): stri
 
   const candidates = [
     readNonEmptyStr(pluginData?.conversationId),
+    readNonEmptyStr(pluginData?.sessionId),
     readNonEmptyStr(directPersistData?.conversationId),
+    readNonEmptyStr(directPersistData?.sessionId),
     parsePluginSessionHandleConversationId(persistence?.sessionId),
     parsePluginSessionHandleConversationId(runtimeInfo?.sessionId),
   ];
@@ -279,6 +286,214 @@ export function extractAntigravityConversationIdFromAgentDoc(doc: unknown): stri
     if (cand && ANTIGRAVITY_CONV_ID_RE.test(cand)) return cand;
   }
   return null;
+}
+
+export function normalizeSwarmWorkspaceKey(raw: string | null | undefined): string {
+  const s = String(raw ?? "").trim();
+  if (!s) return "";
+  const colon = s.indexOf(":");
+  return colon > 0 ? s.slice(colon + 1).trim() : s;
+}
+
+export function swarmMatchesConversation(
+  swarm: Pick<LocalSwarmSummary, "swarmId" | "members">,
+  conversationId: string | null | undefined,
+): boolean {
+  const cid = readNonEmptyStr(conversationId);
+  if (!cid) return false;
+  return (
+    swarm.swarmId === cid ||
+    swarm.members.some((m) => readNonEmptyStr(m.conversationId) === cid)
+  );
+}
+
+export function swarmBelongsToScope(
+  swarm: Pick<LocalSwarmSummary, "swarmId" | "paseoWorkspaceId" | "members">,
+  scope: { workspaceId?: string | null; resolvedConversationId?: string | null },
+): boolean {
+  if (scope.resolvedConversationId && swarmMatchesConversation(swarm, scope.resolvedConversationId)) {
+    return true;
+  }
+  const targetWs = normalizeSwarmWorkspaceKey(scope.workspaceId);
+  if (!targetWs) return false;
+  if (normalizeSwarmWorkspaceKey(swarm.paseoWorkspaceId) === targetWs) {
+    return true;
+  }
+  return swarm.members.some((m) => normalizeSwarmWorkspaceKey(m.paseoWorkspaceId) === targetWs);
+}
+
+export interface ScopedSwarmSelection {
+  mode: "active-swarm" | "awaiting-current" | "empty-workspace";
+  effectiveConversationId: string;
+  activeSwarm: LocalSwarmSummary | null;
+  isForeignSwarm: boolean;
+  isManualSelection: boolean;
+}
+
+/**
+ * Single source of truth for selecting which Swarm conversation a workspace's Swarm panel displays.
+ *
+ * Strict isolation invariant:
+ *   - NEVER silently substitutes `swarms[0]` from an unrelated thread when a workspace scope is active.
+ *   - Manual user selection (`manualConversationId`) is honored explicitly and flagged `isForeignSwarm`
+ *     when it belongs to a different thread/workspace so the UI can show a clear "Other session" banner.
+ *   - When the current session has a `resolvedConversationId` whose `members.json` does not exist yet,
+ *     binds to `resolvedConversationId` (`mode: "awaiting-current"`) so official `swarm_board` shows its
+ *     native "No swarm in this conversation · Watching for a swarm" state and auto-upgrades live.
+ *   - When the current workspace has no Antigravity conversation yet (`resolvedConversationId === null`),
+ *     returns `mode: "empty-workspace"` with `effectiveConversationId: ""`.
+ */
+export function resolveScopedSwarmSelection(input: {
+  workspaceId?: string | null;
+  resolvedConversationId?: string | null;
+  manualConversationId?: string | null;
+  swarms: readonly LocalSwarmSummary[];
+}): ScopedSwarmSelection {
+  const manual = readNonEmptyStr(input.manualConversationId);
+  const resolved = readNonEmptyStr(input.resolvedConversationId);
+  const scope = { workspaceId: input.workspaceId, resolvedConversationId: resolved };
+
+  if (manual) {
+    const matchedManual =
+      input.swarms.find((s) => swarmMatchesConversation(s, manual)) ?? null;
+    const isOwnedByScope = matchedManual
+      ? swarmBelongsToScope(matchedManual, scope)
+      : Boolean(resolved && manual === resolved);
+    if (matchedManual) {
+      return {
+        mode: "active-swarm",
+        effectiveConversationId: matchedManual.swarmId,
+        activeSwarm: matchedManual,
+        isForeignSwarm: !isOwnedByScope,
+        isManualSelection: true,
+      };
+    }
+    return {
+      mode: "awaiting-current",
+      effectiveConversationId: manual,
+      activeSwarm: null,
+      isForeignSwarm: manual !== resolved,
+      isManualSelection: true,
+    };
+  }
+
+  if (resolved) {
+    const matchedOwned =
+      input.swarms.find((s) => swarmMatchesConversation(s, resolved)) ?? null;
+    if (matchedOwned) {
+      return {
+        mode: "active-swarm",
+        effectiveConversationId: matchedOwned.swarmId,
+        activeSwarm: matchedOwned,
+        isForeignSwarm: false,
+        isManualSelection: false,
+      };
+    }
+    return {
+      mode: "awaiting-current",
+      effectiveConversationId: resolved,
+      activeSwarm: null,
+      isForeignSwarm: false,
+      isManualSelection: false,
+    };
+  }
+
+  const targetWs = normalizeSwarmWorkspaceKey(input.workspaceId);
+  if (targetWs) {
+    const wsOwned =
+      input.swarms.find((s) => swarmBelongsToScope(s, { workspaceId: targetWs })) ?? null;
+    if (wsOwned) {
+      return {
+        mode: "active-swarm",
+        effectiveConversationId: wsOwned.swarmId,
+        activeSwarm: wsOwned,
+        isForeignSwarm: false,
+        isManualSelection: false,
+      };
+    }
+  }
+
+  return {
+    mode: "empty-workspace",
+    effectiveConversationId: "",
+    activeSwarm: null,
+    isForeignSwarm: false,
+    isManualSelection: false,
+  };
+}
+
+const AUTO_OPEN_SWARM_MUTATING_ACTIONS = new Set(["add", "title"]);
+const SWARM_LIVE_CARD_MUTATING_ACTIONS = new Set(["add", "title", "kill", "model"]);
+
+export interface SwarmAnchorCandidate {
+  callId: string;
+  action: string;
+  order: number;
+}
+
+/**
+ * Pure anchor-election policy for `SwarmLiveCard`.
+ * Always prefers the latest mutating swarm call (`add`/`title`/`kill`/`model`) so an early
+ * read-only `models` or `status` probe mounted minutes before `members.json` existed never
+ * pins the live card at the top of a long timeline.
+ */
+export function selectSwarmLiveCardAnchor(
+  entries: ReadonlyArray<SwarmAnchorCandidate>,
+): string | null {
+  if (entries.length === 0) return null;
+  let bestMutating: SwarmAnchorCandidate | null = null;
+  let bestAny: SwarmAnchorCandidate | null = null;
+  for (const entry of entries) {
+    if (!bestAny || entry.order >= bestAny.order) {
+      bestAny = entry;
+    }
+    if (SWARM_LIVE_CARD_MUTATING_ACTIONS.has(entry.action)) {
+      if (!bestMutating || entry.order >= bestMutating.order) {
+        bestMutating = entry;
+      }
+    }
+  }
+  return (bestMutating ?? bestAny)?.callId ?? null;
+}
+
+/**
+ * Pure policy gate deciding whether `SwarmLiveCard` is allowed to auto-open the workspace Swarm tab.
+ * Prevents disruptive tab-stealing when clicking into an existing session, running read-only
+ * `swarm(action="status"|"models")`, or spawning a coordinator-only shell without workers.
+ */
+export function shouldAutoOpenSwarmPanel(input: {
+  enableNativeSwarmBridge: boolean;
+  autoOpenSwarmTabOnStart: boolean;
+  swarmId?: string | null;
+  workspaceId?: string | null;
+  activeWorkspaceId?: string | null;
+  action?: string | null;
+  isLiveStreaming?: boolean;
+  memberCount?: number;
+  alreadyAutoOpened?: boolean;
+  hasVisibleSwarmPanel?: boolean;
+}): { allow: boolean; reason: string } {
+  if (!input.enableNativeSwarmBridge) return { allow: false, reason: "bridge-disabled" };
+  if (!input.autoOpenSwarmTabOnStart) return { allow: false, reason: "opt-in-disabled" };
+  const sid = readNonEmptyStr(input.swarmId);
+  if (!sid) return { allow: false, reason: "missing-swarm-id" };
+  if (input.alreadyAutoOpened) return { allow: false, reason: "already-opened" };
+  if (input.hasVisibleSwarmPanel) return { allow: false, reason: "panel-already-visible" };
+  if (!input.isLiveStreaming) return { allow: false, reason: "not-live-streaming" };
+  const act = (input.action ?? "").trim().toLowerCase();
+  if (!AUTO_OPEN_SWARM_MUTATING_ACTIONS.has(act)) {
+    return { allow: false, reason: `non-mutating-action:${act || "unknown"}` };
+  }
+  if ((input.memberCount ?? 0) < 2) {
+    return { allow: false, reason: "no-workers-yet" };
+  }
+  const targetWs = normalizeSwarmWorkspaceKey(input.workspaceId);
+  if (!targetWs) return { allow: false, reason: "missing-workspace-scope" };
+  const activeWs = normalizeSwarmWorkspaceKey(input.activeWorkspaceId);
+  if (activeWs && activeWs !== targetWs) {
+    return { allow: false, reason: "inactive-workspace" };
+  }
+  return { allow: true, reason: "ok" };
 }
 
 /**

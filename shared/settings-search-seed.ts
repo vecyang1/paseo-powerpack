@@ -6,7 +6,7 @@ export const SETTINGS_SEARCH_SEED: SettingsSearchSeed = {
   "version": 1,
   "paseoVersion": "0.15.3",
   "locale": "en",
-  "generatedAt": "2026-11-13",
+  "generatedAt": "2026-11-27",
   "pages": [
     {
       "key": "section:general",
@@ -14,12 +14,14 @@ export const SETTINGS_SEARCH_SEED: SettingsSearchSeed = {
       "entries": [
         {
           "title": "Language",
-          "hint": "App language",
           "group": "General"
         },
         {
           "title": "First-run setup",
-          "hint": "Walk through appearance, providers, projects and phone pairing again",
+          "group": "General"
+        },
+        {
+          "title": "Walk through appearance, providers, projects and phone pairing again",
           "group": "General"
         },
         {
@@ -40,37 +42,58 @@ export const SETTINGS_SEARCH_SEED: SettingsSearchSeed = {
       "entries": [
         {
           "title": "Interface font",
-          "hint": "Used across the app. Leave empty for the system default",
+          "group": "Fonts"
+        },
+        {
+          "title": "Used across the app. Leave empty for the system default",
           "group": "Fonts"
         },
         {
           "title": "Interface size",
-          "hint": "Used for navigation, controls, and labels",
+          "group": "Fonts"
+        },
+        {
+          "title": "Used for navigation, controls, and labels",
           "group": "Fonts"
         },
         {
           "title": "Content size",
-          "hint": "Used for chat text and rendered Markdown",
+          "group": "Fonts"
+        },
+        {
+          "title": "Used for chat text and rendered Markdown",
           "group": "Fonts"
         },
         {
           "title": "Code font",
-          "hint": "Used in code, diffs, and the terminal output. Leave empty for the system default",
+          "group": "Fonts"
+        },
+        {
+          "title": "Used in code, diffs, and the terminal output. Leave empty for the system default",
           "group": "Fonts"
         },
         {
           "title": "Code size",
-          "hint": "Used for code, diffs, and terminal output",
+          "group": "Fonts"
+        },
+        {
+          "title": "Used for code, diffs, and terminal output",
           "group": "Fonts"
         },
         {
           "title": "Content width",
-          "hint": "Max width of chat and Markdown files on wide screens",
+          "group": "Layout"
+        },
+        {
+          "title": "Width of chat, composer, and Markdown previews",
           "group": "Layout"
         },
         {
           "title": "Highlight theme",
-          "hint": "Colors for code, independent of the app theme",
+          "group": "Syntax"
+        },
+        {
+          "title": "Colors for code, independent of the app theme",
           "group": "Syntax"
         }
       ],
@@ -80,6 +103,10 @@ export const SETTINGS_SEARCH_SEED: SettingsSearchSeed = {
       "key": "section:sidebar",
       "label": "Sidebar",
       "entries": [
+        {
+          "title": "View",
+          "group": "Sidebar view"
+        },
         {
           "title": "New workspace",
           "group": "Header"
@@ -184,6 +211,22 @@ export const SETTINGS_SEARCH_SEED: SettingsSearchSeed = {
           "group": "Files"
         },
         {
+          "title": ".m2ts",
+          "group": "Files"
+        },
+        {
+          "title": ".mkv",
+          "group": "Files"
+        },
+        {
+          "title": ".mov",
+          "group": "Files"
+        },
+        {
+          "title": ".mp4",
+          "group": "Files"
+        },
+        {
           "title": ".pdf",
           "group": "Files"
         },
@@ -204,6 +247,10 @@ export const SETTINGS_SEARCH_SEED: SettingsSearchSeed = {
           "group": "Files"
         },
         {
+          "title": ".wav",
+          "group": "Files"
+        },
+        {
           "title": ".webp",
           "group": "Files"
         }
@@ -213,7 +260,192 @@ export const SETTINGS_SEARCH_SEED: SettingsSearchSeed = {
     {
       "key": "section:shortcuts",
       "label": "Shortcuts",
-      "entries": [],
+      "entries": [
+        {
+          "title": "Toggle command center",
+          "group": "General"
+        },
+        {
+          "title": "Search files",
+          "group": "General"
+        },
+        {
+          "title": "Show keyboard shortcuts",
+          "group": "General"
+        },
+        {
+          "title": "Toggle settings",
+          "group": "General"
+        },
+        {
+          "title": "Cycle theme",
+          "group": "General"
+        },
+        {
+          "title": "Open project",
+          "group": "Projects & Workspaces"
+        },
+        {
+          "title": "New workspace",
+          "group": "Projects & Workspaces"
+        },
+        {
+          "title": "Jump to workspace",
+          "group": "Projects & Workspaces"
+        },
+        {
+          "title": "Previous workspace",
+          "group": "Projects & Workspaces"
+        },
+        {
+          "title": "Next workspace",
+          "group": "Projects & Workspaces"
+        },
+        {
+          "title": "Pin chat",
+          "group": "Projects & Workspaces"
+        },
+        {
+          "title": "Archive workspace",
+          "group": "Projects & Workspaces"
+        },
+        {
+          "title": "Undo archive workspace",
+          "group": "Projects & Workspaces"
+        },
+        {
+          "title": "New tab",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "New agent",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "New terminal",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "New browser",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "Changes",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "Files",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "Close current tab",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "Jump to tab",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "Previous tab",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "Next tab",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "Split pane right",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "Split pane down",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "Focus pane left",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "Focus pane right",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "Focus pane up",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "Focus pane down",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "Move tab left",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "Move tab right",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "Move tab up",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "Move tab down",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "Close pane",
+          "group": "Tabs & Panes"
+        },
+        {
+          "title": "Toggle left sidebar",
+          "group": "Layout"
+        },
+        {
+          "title": "Toggle Explorer sidebar",
+          "group": "Layout"
+        },
+        {
+          "title": "Toggle both sidebars",
+          "group": "Layout"
+        },
+        {
+          "title": "Toggle focus mode",
+          "group": "Layout"
+        },
+        {
+          "title": "Focus message input",
+          "group": "Agent Input"
+        },
+        {
+          "title": "Toggle model picker",
+          "group": "Agent Input"
+        },
+        {
+          "title": "Cycle effort",
+          "group": "Agent Input"
+        },
+        {
+          "title": "Cycle agent mode",
+          "group": "Agent Input"
+        },
+        {
+          "title": "Toggle voice mode",
+          "group": "Agent Input"
+        },
+        {
+          "title": "Start/stop dictation",
+          "group": "Agent Input"
+        },
+        {
+          "title": "Interrupt agent",
+          "group": "Agent Input"
+        },
+        {
+          "title": "Mute/unmute voice mode",
+          "group": "Agent Input"
+        }
+      ],
       "source": "seed"
     },
     {
@@ -240,7 +472,10 @@ export const SETTINGS_SEARCH_SEED: SettingsSearchSeed = {
       "entries": [
         {
           "title": "App diagnostic",
-          "hint": "Collect connection, daemon, provider, desktop, and log details",
+          "group": "Diagnostics"
+        },
+        {
+          "title": "Collect connection, daemon, provider, desktop, and log details",
           "group": "Diagnostics"
         },
         {
@@ -256,12 +491,14 @@ export const SETTINGS_SEARCH_SEED: SettingsSearchSeed = {
       "entries": [
         {
           "title": "App version",
-          "hint": "This device",
           "group": "About"
         },
         {
           "title": "What's new",
-          "hint": "Release notes for every version",
+          "group": "About"
+        },
+        {
+          "title": "Release notes for every version",
           "group": "About"
         }
       ],
@@ -273,6 +510,10 @@ export const SETTINGS_SEARCH_SEED: SettingsSearchSeed = {
       "entries": [
         {
           "title": "Name",
+          "group": "Appearance"
+        },
+        {
+          "title": "Icon",
           "group": "Appearance"
         },
         {
@@ -313,13 +554,21 @@ export const SETTINGS_SEARCH_SEED: SettingsSearchSeed = {
       "source": "seed"
     },
     {
-      "key": "host:pair-device",
-      "label": "Pair device",
+      "key": "host:devices",
+      "label": "Devices",
       "entries": [
         {
-          "title": "Pair a device",
-          "hint": "Scan a QR code or copy a link to connect your phone to this host",
-          "group": "Pair devices"
+          "title": "Relay",
+          "group": "Ways to connect"
+        },
+        {
+          "title": "End-to-end encrypted, scan a QR code",
+          "group": "Ways to connect"
+        },
+        {
+          "title": "Tailscale",
+          "hint": "Tailscale is not running on this host",
+          "group": "Ways to connect"
         }
       ],
       "source": "seed"
@@ -361,7 +610,17 @@ export const SETTINGS_SEARCH_SEED: SettingsSearchSeed = {
         },
         {
           "title": "Orchestration skills",
-          "hint": "Update available"
+          "hint": "Teach your agents how to use Paseo tools"
+        }
+      ],
+      "source": "seed"
+    },
+    {
+      "key": "host:agent-profiles",
+      "label": "Agent profiles",
+      "entries": [
+        {
+          "title": "Opus 5.5"
         }
       ],
       "source": "seed"
@@ -452,82 +711,6 @@ export const SETTINGS_SEARCH_SEED: SettingsSearchSeed = {
         {
           "title": "Cursor",
           "group": "Providers"
-        },
-        {
-          "title": "Agoragentic",
-          "group": "Add provider"
-        },
-        {
-          "title": "Auggie CLI",
-          "group": "Add provider"
-        },
-        {
-          "title": "Cline",
-          "group": "Add provider"
-        },
-        {
-          "title": "CodeWhale",
-          "group": "Add provider"
-        },
-        {
-          "title": "Corust Agent",
-          "group": "Add provider"
-        },
-        {
-          "title": "DeepAgents",
-          "group": "Add provider"
-        },
-        {
-          "title": "DimCode",
-          "group": "Add provider"
-        },
-        {
-          "title": "Factory Droid",
-          "group": "Add provider"
-        },
-        {
-          "title": "Gajae Code",
-          "group": "Add provider"
-        },
-        {
-          "title": "GLM Agent",
-          "group": "Add provider"
-        },
-        {
-          "title": "Grok",
-          "group": "Add provider"
-        },
-        {
-          "title": "Hoplite",
-          "group": "Add provider"
-        },
-        {
-          "title": "Kilo",
-          "group": "Add provider"
-        },
-        {
-          "title": "Kiro CLI",
-          "group": "Add provider"
-        },
-        {
-          "title": "Minion Code",
-          "group": "Add provider"
-        },
-        {
-          "title": "Nova",
-          "group": "Add provider"
-        },
-        {
-          "title": "Qoder CLI",
-          "group": "Add provider"
-        },
-        {
-          "title": "siGit Code",
-          "group": "Add provider"
-        },
-        {
-          "title": "TRAE CLI",
-          "group": "Add provider"
         }
       ],
       "source": "seed"
@@ -561,402 +744,863 @@ export const SETTINGS_SEARCH_SEED: SettingsSearchSeed = {
       "label": "Plugins",
       "entries": [
         {
-          "title": "Enable plugins",
-          "hint": "Global switch for every configured plugin",
-          "group": "Plugins"
-        },
-        {
-          "title": "file-inspector-finder",
-          "group": "Plugins"
+          "title": "Paseo Powerpack",
+          "group": "Installed"
         }
       ],
       "source": "seed"
     },
     {
       "key": "plugin:file-inspector-finder/finder-settings",
-      "label": "file-inspector-finder · Paseo Powerpack",
+      "label": "Paseo Powerpack",
       "entries": [
         {
-          "title": "Behavior & Native Integration"
-        },
-        {
           "title": "Default primary action",
-          "hint": "Default action when running /reveal or clicking quick reveal buttons"
+          "hint": "Default action when running /reveal or clicking quick reveal buttons",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Preferred code editor",
-          "hint": "Editor shortcut button shown in the image inspector toolbar"
+          "hint": "Editor shortcut button shown in the image inspector toolbar",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Default image canvas background",
-          "hint": "Background style for transparent PNG, WebP, and SVG files"
+          "hint": "Background style for transparent PNG, WebP, and SVG files",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Use Image Inspector for image tabs",
-          "hint": "Automatically open PNG, JPG, WebP, SVG, and GIF tabs with the Finder toolbar"
+          "hint": "Automatically open PNG, JPG, WebP, SVG, and GIF tabs with the Finder toolbar",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Extend desktop context menus & shortcuts",
-          "hint": "Add 'Reveal in Finder' to file tab menus and chat file links, plus Option+Click and Cmd+Shift+R"
+          "hint": "Add 'Reveal in Finder' to file tab menus, split-pane '...' menus, file preview bars, and chat file links, plus Option+Click and Cmd+Shift+R",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Cmd+Click to open files in default application",
-          "hint": "Holding Command and left-clicking any file link, pill, code path, or file tab directly opens it in the system default external application."
+          "hint": "Holding Command and left-clicking any file link, pill, code path, or file tab directly opens it in the system default external application.",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Command-click default action",
-          "hint": "The action performed when Command-clicking a file link or pill"
+          "hint": "The action performed when Command-clicking a file link or pill",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Command-click sidebar item to open folder in Finder",
-          "hint": "Holding Command and left-clicking a workspace or project row in the left sidebar opens its folder directly in Finder."
+          "hint": "Holding Command and left-clicking a workspace or project row in the left sidebar opens its folder directly in Finder.",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Double-click to rename inline without popup",
-          "hint": "Double-click any left sidebar workspace row, top workspace header title, or agent tab (or press F2 / Cmd+Shift+E) to edit its title directly in place"
+          "hint": "Double-click any left sidebar workspace row, top workspace header title, or agent tab (or press Option+R / F2) to edit its title directly in place",
+          "group": "Behavior & Native Integration"
         },
         {
-          "title": "Auto-jump cursor to first place (start of input) on inline rename"
+          "title": "Auto-jump cursor to first place (start of input) on inline rename",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Inline rename initial cursor position",
-          "hint": "Where the cursor lands when opening an inline rename input box"
+          "hint": "Where the cursor lands when opening an inline rename input box",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Enable quick thread rename & label shortcuts",
-          "hint": "Press F2 or Cmd+Shift+E for in-place inline rename, or Cmd+L / Cmd+Shift+L for colored workspace labels"
+          "hint": "Press Option+R or F2 for in-place inline rename, or Cmd+L / Cmd+Shift+L for colored workspace labels",
+          "group": "Behavior & Native Integration"
+        },
+        {
+          "title": "Inline rename keyboard shortcut",
+          "hint": "Option+R avoids macOS Fn+F2 and Paseo's native Cmd+Shift+E (Files tab) and Cmd+R (Reload) shortcuts",
+          "group": "Behavior & Native Integration"
+        },
+        {
+          "title": "Also keep F2 as secondary rename key",
+          "hint": "Allow pressing F2 when focus is outside text inputs alongside your chosen shortcut",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Workspace label shortcut trigger",
-          "hint": "Choose which keyboard shortcut opens the quick labels bar. Cmd+L provides fast 2-key access; Cmd+Shift+L avoids overriding Paseo's composer focus"
+          "hint": "Choose which keyboard shortcut opens the quick labels bar. Cmd+L provides fast 2-key access; Cmd+Shift+L avoids overriding Paseo's composer focus",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Select labels with 1–9 in labels bar",
-          "hint": "Show 1–9 key badges on the first nine labels after pressing Cmd+L or Cmd+Shift+L so you can toggle tags from the keyboard"
+          "hint": "Show 1–9 key badges on the first nine labels after pressing Cmd+L or Cmd+Shift+L so you can toggle tags from the keyboard",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Plain 1–9 toggles when label input is empty",
-          "hint": "Off: only ⌘1–⌘9 toggle labels, and plain digits always type into the new-label field"
+          "hint": "Off: only ⌘1–⌘9 toggle labels, and plain digits always type into the new-label field",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Test open workspace labels bar",
-          "hint": "Click to test opening the workspace labels bar (verify active labels, color picker, and tag toggles)"
+          "hint": "Click to test opening the workspace labels bar (verify active labels, color picker, and tag toggles)",
+          "group": "Behavior & Native Integration"
+        },
+        {
+          "title": "Show workspace tags after headline title",
+          "hint": "Display assigned workspace label pills immediately after the top headline title when tagged. Click any tag pill to open the labels bar.",
+          "group": "Behavior & Native Integration"
+        },
+        {
+          "title": "Verify header tags",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Enable thread jump shortcuts (Cmd+; / Cmd+')",
-          "hint": "Press Cmd+; (Ctrl+;) for previous thread and Cmd+' (Ctrl+') for next thread across sidebar workspaces. Protected while typing in text inputs or code editors."
+          "hint": "Press Cmd+; (Ctrl+;) for previous thread and Cmd+' (Ctrl+') for next thread across sidebar workspaces. Protected while typing in text inputs or code editors.",
+          "group": "Behavior & Native Integration"
         },
         {
-          "title": "Test jump to previous thread (Cmd+;)",
-          "hint": "Click to test jumping to the previous thread in the sidebar with auto-scroll and highlight"
+          "title": "Visited-thread history trail",
+          "hint": "No visit history recorded yet. Switch between two or more threads to navigate between them with Cmd+; and Cmd+'.",
+          "group": "Behavior & Native Integration"
         },
         {
-          "title": "Test jump to next thread (Cmd+')",
-          "hint": "Click to test jumping to the next thread in the sidebar with auto-scroll and highlight"
+          "title": "Test jump back to previous visited thread (Cmd+;)",
+          "hint": "Click to test jumping back along visited history without stepping adjacent sidebar rows.",
+          "group": "Behavior & Native Integration"
+        },
+        {
+          "title": "Test jump forward to next visited thread (Cmd+')",
+          "hint": "Click to test jumping forward to the later visited thread in history.",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Enable pin workspace shortcut (Cmd+Option+P / ⌘⌥P)",
-          "hint": "Press Cmd+Option+P (Ctrl+Alt+P) to pin or unpin current workspace. Injects ⌘⌥P shortcut hint into sidebar context menu next to 'Pin to top'."
+          "hint": "Press Cmd+Option+P (Ctrl+Alt+P) to pin or unpin current workspace. Injects ⌘⌥P shortcut hint into sidebar context menu next to 'Pin to top'.",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Test pin toggle (Cmd+Option+P / ⌘⌥P)",
-          "hint": "Click to test toggling pin on the active workspace and verify workspace.pin dispatch with ⌘⌥P hint"
+          "hint": "Click to test toggling pin on the active workspace and verify workspace.pin dispatch with ⌘⌥P hint",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Add [pin] prefix to pinned session titles",
-          "hint": "Automatically prepends [pin] to the session title when pinned and strips it when unpinned, so pinned status is directly readable in the header, tabs, and Cmd+K."
+          "hint": "Automatically prepends [pin] to the session title when pinned and strips it when unpinned, so pinned status is directly readable in the header, tabs, and Cmd+K.",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Enable mark session done shortcut (Option+D / ⌥D)",
-          "hint": "Press Option+D or Option+Shift+D to toggle the 'd ' prefix on the current session. The sidebar row flashes in place and the sidebar does not scroll"
+          "hint": "Press Option+D or Option+Shift+D to toggle the 'd ' prefix on the current session. The sidebar row flashes in place and the sidebar does not scroll",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Test toggle 'd ' prefix on current session",
-          "hint": "Click to toggle the 'd ' prefix on the active session and verify left sidebar auto-reveal and highlight"
+          "hint": "Click to toggle the 'd ' prefix on the active session and verify left sidebar auto-reveal and highlight",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Delete key archives clicked sidebar session",
-          "hint": "Press Delete or Backspace once when clicking a sidebar session or opening its menu to archive it"
+          "hint": "Press Delete or Backspace once when clicking a sidebar session or opening its menu to archive it",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Test sidebar Delete key archive target resolution",
-          "hint": "Click to test sidebar Delete key archive target resolution (checks open context menus, selected session row, or active workspace with input protection)"
+          "hint": "Click to test sidebar Delete key archive target resolution (checks open context menus, selected session row, or active workspace with input protection)",
+          "group": "Behavior & Native Integration"
         },
         {
-          "title": "Smart Clipboard Copy (Clean Plain Text + Rich HTML for Notion)"
+          "title": "Smart Clipboard Copy (Clean Plain Text + Rich HTML for Notion)",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Default Copy Mode (Cmd+C / Copy Button)",
-          "hint": "Smart Dual-Format (Recommended): Beeper/web inputs get clean text while Notion gets rich HTML · Raw Markdown: keeps ** · Plain Text Only: strips HTML too"
+          "hint": "Smart Dual-Format (Recommended): Beeper/web inputs get clean text while Notion gets rich HTML · Raw Markdown: keeps ** · Plain Text Only: strips HTML too",
+          "group": "Behavior & Native Integration"
         },
         {
-          "title": "Quote Selection as Reply Context"
+          "title": "Show Copy buttons on Markdown documents & tables",
+          "hint": "Adds a Copy Markdown button to the file preview bar and pane menu, plus a Copy button on every Markdown table hover toolbar",
+          "group": "Behavior & Native Integration"
         },
         {
-          "title": "Quote Reply Diagnostics"
+          "title": "Default Table Copy Button Format",
+          "hint": "Markdown: pure GFM table · Dual-MIME: GFM Markdown + HTML table · TSV: tab-separated for spreadsheets",
+          "group": "Behavior & Native Integration"
+        },
+        {
+          "title": "Quote Selection as Reply Context",
+          "group": "Behavior & Native Integration"
+        },
+        {
+          "title": "Quote Reply Diagnostics",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Clear Tray / Reset Defaults",
-          "hint": "Clear pending quotes for the current session and reset Quote Reply to defaults (on, 4000 chars per quote)"
+          "hint": "Clear pending quotes for the current session and reset Quote Reply to defaults (on, 4000 chars per quote)",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Drag & drop folder onto sidebar as workspace",
-          "hint": "Drop any folder from Finder onto the left Workspaces sidebar to switch if existing or create if new (Option+Drop forces new)"
+          "hint": "Drop any folder from Finder onto the left Workspaces sidebar to switch if existing or create if new (Option+Drop forces new)",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Default folder drop behavior",
-          "hint": "How Paseo handles folders dropped onto the left sidebar when Option is not held"
+          "hint": "How Paseo handles folders dropped onto the left sidebar when Option is not held",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Enable Quick Workspace Switcher (Cmd+J / Cmd+Shift+O)",
-          "hint": "Open a deduplicated project workspace switcher without sub-thread clutter using Cmd+J or Cmd+Shift+O"
+          "hint": "Open a deduplicated project workspace switcher without sub-thread clutter using Cmd+J or Cmd+Shift+O",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Pin direct Project Jump actions at top of Cmd+K",
-          "hint": "Register one direct 'Jump to Workspace' action per project folder above thread results in Cmd+K"
+          "hint": "Register one direct 'Jump to Workspace' action per project folder above thread results in Cmd+K",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Show each session once in Cmd+K",
-          "hint": "A workspace with one agent is listed under Workspaces only; its Agents row would open the same place. Workspaces with several agents keep every agent row."
+          "hint": "A workspace with one agent is listed under Workspaces only; its Agents row would open the same place. Workspaces with several agents keep every agent row.",
+          "group": "Behavior & Native Integration"
         },
         {
-          "title": "Auto-reveal & scroll left sidebar when switching workspace from Search (Cmd+F / Cmd+K)"
+          "title": "Auto-reveal & scroll left sidebar when switching workspace from Search (Cmd+F / Cmd+K)",
+          "group": "Behavior & Native Integration"
         },
         {
-          "title": "Start new projects collapsed"
+          "title": "Start new projects collapsed",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Default Enter action in Quick Workspace Switcher",
-          "hint": "What pressing Enter on a project folder does (Shift+Enter always locates in sidebar; Option+Enter switches to latest thread)"
+          "hint": "What pressing Enter on a project folder does (Shift+Enter always locates in sidebar; Option+Enter switches to latest thread)",
+          "group": "Behavior & Native Integration"
         },
         {
-          "title": "Sidebar Cadence Timer Badges, 1-Click Run Now & Schedules Runs Drawer (⌘⇧H)"
+          "title": "Sidebar Cadence Timer Badges, 1-Click Run Now & Schedules Runs Drawer (⌘⇧H)",
+          "group": "Behavior & Native Integration"
         },
         {
-          "title": "Extend Settings -> Voice with SiliconFlow & Custom STT Models"
+          "title": "Extend Settings -> Voice with SiliconFlow & Custom STT Models",
+          "group": "Behavior & Native Integration"
         },
         {
-          "title": "Keep dictation in the composer (never auto-send)"
+          "title": "Keep dictation in the composer (never auto-send)",
+          "group": "Behavior & Native Integration"
         },
         {
-          "title": "Change model with ⌘/ and 1–9"
+          "title": "Change model with ⌘/ and 1–9",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Plain 1–9 picks when search is empty",
-          "hint": "Off: only ⌘1–⌘9 pick, and plain digits always go into search."
+          "hint": "Off: only ⌘1–⌘9 pick, and plain digits always go into search.",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Shortcut for 'Choose the project' while typing",
-          "hint": "Opens the 'Choose the project' dropdown even while typing in the composer, then returns focus to your prompt after picking."
+          "hint": "Opens the 'Choose the project' dropdown even while typing in the composer, then returns focus to your prompt after picking.",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Project picker shortcut combination",
-          "hint": "Select a conflict-free preset or enter any custom key chord."
+          "hint": "Select a conflict-free preset or enter any custom key chord.",
+          "group": "Behavior & Native Integration"
+        },
+        {
+          "title": "Select numbered project with 1–9 after opening",
+          "hint": "Numbers the first 9 visible projects in the picker. Press 1–9 or ⌘1–⌘9 to pick immediately and return focus to the composer.",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Enable sidebar grouping shortcuts (By Project / By Status)",
-          "hint": "Switch left sidebar grouping between Project and Status from anywhere with configurable keyboard shortcuts, annotating the Grouping menu."
+          "hint": "Switch left sidebar grouping between Project and Status from anywhere with configurable keyboard shortcuts, annotating the Grouping menu.",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Grouping shortcut preset",
-          "hint": "Select a conflict-free pair or configure custom chords for Project and Status."
+          "hint": "Select a conflict-free pair or configure custom chords for Project and Status.",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Toggle mode when re-pressing active shortcut",
-          "hint": "When on, pressing the Project shortcut while already in Project mode switches to Status, and vice versa."
+          "hint": "When on, pressing the Project shortcut while already in Project mode switches to Status, and vice versa.",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Show Finder button in chat composer",
-          "hint": "Display a shortcut pill below the chat input box"
+          "hint": "Display a shortcut pill below the chat input box",
+          "group": "Behavior & Native Integration"
         },
         {
           "title": "Re-sync image file associations",
-          "hint": "Ensure all image extensions open with the Image Inspector toolbar by default"
+          "hint": "Ensure all image extensions open with the Image Inspector toolbar by default",
+          "group": "Behavior & Native Integration"
         },
         {
-          "title": "Project Workspace Quick Jump Reconciler (Cmd+J / Cmd+K)"
+          "title": "Collapse duplicate cadence markers",
+          "hint": "Fold same-slot state snapshot, receipt, and sidecar markers under their real run while preserving failed contradictions",
+          "group": "Schedule Runs Coverage & DOM Inspector (⌘⇧H)"
         },
         {
-          "title": "Inline Rename & Workspace Title Reconciler"
+          "title": "Enrich runs from cadence receipts & state",
+          "hint": "Hydrate run cards with receipts, reports, state metrics, and clickable file links from .run/cadence",
+          "group": "Schedule Runs Coverage & DOM Inspector (⌘⇧H)"
         },
         {
-          "title": "Folder -> Workspace Dedupe Reconciler"
+          "title": "Auto-reconcile timeline after unarchive",
+          "hint": "Trigger disk and index history replay after unarchiving a past schedule run to prevent blank chats",
+          "group": "Schedule Runs Coverage & DOM Inspector (⌘⇧H)"
         },
         {
-          "title": "Path Resolution & Action Reconciler"
-        },
-        {
-          "title": "Schedule Runs & Anti-Freeze DOM Inspector (⌘⇧H)"
-        },
-        {
-          "title": "Sub-sessions in the sidebar"
-        },
-        {
-          "title": "List sub-sessions under the session that started them"
+          "title": "List sub-sessions under the session that started them",
+          "group": "Sub-sessions in the sidebar"
         },
         {
           "title": "Also list sub-sessions that run as tabs",
-          "hint": "A sub-session in its parent's workspace is otherwise only a tab. With this on it gets a row under the workspace; click it to open the tab."
+          "hint": "A sub-session in its parent's workspace is otherwise only a tab. With this on it gets a row under the workspace; click it to open the tab.",
+          "group": "Sub-sessions in the sidebar"
+        },
+        {
+          "title": "Also list reviewers a session started",
+          "group": "Sub-sessions in the sidebar"
+        },
+        {
+          "title": "Model icon on sub-sessions",
+          "hint": "Show the model company mark on sub-session rows, colleague pills, and cross-model Swarm workers.",
+          "group": "Sub-sessions in the sidebar"
         },
         {
           "title": "Search field in Settings",
-          "hint": "A search box above the settings list. Enter opens the page and highlights the row"
+          "hint": "A search box above the settings list. Enter opens the page and highlights the row",
+          "group": "Settings search"
         },
         {
           "title": "Focus with ⌘F",
-          "hint": "Press ⌘F (Ctrl+F) while Settings is open"
+          "hint": "Press ⌘F (Ctrl+F) while Settings is open",
+          "group": "Settings search"
         },
         {
-          "title": "Choose the project shortcut"
+          "title": "Auto-sync sub-harness slash commands & built-in skills",
+          "group": "Customize: Slash Commands, Skills & Sub-Harness Auto-Sync"
         },
         {
-          "title": "Sidebar grouping shortcuts"
+          "title": "Sanitize leaked system message blocks",
+          "hint": "Strips leaked Antigravity internal task-notification envelopes from assistant replies while preserving normal prose and fenced code blocks.",
+          "group": "Agent History, Slash Skills & Timeline Shield Reconciler"
         },
         {
-          "title": "Voice & Custom STT Model Reconciler (SiliconFlow / OpenWhispr / Audio Pool :8787)"
+          "title": "Deferred & silent-turn guard",
+          "hint": "Warn and settle when an earlier background command hangs or agy acp holds a completed turn open (such as a dormant Swarm monitor).",
+          "group": "Startup Auto-Pull-Up & Interrupted Agent Reconciler (/pull-up)"
         },
         {
-          "title": "Customize: Slash Commands, Skills, Rules, Subagents, MCPs & Plugins"
+          "title": "Warn after silence",
+          "group": "Startup Auto-Pull-Up & Interrupted Agent Reconciler (/pull-up)"
         },
         {
-          "title": "Agent History, Slash Skills & Session Patch Reconciler"
+          "title": "Auto-settle after silence",
+          "group": "Startup Auto-Pull-Up & Interrupted Agent Reconciler (/pull-up)"
         },
         {
-          "title": "Startup Auto-Pull-Up & Interrupted Agent Reconciler (/pull-up)"
+          "title": "Silent executor-error guard",
+          "hint": "Auto-resume in place (or mark failed) when Antigravity emits an agent executor error and silently ends the turn.",
+          "group": "Startup Auto-Pull-Up & Interrupted Agent Reconciler (/pull-up)"
+        },
+        {
+          "title": "Max executor auto-resumes",
+          "group": "Startup Auto-Pull-Up & Interrupted Agent Reconciler (/pull-up)"
+        },
+        {
+          "title": "ACP initialize timeout",
+          "hint": "Overrides the 10s upstream default so agy acp survives CPU or notarization load spikes without restarting.",
+          "group": "Startup Auto-Pull-Up & Interrupted Agent Reconciler (/pull-up)"
+        },
+        {
+          "title": "ACP initialize auto-retry",
+          "hint": "Transparently retries transient initialize timeouts in place before failing the user's message.",
+          "group": "Startup Auto-Pull-Up & Interrupted Agent Reconciler (/pull-up)"
+        },
+        {
+          "title": "ACP status probe cache",
+          "hint": "Coalesces concurrent status checks and caches healthy probes to prevent throwaway agy acp spawn storms.",
+          "group": "Startup Auto-Pull-Up & Interrupted Agent Reconciler (/pull-up)"
         },
         {
           "title": "Hold queued messages on 429 quota wait and drain one by one",
-          "hint": "When a turn ends on 429 or quota cooldown, hold queued messages until quota refreshes and the previous turn finishes, then drain strictly one message at a time."
+          "hint": "When a turn ends on 429 or quota cooldown, hold queued messages until quota refreshes and the previous turn finishes, then drain strictly one message at a time.",
+          "group": "Startup Auto-Pull-Up & Interrupted Agent Reconciler (/pull-up)"
         },
         {
           "title": "Automatically drain queued messages one by one after quota refresh",
-          "hint": "When disabled, queued messages stay held until you trigger drain manually."
-        },
-        {
-          "title": "Stop Hook & Writeback Gate Reconciler (finishing-with-writeback)"
-        },
-        {
-          "title": "Smart Clipboard Copy & Markdown Stripper Reconciler (⌘C / ⌘⇧C / ⌥⌘C)"
-        },
-        {
-          "title": "Markdown Table Rendering & Row-Split Reconciler"
+          "hint": "When disabled, queued messages stay held until you trigger drain manually.",
+          "group": "Startup Auto-Pull-Up & Interrupted Agent Reconciler (/pull-up)"
         },
         {
           "title": "Enable Markdown table cell line-break & truncated row healer",
-          "hint": "Prevents normalizeMarkdownHtml from splitting GFM table rows on <br> and heals truncated rows"
+          "hint": "Prevents normalizeMarkdownHtml from splitting GFM table rows on <br> and heals truncated rows",
+          "group": "Markdown Table Rendering & Row-Split Reconciler"
         },
         {
           "title": "Enable LaTeX Math Rendering (KaTeX MathML)",
-          "hint": "Fixes Paseo's disabled latexMath flag by rendering mathematical formulas ($$...$$) into native MathML via bundled KaTeX"
+          "hint": "Fixes Paseo's disabled latexMath flag by rendering mathematical formulas ($$...$$) into native MathML via bundled KaTeX",
+          "group": "Markdown Table Rendering & Row-Split Reconciler"
         },
         {
-          "title": "Mermaid diagram rendering"
+          "title": "Drag to resize Markdown tables and Mermaid charts",
+          "hint": "Adds Notion-style side drag handles, table column dividers, and Fit/Wide presets in chat and file preview with per-chart width memory",
+          "group": "Markdown Table Rendering & Row-Split Reconciler"
+        },
+        {
+          "title": "Drag table headers to reorder columns",
+          "hint": "Drag and drop table header cells horizontally to reorder columns in chat and preview, persisting Markdown file edits back to disk",
+          "group": "Markdown Table Rendering & Row-Split Reconciler"
+        },
+        {
+          "title": "Prevent wide Markdown tables from crushing columns vertically",
+          "hint": "Keeps short headers and links legible on multi-column tables with smooth horizontal scrolling inside split panes",
+          "group": "Markdown Table Rendering & Row-Split Reconciler"
+        },
+        {
+          "title": "Default chart width",
+          "hint": "Default width strategy for unresized tables and Mermaid diagrams",
+          "group": "Markdown Table Rendering & Row-Split Reconciler"
+        },
+        {
+          "title": "Enable enhanced link navigation",
+          "hint": "Resolves WikiLinks, paths with spaces, extensionless notes, and heading anchors across chat and preview.",
+          "group": "Document link navigation"
+        },
+        {
+          "title": "Convert [[path|alias]] WikiLinks",
+          "hint": "Renders vault WikiLinks as clickable links and heals half-linked brackets in open previews.",
+          "group": "Document link navigation"
+        },
+        {
+          "title": "Resolve space paths and extensionless notes",
+          "hint": "Encodes spaces in link targets and matches .md/.mdx notes across current folder, workspace root, and vault index.",
+          "group": "Document link navigation"
+        },
+        {
+          "title": "Scroll to #heading anchors",
+          "hint": "Smooth-scrolls and highlights target headings on same-file and cross-file #section links.",
+          "group": "Document link navigation"
+        },
+        {
+          "title": "Keep Markdown line links in Preview",
+          "hint": "Opens Markdown #L66 and :66 links in rendered Preview and scrolls to the matching section or row. Hold Shift+Click for Source; code files still jump to Source.",
+          "group": "Document link navigation"
+        },
+        {
+          "title": "Stop auto-links before CJK punctuation",
+          "hint": "Prevents bare HTTP(S) auto-links from swallowing trailing CJK punctuation or fullwidth brackets.",
+          "group": "Document link navigation"
+        },
+        {
+          "title": "Open site paths as web pages",
+          "group": "Document link navigation"
+        },
+        {
+          "title": "Enable clickable IDs & entity links",
+          "hint": "Makes plain-text Notion IDs, short-codes, app URIs, and CJK-adjacent file names clickable without altering message text nodes.",
+          "group": "Notion IDs & clickable entity links"
+        },
+        {
+          "title": "Resolve Notion page & database IDs",
+          "group": "Notion IDs & clickable entity links"
+        },
+        {
+          "title": "Resolve Notion structured short-codes (PAIN-007, Q-016, SKU-001)",
+          "hint": "Auto-discovers workspace code properties and native unique IDs; highlights or upgrades to pills only after server verification.",
+          "group": "Notion IDs & clickable entity links"
+        },
+        {
+          "title": "Linkify Cadence IDs (CAD-...)",
+          "hint": "Turns CAD-YYYYMMDD-... tokens into clickable links that open Paseo schedule runs or Webhook Hub.",
+          "group": "Notion IDs & clickable entity links"
+        },
+        {
+          "title": "Linkify GitHub repo slugs (owner/repo)",
+          "hint": "Turns owner/repo slugs like microsoft/TokenEconomizer in messages and inline code into clickable GitHub links while skipping local paths.",
+          "group": "Notion IDs & clickable entity links"
+        },
+        {
+          "title": "Linkify CJK-adjacent plain-text files",
+          "hint": "Resolves plain-text file references next to CJK characters or punctuation against the workspace and vault.",
+          "group": "Notion IDs & clickable entity links"
+        },
+        {
+          "title": "Linkify app URIs & bare domain URLs",
+          "group": "Notion IDs & clickable entity links"
+        },
+        {
+          "title": "Route Notion links to preferred surface",
+          "hint": "Applies the preferred Notion target below to anchor links; Option+Click alternates between App and Web.",
+          "group": "Notion IDs & clickable entity links"
+        },
+        {
+          "title": "Open Notion links in",
+          "group": "Notion IDs & clickable entity links"
         },
         {
           "title": "Render diagrams that use formatting tags",
-          "hint": "Allows <b>, <strong>, <em> and other attribute-free tags in labels. Paseo's other safety checks stay on."
+          "hint": "Allows <b>, <strong>, <em> and other attribute-free tags in labels. Paseo's other safety checks stay on.",
+          "group": "Mermaid diagram rendering"
         },
         {
           "title": "Detect unlabelled diagram fences",
-          "hint": "Renders fences with no language that start with a Mermaid header (flowchart TD, sequenceDiagram), and mmd fences."
+          "hint": "Renders fences with no language that start with a Mermaid header (flowchart TD, sequenceDiagram), and mmd fences.",
+          "group": "Mermaid diagram rendering"
         },
         {
           "title": "Explain diagrams shown as source",
-          "hint": "Adds one line under a diagram that stays as source, naming what blocked it."
+          "hint": "Adds one line under a diagram that stays as source, naming what blocked it.",
+          "group": "Mermaid diagram rendering"
         },
         {
-          "title": "Multi-document preview & drag navigation"
+          "title": "Show file path directly in file panes",
+          "group": "File pane path bar"
+        },
+        {
+          "title": "Default path display format",
+          "hint": "Switch formats anytime using the ~/, ./, or / button on the right edge of the path bar.",
+          "group": "File pane path bar"
         },
         {
           "title": "Auto-open PDF and Office documents",
-          "hint": "Opens pdf, docx, doc, xlsx, xls, pptx, ppt, rtf, odt, epub, pages, numbers, and key files directly instead of showing Binary preview unavailable."
+          "hint": "Opens pdf, docx, doc, xlsx, xls, pptx, ppt, rtf, odt, epub, pages, numbers, and key files directly instead of showing Binary preview unavailable.",
+          "group": "Multi-document preview & drag navigation"
         },
         {
           "title": "Default pointer mode",
-          "hint": "Drag mode pans pages and wide sheets by dragging; Select mode lets you highlight text for Quote Reply (hold Space to pan)."
+          "hint": "Drag mode pans pages and wide sheets by dragging; Select mode lets you highlight text for Quote Reply (hold Space to pan).",
+          "group": "Multi-document preview & drag navigation"
         },
         {
           "title": "Default PDF view",
-          "hint": "Canvas view supports grab-to-pan drag, synchronized multi-doc scroll, and zoom; Native uses Paseo's built-in frame."
+          "hint": "Canvas view supports grab-to-pan drag, synchronized multi-doc scroll, and zoom; Native uses Paseo's built-in frame.",
+          "group": "Multi-document preview & drag navigation"
         },
         {
           "title": "File drop on preview pane",
-          "hint": "Dropping files from Finder or chat links onto the preview pane compares them side-by-side or opens separate tabs (hold Option to invert)."
+          "hint": "Dropping files from Finder or chat links onto the preview pane compares them side-by-side or opens separate tabs (hold Option to invert).",
+          "group": "Multi-document preview & drag navigation"
         },
         {
           "title": "Synchronize scroll in multi-doc compare",
-          "hint": "Scrolls compared documents proportionally when viewing two or more files side-by-side."
+          "hint": "Scrolls compared documents proportionally when viewing two or more files side-by-side.",
+          "group": "Multi-document preview & drag navigation"
         },
         {
-          "title": "Remote Relay & Timeline Reconciler"
+          "title": "Default initial image zoom",
+          "hint": "Fit large images cleanly inside the pane on open, or start at 100% pixel size.",
+          "group": "Image zoom & trackpad gestures"
         },
         {
-          "title": "Multi-Harness Model Catalog Auto-Sync"
+          "title": "Trackpad & scroll wheel gesture",
+          "hint": "Pinch and ⌘/Ctrl+Scroll zoom around the pointer while two-finger swipe pans; or zoom on any scroll.",
+          "group": "Image zoom & trackpad gestures"
         },
         {
-          "title": "Task Decisions & In-Place Session Resume"
+          "title": "Double-click on image",
+          "hint": "Toggle between Fit and 2x focal zoom, or always reset to Fit.",
+          "group": "Image zoom & trackpad gestures"
         },
         {
-          "title": "Open Decisions Queue (Ctrl+Cmd+D)"
+          "title": "Enhance chat lightbox zoom",
+          "hint": "Allow zooming out below 100% (down to 25%) and bridge WebKit trackpad gestures in chat lightboxes.",
+          "group": "Image zoom & trackpad gestures"
         },
         {
-          "title": "Session Finished Time & Local Timezone Reconciler"
+          "title": "Auto-open audio & video tabs",
+          "hint": "Plays mp3, wav, m4a, ogg, opus, flac, aac, aiff, mp4, mov, webm, mkv, and avi tabs directly instead of Binary preview unavailable.",
+          "group": "Audio & video media player"
         },
         {
-          "title": "Show concise finished clock time in user timezone alongside relative age"
+          "title": "Inline audio & video playback in chat",
+          "hint": "Adds compact playback controls beside media links in chat messages with one-click tab open.",
+          "group": "Audio & video media player"
+        },
+        {
+          "title": "Auto-transcode unsupported codecs",
+          "hint": "Transcodes mkv, avi, wma, aiff, caf, and non-browser codecs on demand so every file supports seekable playback.",
+          "group": "Audio & video media player"
+        },
+        {
+          "title": "Autoplay when opening a media tab",
+          "hint": "Starts playback automatically when a media tab mounts.",
+          "group": "Audio & video media player"
+        },
+        {
+          "title": "Loop playback by default",
+          "hint": "Repeats the current audio or video file when playback finishes.",
+          "group": "Audio & video media player"
+        },
+        {
+          "title": "Default playback speed",
+          "hint": "Initial playback speed applied to newly opened audio or video files.",
+          "group": "Audio & video media player"
+        },
+        {
+          "title": "Enable send acknowledgement guard",
+          "hint": "Reconciles timed-out sends against live stream echoes and daemon receipts so delivered prompts are not copied back into the composer.",
+          "group": "Message Send Timeout & Duplicate Guard"
+        },
+        {
+          "title": "Extend control request timeouts",
+          "hint": "Raises subscription release and provider snapshot timeouts from 60s to 120s to avoid reconnect storms during workspace update bursts.",
+          "group": "Message Send Timeout & Duplicate Guard"
+        },
+        {
+          "title": "Verify daemon receipt on timeout",
+          "hint": "Checks daemon MessageReceipts and agent persistence on timeout or disconnect before treating a send as failed.",
+          "group": "Message Send Timeout & Duplicate Guard"
+        },
+        {
+          "title": "Preserve message ID across retries",
+          "hint": "Reuses the original clientMessageId when retrying an unconfirmed draft so daemon receipts deduplicate instead of double-sending.",
+          "group": "Message Send Timeout & Duplicate Guard"
+        },
+        {
+          "title": "Enable non-destructive daemon log archive",
+          "hint": "Copies rotated segments into the archive every five minutes without removing active directory log files.",
+          "group": "Daemon Log Retention & Archive Reconciler"
+        },
+        {
+          "title": "Archive retention window",
+          "hint": "Prunes archived log segments older than the selected window using exact timestamps.",
+          "group": "Daemon Log Retention & Archive Reconciler"
+        },
+        {
+          "title": "Archive storage cap",
+          "hint": "Evicts the oldest archived segments first whenever total archive size exceeds this limit.",
+          "group": "Daemon Log Retention & Archive Reconciler"
+        },
+        {
+          "title": "Enable weekly automatic cloud backup and safe archive",
+          "hint": "Pauses scheduled weekly runs without unloading the system schedule.",
+          "group": "Workspace Hygiene, Weekly Cloud Backup & Safe Archive"
+        },
+        {
+          "title": "Require verified cloud backup before archiving",
+          "hint": "Aborts archival automatically if secrets-free cloud snapshot verification fails.",
+          "group": "Workspace Hygiene, Weekly Cloud Backup & Safe Archive"
+        },
+        {
+          "title": "Inactivity archive cutoff",
+          "hint": "Only archives non-protected workspaces inactive longer than this window.",
+          "group": "Workspace Hygiene, Weekly Cloud Backup & Safe Archive"
+        },
+        {
+          "title": "Weekly scheduled slot",
+          "hint": "Syncs the system schedule automatically inside the overnight window.",
+          "group": "Workspace Hygiene, Weekly Cloud Backup & Safe Archive"
+        },
+        {
+          "title": "Desktop renderer freeze self-heal",
+          "hint": "Safely relaunches only the desktop window on memory bloat or sustained freeze while keeping the standalone daemon and running agents alive.",
+          "group": "Workspace Hygiene, Weekly Cloud Backup & Safe Archive"
+        },
+        {
+          "title": "Desktop renderer memory cap",
+          "hint": "Triggers an immediate safe window relaunch above this ceiling with a 30-minute cooldown.",
+          "group": "Workspace Hygiene, Weekly Cloud Backup & Safe Archive"
+        },
+        {
+          "title": "Enable deep Command Center search",
+          "hint": "Searches conversation bodies, archived workspaces, external sessions, and cloud backups right inside Command Center.",
+          "group": "Past, Archived & Cloud Thread Full-Text Search"
+        },
+        {
+          "title": "Demote scattered URL subsequence matches",
+          "hint": "Places genuine title and body hits above noisy URL rows matched only by scattered characters.",
+          "group": "Past, Archived & Cloud Thread Full-Text Search"
+        },
+        {
+          "title": "Include archived workspaces",
+          "hint": "Searches archived workspaces and restores them automatically when selected.",
+          "group": "Past, Archived & Cloud Thread Full-Text Search"
+        },
+        {
+          "title": "Include external sessions and cloud archives",
+          "hint": "Includes standalone IDE, CLI, Claude, Codex, and cloud-backed conversations with inline preview and cloud restore.",
+          "group": "Past, Archived & Cloud Thread Full-Text Search"
+        },
+        {
+          "title": "Default isolation",
+          "group": "Multi-Model Parallel Worktree Race"
+        },
+        {
+          "title": "Max parallel contenders",
+          "group": "Multi-Model Parallel Worktree Race"
+        },
+        {
+          "title": "Show Multi-Model Race button on New Workspace",
+          "group": "Multi-Model Parallel Worktree Race"
+        },
+        {
+          "title": "Render inline live Swarm progress card and Open Board button in chat timeline",
+          "group": "Antigravity Native Swarm & Run-Workflow Bridge"
+        },
+        {
+          "title": "Auto-open Swarm tab once when a new live Swarm spawns workers (off by default)",
+          "group": "Antigravity Native Swarm & Run-Workflow Bridge"
+        },
+        {
+          "title": "Expand Overview completed tasks card by default (respects manual collapse)",
+          "group": "Antigravity Native Swarm & Run-Workflow Bridge"
+        },
+        {
+          "title": "Intercept bare /swarm board command to open Swarm panel (zero LLM spend)",
+          "group": "Antigravity Native Swarm & Run-Workflow Bridge"
+        },
+        {
+          "title": "Hide finished Swarm and subagent rows on inactive sidebar threads",
+          "group": "Antigravity Native Swarm & Run-Workflow Bridge"
+        },
+        {
+          "title": "Fold internal monitor and narrator workers in sidebar (shown when active or failed)",
+          "group": "Antigravity Native Swarm & Run-Workflow Bridge"
+        },
+        {
+          "title": "Replaces the Workflow card in a chat with live progress: phases, each agent's state, tokens, tool calls and latest step. Read from the run files Claude writes.",
+          "group": "Claude workflow progress"
+        },
+        {
+          "title": "Show the workflow progress card",
+          "group": "Claude workflow progress"
+        },
+        {
+          "title": "Refresh interval",
+          "group": "Claude workflow progress"
+        },
+        {
+          "title": "Capture proxy request logs",
+          "hint": "Disabling stops saving request bodies into proxy_logs.db; keep enabled for live caller tracing.",
+          "group": "Local Proxy Traffic & Model Attribution"
+        },
+        {
+          "title": "Body retention window",
+          "hint": "Controls how long full request bodies stay in proxy_logs.db for inspection.",
+          "group": "Local Proxy Traffic & Model Attribution"
+        },
+        {
+          "title": "Production Fix & Debug Default Model",
+          "group": "Default Model & Autonomous Task Routing"
+        },
+        {
+          "title": "Recurring Cadence Default Model",
+          "group": "Default Model & Autonomous Task Routing"
+        },
+        {
+          "title": "Task Inbox Autonomous Routing",
+          "group": "Default Model & Autonomous Task Routing"
+        },
+        {
+          "title": "Bug-Fix Retry Escalation Tier",
+          "group": "Default Model & Autonomous Task Routing"
+        },
+        {
+          "title": "Inbox Difficulty Routing Mode",
+          "hint": "Controls when incoming webhook and inbox tasks escalate beyond Flash",
+          "group": "Default Model & Autonomous Task Routing"
+        },
+        {
+          "title": "Open Decisions Queue (Ctrl+Cmd+D)",
+          "group": "Task Decisions & Auto Email/GitHub Intake"
+        },
+        {
+          "title": "Show concise finished clock time in user timezone alongside relative age",
+          "group": "Session Finished Time & Local Timezone Reconciler"
         },
         {
           "title": "Clock Format",
-          "hint": "24-hour concise clock (01:38 / 11/09 23:48) or 12-hour clock (1:38 AM)"
+          "hint": "24-hour concise clock (01:38 / 11/09 23:48) or 12-hour clock (1:38 AM)",
+          "group": "Session Finished Time & Local Timezone Reconciler"
         },
         {
           "title": "Show finished time in Left Sidebar workspace rows (e.g. 7h · 01:38)",
-          "hint": "Appends concise local finished time to compact sidebar timestamps with full timezone tooltip on hover."
+          "hint": "Appends concise local finished time to compact sidebar timestamps with full timezone tooltip on hover.",
+          "group": "Session Finished Time & Local Timezone Reconciler"
         },
         {
           "title": "Include relative age in chat turn footer (e.g. Worked for 1h 29m · 01:38 (7h ago))",
-          "hint": "Shows both the local finished clock time and relative age on finished assistant turns."
+          "hint": "Shows both the local finished clock time and relative age on finished assistant turns.",
+          "group": "Session Finished Time & Local Timezone Reconciler"
         },
         {
-          "title": "Peer Agents & Cross-Model Review Reconciler (v5)"
+          "title": "Repair collapsed ACP replay turn durations from conversation DB",
+          "group": "Session Finished Time & Local Timezone Reconciler"
         },
         {
-          "title": "Shared files are edited by two or more sessions. Each line shows who is editing."
+          "title": "Shared files are edited by two or more sessions. Each line shows who is editing.",
+          "group": "Peer Agents & Cross-Model Review Reconciler (v5)"
         },
         {
-          "title": "System Starter Prompt & Instructions"
+          "title": "Custom Voice & SiliconFlow STT Models (Settings -> Voice, /voice & Audio Pool :8787)",
+          "group": "Active Surface Summary"
         },
         {
-          "title": "Custom Voice & SiliconFlow STT Models (Settings -> Voice, /voice & Audio Pool :8787)"
+          "title": "Project Workspace Quick Switcher (Cmd+J / Cmd+Shift+O, Top of Cmd+K & /jump)",
+          "group": "Active Surface Summary"
         },
         {
-          "title": "Project Workspace Quick Switcher (Cmd+J / Cmd+Shift+O, Top of Cmd+K & /jump)"
+          "title": "Zero-Popup Inline Rename (Sidebar Row, Header Title, Agent Tab & F2)",
+          "group": "Active Surface Summary"
         },
         {
-          "title": "Zero-Popup Inline Rename (Sidebar Row, Header Title, Agent Tab & F2)"
-        },
-        {
-          "title": "Sidebar Folder Drag & Drop (Auto-Dedupe)"
+          "title": "Sidebar Folder Drag & Drop (Auto-Dedupe)",
+          "group": "Active Surface Summary"
         },
         {
           "title": "Native File Tab Context Menu",
-          "hint": "Right-click any open file tab to access 'Reveal in Finder', 'Open containing folder', and 'Open in Preview' directly in Paseo's native menu"
+          "hint": "Right-click any open file tab to access 'Reveal in Finder', 'Open containing folder', and 'Open in Preview' directly in Paseo's native menu",
+          "group": "Active Surface Summary"
         },
         {
           "title": "Image Tab Toolbar",
-          "hint": "Open any image tab for one-click Finder reveal, Preview, editor launch, path copy, and zoom controls"
+          "hint": "Open any image tab for one-click Finder reveal, Preview, editor launch, path copy, and zoom controls",
+          "group": "Active Surface Summary"
         },
         {
           "title": "Quick Shortcuts (F2 / Cmd+Shift+E, Cmd+Shift+L, Option+Click & Cmd+Shift+R)",
-          "hint": "F2 or Cmd+Shift+E starts in-place inline rename; Cmd+Shift+L manages colored labels; Option+Click or Cmd+Shift+R reveals files in Finder"
+          "hint": "F2 or Cmd+Shift+E starts in-place inline rename; Cmd+Shift+L manages colored labels; Option+Click or Cmd+Shift+R reveals files in Finder",
+          "group": "Active Surface Summary"
         },
         {
           "title": "Header Popover, Command Center (Cmd+K) & /reveal /rename /label",
-          "hint": "Click the top-right folder icon, search in Cmd+K, or run /reveal, /rename <title>, or /label <name> [color] in chat"
+          "hint": "Click the top-right folder icon, search in Cmd+K, or run /reveal, /rename <title>, or /label <name> [color] in chat",
+          "group": "Active Surface Summary"
         },
         {
           "title": "Sidebar Delete Key Archive (Click Side Session -> Delete to Archive)",
-          "hint": "Click any sidebar session or open its menu and press Delete once to archive it immediately (same as Shift+Cmd+Backspace), with full input safety"
+          "hint": "Click any sidebar session or open its menu and press Delete once to archive it immediately (same as Shift+Cmd+Backspace), with full input safety",
+          "group": "Active Surface Summary"
+        },
+        {
+          "title": "Enable move thread shortcut and context menu",
+          "hint": "Adds 'Move to project…' to sidebar row menus and enables the global project picker shortcut",
+          "group": "Move Thread to Project Folder"
+        },
+        {
+          "title": "Move thread shortcut preset",
+          "hint": "Default Option+M pairs with Option+R (Rename) and Option+D (Done) with zero collisions",
+          "group": "Move Thread to Project Folder"
+        },
+        {
+          "title": "Default move mode",
+          "hint": "'Keep folder' works live on running sessions and worktrees; 'Move folder' requires idle non-worktree sessions",
+          "group": "Move Thread to Project Folder"
+        },
+        {
+          "title": "Cascade child workspaces by default",
+          "hint": "Pre-check child workspace cascade when the target thread owns child workspaces",
+          "group": "Move Thread to Project Folder"
+        },
+        {
+          "title": "Compatibility Dry-Run Probe",
+          "group": "Move Thread to Project Folder"
         }
       ],
       "source": "seed"

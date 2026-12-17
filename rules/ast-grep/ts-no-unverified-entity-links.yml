@@ -8,6 +8,7 @@ rule:
   any:
     - pattern: $EL.setAttribute(GITHUB_REPO_PILL_ATTR, $MATCH.slug)
     - pattern: $EL.setAttribute("data-vec-github-repo-pill", $MATCH.slug)
+    - pattern: $EL.setAttribute("data-paseo-finder-github-repo-v2-pill", $MATCH.slug)
 ---
 id: ts-no-notion-not-found-context-override
 language: typescript

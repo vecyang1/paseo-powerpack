@@ -5,7 +5,11 @@
  * Paseo v0.15.3 gives settings rows no test ids and its class names are generated, so rows are
  * recognised by what the eye uses too (measured in the web harness, 2026-11-09):
  *   page title     the first text >= 20px                       ("Overview", 26px)
- *   group heading  <= 13px, muted, flush with the page title     ("Daemon", "Danger zone")
+ *                  else the largest >= 17px text of 2+ characters (0.16 plugin pages: an 18px
+ *                  "Paseo Powerpack" behind a one-letter "P" avatar, measured 2026-11-18)
+ *   group heading  <= 13px, muted, flush with the page title     ("Daemon", "Danger zone");
+ *                  when the title is indented past the content, the first such heading after
+ *                  it sets the left edge rows are measured from
  *   row title      >= 13.5px, foreground colour, inset < 80px    ("Keep daemon running after quit")
  *   row hint       the row title's next text sibling, smaller and muted
  * Values, chips and small buttons ("Default", "Restart", "localhost:6767") do not qualify.
@@ -65,10 +69,29 @@ export function harvestSettingsDetailPane(root: Element | null): HarvestedSettin
     byEl.set(el, info);
   }
 
-  const title = infos.find((info) => info.shown && info.size >= 20 && info.text);
+  // Native pages title at >= 20px. Paseo 0.16 plugin pages title at 18px behind a one-letter avatar,
+  // so fall back to the largest >= 17px leaf that is not a monogram or a control.
+  const title =
+    infos.find((info) => info.shown && info.size >= 20 && info.text) ??
+    (() => {
+      const candidates = infos.filter(
+        (info) => info.shown && info.text.length >= 2 && !info.smallControl && info.size >= 17,
+      );
+      const top = Math.max(0, ...candidates.map((info) => info.size));
+      return candidates.find((info) => info.size === top);
+    })();
   if (!title) return null;
   const fg = title.color;
-  const baseX = title.x;
+  // Rows line up with the group labels. When the title is pushed right (by that avatar), the first
+  // group label after it marks the content edge instead.
+  const titleIdx = infos.indexOf(title);
+  const leftGroup = infos
+    .slice(titleIdx + 1)
+    .find(
+      (info) =>
+        info.shown && info.text && !info.smallControl && info.size <= 13 && info.color !== fg && info.x < title.x - 4,
+    );
+  const baseX = leftGroup ? leftGroup.x : title.x;
   const entries: HarvestedSettingsPage["entries"] = [];
   const used = new Set<Element>();
   let group: string | undefined;

@@ -33,6 +33,7 @@ import {
   type SettingsSearchPage,
   type SettingsSearchResult,
 } from "../shared/settings-search";
+import { subscribeDomMutations } from "./dom-observer-bus";
 import { SETTINGS_SEARCH_SEED } from "../shared/settings-search-seed";
 import { getCatalogForLocale } from "./i18n";
 import { harvestSettingsDetailPane } from "./settings-search-harvest";
@@ -966,21 +967,35 @@ export function installSettingsSearch(
       learnCurrentSettingsPage(doc, win);
     }
   };
-  const observer = new MutationObserver((records) => {
-    if (!onSettings()) {
-      if (ui && mountTimer === null) mountTimer = win.setTimeout(tick, MOUNT_DEBOUNCE_MS);
-      return;
-    }
-    if (records.every((record) => ownNode(record.target))) return;
-    // Mount in this callback, which runs after React's commit and before the browser paints, so
-    // the re-mounted sidebar is never shown without the field (the list would jump 48px up and back).
-    // The debounced tick stays as the backstop.
-    if (!fieldInPlace()) ensureUi(doc, win);
-    if (mountTimer === null) mountTimer = win.setTimeout(tick, MOUNT_DEBOUNCE_MS);
-    if (learnTimer !== null) win.clearTimeout(learnTimer);
-    learnTimer = win.setTimeout(learn, LEARN_DEBOUNCE_MS);
-  });
-  observer.observe(doc.body, { childList: true, subtree: true });
+  const domSub = subscribeDomMutations(
+    "settings-search",
+    (ctx) => {
+      if (!onSettings()) {
+        if (ui && mountTimer === null) mountTimer = win.setTimeout(tick, MOUNT_DEBOUNCE_MS);
+        return;
+      }
+      if (
+        !ctx.fromVisibilityCatchup &&
+        !ctx.truncated &&
+        ctx.records.length > 0 &&
+        ctx.records.every((record) => ownNode(record.target as Node))
+      ) {
+        return;
+      }
+      // Mount in this rAF callback (runs before paint), so the re-mounted sidebar is never shown
+      // without the field (the list would jump 48px up and back). Debounced tick stays as backstop.
+      if (!fieldInPlace()) ensureUi(doc, win);
+      if (mountTimer === null) mountTimer = win.setTimeout(tick, MOUNT_DEBOUNCE_MS);
+      if (learnTimer !== null) win.clearTimeout(learnTimer);
+      learnTimer = win.setTimeout(learn, LEARN_DEBOUNCE_MS);
+    },
+    {
+      doc,
+      win,
+      childListOnly: true,
+      ignoreSelectors: '[data-testid="agent-timeline"],[data-testid="agent-composer"]',
+    },
+  );
 
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key.toLowerCase() !== "f" || event.altKey || event.shiftKey) return;
@@ -997,7 +1012,7 @@ export function installSettingsSearch(
 
   return () => {
     if (installedOwner !== owner) return;
-    observer.disconnect();
+    domSub.unsubscribe();
     win.removeEventListener("keydown", onKeyDown, true);
     if (mountTimer !== null) win.clearTimeout(mountTimer);
     if (learnTimer !== null) win.clearTimeout(learnTimer);

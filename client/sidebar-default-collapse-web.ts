@@ -20,6 +20,8 @@
  * action writes a receipt (能读 / 能试 / 能调 in Settings -> Plugins -> File Inspector & Finder).
  */
 
+import { subscribeDomMutations } from "./dom-observer-bus";
+
 export interface SidebarDefaultCollapsePrefs {
   enabled: boolean;
 }
@@ -459,13 +461,22 @@ export function installSidebarDefaultCollapse(docOverride?: Document | null): Si
     return 0;
   };
 
-  const observer =
-    typeof win.MutationObserver === "function" ? new win.MutationObserver(schedule) : null;
-  observer?.observe(doc.body, { childList: true, subtree: true });
+  const domSub = subscribeDomMutations(
+    "sidebar-default-collapse",
+    () => {
+      schedule();
+    },
+    {
+      doc,
+      win: win as never,
+      childListOnly: true,
+      ignoreSelectors: '[data-testid="agent-timeline"],[data-testid="agent-composer"]',
+    },
+  );
   schedule();
 
   return () => {
-    observer?.disconnect();
+    domSub.unsubscribe();
     if (scanTimer) win.clearTimeout(scanTimer);
     for (const id of timers) win.clearTimeout(id);
     timers.clear();

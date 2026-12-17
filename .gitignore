@@ -6,3 +6,16 @@ dist/
 .env
 .env.*
 !.env.example
+VAULT.md
+progress.md
+task_plan.md
+handoff.md
+decisions.md
+CLAUDE.md
+GEMINI.md
+AGENTS.md
+operations/
+vault/
+reports/
+pnpm-lock.yaml
+*.tsbuildinfo

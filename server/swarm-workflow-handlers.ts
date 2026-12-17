@@ -1,13 +1,14 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, execFile, spawn } from "node:child_process";
 import * as crypto from "node:crypto";
-import * as fsSync from "node:fs";
+import * as fs from "node:fs/promises";
 import * as http from "node:http";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import {
   type LocalSwarmSummary,
   type LocalWorkflowRun,
@@ -16,8 +17,32 @@ import {
   type SwarmMemberSummary,
   extractAntigravityConversationIdFromAgentDoc,
   inspectSwarmWorkflowRpc,
+  normalizeSwarmWorkspaceKey,
   parseWorkflowTaskLog,
+  swarmMatchesConversation,
 } from "../shared/swarm-workflow-contracts";
+import {
+  type SwarmBoardDoneState,
+  classifySwarmMemberRuntimeStatus,
+  didSwarmTurnEnd,
+  parseSwarmBoardDoneState,
+  planSidebarTreePresentation,
+  summarizeSwarmLifecycle,
+} from "../shared/swarm-sidebar-state";
+import { type AgentIndexSnapshot, getAgentIndex, runWithConcurrency } from "./agent-index-cache";
+import { readAntigravityConversationTailStep } from "./antigravity-step-timestamps";
+import { readTranscriptTailChunk } from "./transcript-tail";
+
+const execFileAsync = promisify(execFile);
+
+async function pathExistsAsync(targetPath: string): Promise<boolean> {
+  try {
+    await fs.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const CONV_ID_RE = /^[0-9a-f-]{8,}$/i;
 
@@ -28,17 +53,6 @@ interface PaseoAgentMapping {
   conversationId: string;
   updatedAtMs: number;
 }
-
-const AGENT_MAPPING_CACHE_TTL_MS = 15_000;
-const agentMappingCache = new Map<
-  string,
-  {
-    at: number;
-    byCid: Map<string, PaseoAgentMapping>;
-    byAgentId: Map<string, PaseoAgentMapping>;
-    fileCache: Map<string, { mtimeMs: number; size: number; mapping: PaseoAgentMapping | null }>;
-  }
->();
 
 const SWARM_DIR_INDEX_TTL_MS = 10_000;
 const swarmDirIndexCache = new Map<
@@ -85,17 +99,19 @@ const bridge: BridgeRuntimeState = {
   fallbackLoaderDir: null,
 };
 
-function readTextSafe(filePath: string, maxBytes = 256 * 1024): string | null {
+async function readTextSafe(filePath: string, maxBytes = 256 * 1024): Promise<string | null> {
   try {
-    const st = fsSync.statSync(filePath);
+    const st = await fs.stat(filePath);
     if (!st.isFile() || st.size > maxBytes) return null;
-    return fsSync.readFileSync(filePath, "utf8");
+    return await fs.readFile(filePath, "utf8");
   } catch {
     return null;
   }
 }
 
-export function locateOfficialSwarmBoard(homeDir = os.homedir()): SwarmBoardUpstreamLocation | null {
+export async function locateOfficialSwarmBoard(
+  homeDir = os.homedir(),
+): Promise<SwarmBoardUpstreamLocation | null> {
   const candidates: Array<{ dir: string; checksumFile: string; label: "agy-cli" | "antigravity-app" }> = [
     {
       dir: path.join(homeDir, ".gemini", "antigravity-cli", "builtin", "plugins", "swarm", "sidecars", "swarm_board"),
@@ -109,34 +125,38 @@ export function locateOfficialSwarmBoard(homeDir = os.homedir()): SwarmBoardUpst
     },
   ];
   for (const cand of candidates) {
-    if (
-      fsSync.existsSync(path.join(cand.dir, "main.mjs")) &&
-      fsSync.existsSync(path.join(cand.dir, "index.html")) &&
-      fsSync.existsSync(path.join(cand.dir, "app.js"))
-    ) {
-      const checksum = readTextSafe(cand.checksumFile, 1024)?.trim() ?? null;
+    const [hasMain, hasIndex, hasApp] = await Promise.all([
+      pathExistsAsync(path.join(cand.dir, "main.mjs")),
+      pathExistsAsync(path.join(cand.dir, "index.html")),
+      pathExistsAsync(path.join(cand.dir, "app.js")),
+    ]);
+    if (hasMain && hasIndex && hasApp) {
+      const checksum = (await readTextSafe(cand.checksumFile, 1024))?.trim() ?? null;
       return { dir: cand.dir, checksum, appDataLabel: cand.label };
     }
   }
   return null;
 }
 
-function locateSidecarSdkRegisterLoader(homeDir = os.homedir()): string | null {
+async function locateSidecarSdkRegisterLoader(homeDir = os.homedir()): Promise<string | null> {
   const candidates = [
     path.join(homeDir, ".gemini", "config", "node_modules", "sidecar_sdk", "register_loader.js"),
     path.join(homeDir, ".gemini", "antigravity", "lib", "node_modules", "sidecar_sdk", "register_loader.js"),
   ];
   for (const cand of candidates) {
-    if (fsSync.existsSync(cand)) return cand;
+    if (await pathExistsAsync(cand)) return cand;
   }
   return null;
 }
 
-function ensureFallbackSidecarSdkLoader(): string {
-  if (bridge.fallbackLoaderDir && fsSync.existsSync(path.join(bridge.fallbackLoaderDir, "register.mjs"))) {
+async function ensureFallbackSidecarSdkLoader(): Promise<string> {
+  if (
+    bridge.fallbackLoaderDir &&
+    (await pathExistsAsync(path.join(bridge.fallbackLoaderDir, "register.mjs")))
+  ) {
     return path.join(bridge.fallbackLoaderDir, "register.mjs");
   }
-  const dir = fsSync.mkdtempSync(path.join(os.tmpdir(), "paseo-swarm-sdk-shim-"));
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-swarm-sdk-shim-"));
   bridge.fallbackLoaderDir = dir;
   const sdkCode = [
     `import { createServer } from "node:http";`,
@@ -190,25 +210,27 @@ function ensureFallbackSidecarSdkLoader(): string {
   const sdkUrl = pathToFileURL(sdkPath).href;
   const resolverPath = path.join(dir, "resolver.mjs");
   const registerPath = path.join(dir, "register.mjs");
-  fsSync.writeFileSync(sdkPath, sdkCode, "utf8");
-  fsSync.writeFileSync(
-    resolverPath,
-    `export async function resolve(specifier, context, nextResolve) {\n  if (specifier === "sidecar_sdk") return { url: ${JSON.stringify(sdkUrl)}, shortCircuit: true };\n  return nextResolve(specifier, context);\n}\n`,
-    "utf8",
-  );
-  fsSync.writeFileSync(
-    registerPath,
-    `import { register } from "node:module";\nregister(${JSON.stringify(pathToFileURL(resolverPath).href)});\n`,
-    "utf8",
-  );
+  await Promise.all([
+    fs.writeFile(sdkPath, sdkCode, "utf8"),
+    fs.writeFile(
+      resolverPath,
+      `export async function resolve(specifier, context, nextResolve) {\n  if (specifier === "sidecar_sdk") return { url: ${JSON.stringify(sdkUrl)}, shortCircuit: true };\n  return nextResolve(specifier, context);\n}\n`,
+      "utf8",
+    ),
+    fs.writeFile(
+      registerPath,
+      `import { register } from "node:module";\nregister(${JSON.stringify(pathToFileURL(resolverPath).href)});\n`,
+      "utf8",
+    ),
+  ]);
   return registerPath;
 }
 
-function resolveNodeExecutable(): string {
+async function resolveNodeExecutable(): Promise<string> {
   for (const cand of [process.execPath, "/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]) {
     if (!cand) continue;
     try {
-      if (path.basename(cand).toLowerCase().includes("node") && fsSync.existsSync(cand)) {
+      if (path.basename(cand).toLowerCase().includes("node") && (await pathExistsAsync(cand))) {
         return cand;
       }
     } catch {
@@ -430,122 +452,98 @@ function buildPaseoSwarmPreloadJs(): string {
 })();\n`;
 }
 
-function readPaseoAgentMappings(
+async function readPaseoAgentMappings(
   homeDir = os.homedir(),
   options?: { bypassCache?: boolean },
-): Map<string, PaseoAgentMapping> {
-  const now = Date.now();
-  const prevState = agentMappingCache.get(homeDir);
-  if (!options?.bypassCache && prevState && now - prevState.at < AGENT_MAPPING_CACHE_TTL_MS) {
-    return prevState.byCid;
-  }
+): Promise<Map<string, PaseoAgentMapping>> {
+  const index = await getAgentIndex({
+    homeDir,
+    forceRefresh: options?.bypassCache === true,
+  });
   const byCid = new Map<string, PaseoAgentMapping>();
-  const byAgentId = new Map<string, PaseoAgentMapping>();
-  const prevFileCache = prevState?.fileCache ?? new Map();
-  const nextFileCache = new Map<
-    string,
-    { mtimeMs: number; size: number; mapping: PaseoAgentMapping | null }
-  >();
-  const agentsRoot = path.join(homeDir, ".paseo", "agents");
-  let buckets: string[] = [];
-  try {
-    buckets = fsSync.readdirSync(agentsRoot);
-  } catch {
-    return byCid;
+  for (const [cid, rec] of index.byConversationId.entries()) {
+    if (!CONV_ID_RE.test(cid)) continue;
+    byCid.set(cid, {
+      agentId: rec.id,
+      workspaceId: rec.workspaceId,
+      title: rec.title,
+      conversationId: cid,
+      updatedAtMs: rec.updatedAtMs,
+    });
   }
-  for (const bucket of buckets) {
-    if (bucket.startsWith(".")) continue;
-    const bDir = path.join(agentsRoot, bucket);
-    let files: string[] = [];
-    try {
-      files = fsSync.readdirSync(bDir);
-    } catch {
-      continue;
-    }
-    for (const f of files) {
-      if (!f.endsWith(".json")) continue;
-      const fullPath = path.join(bDir, f);
-      let st: fsSync.Stats;
-      try {
-        st = fsSync.statSync(fullPath);
-        if (!st.isFile() || st.size > 192 * 1024) continue;
-      } catch {
-        continue;
-      }
-      const cachedFile = prevFileCache.get(fullPath);
-      let mapping: PaseoAgentMapping | null = null;
-      if (cachedFile && cachedFile.mtimeMs === st.mtimeMs && cachedFile.size === st.size) {
-        mapping = cachedFile.mapping;
-      } else {
-        try {
-          const raw = fsSync.readFileSync(fullPath, "utf8");
-          if (raw.includes("conversationId")) {
-            const doc = JSON.parse(raw) as {
-              id?: string;
-              workspaceId?: string;
-              title?: string;
-              name?: string;
-              updatedAt?: string;
-              lastActivityAt?: string;
-              createdAt?: string;
-            };
-            const cid = extractAntigravityConversationIdFromAgentDoc(doc);
-            if (cid && CONV_ID_RE.test(cid)) {
-              const parsedUpdated = Date.parse(
-                String(doc.updatedAt ?? doc.lastActivityAt ?? doc.createdAt ?? ""),
-              );
-              const updatedAtMs = Number.isFinite(parsedUpdated) ? parsedUpdated : st.mtimeMs;
-              mapping = {
-                agentId: String(doc.id ?? f.slice(0, -5)),
-                workspaceId: typeof doc.workspaceId === "string" ? doc.workspaceId : null,
-                title:
-                  typeof doc.title === "string"
-                    ? doc.title
-                    : typeof doc.name === "string"
-                      ? doc.name
-                      : null,
-                conversationId: cid,
-                updatedAtMs,
-              };
-            }
-          }
-        } catch {
-          mapping = null;
-        }
-      }
-      nextFileCache.set(fullPath, { mtimeMs: st.mtimeMs, size: st.size, mapping });
-      if (mapping) {
-        byAgentId.set(mapping.agentId, mapping);
-        const prev = byCid.get(mapping.conversationId);
-        if (!prev || mapping.updatedAtMs >= prev.updatedAtMs) {
-          byCid.set(mapping.conversationId, mapping);
-        }
-      }
-    }
-  }
-  agentMappingCache.set(homeDir, { at: now, byCid, byAgentId, fileCache: nextFileCache });
   return byCid;
 }
 
+let autoHealedCacheMissesTotal = 0;
+
 function normalizeWorkspaceIdForMatch(raw: string | null | undefined): string {
-  const s = String(raw ?? "").trim();
-  if (!s) return "";
-  const colon = s.indexOf(":");
-  return colon > 0 ? s.slice(colon + 1) : s;
+  return normalizeSwarmWorkspaceKey(raw);
 }
 
-function resolveConversationForRequest(
+async function readAgentIndexAndMappings(
+  homeDir = os.homedir(),
+  options?: { bypassCache?: boolean },
+): Promise<{ index: AgentIndexSnapshot; mappings: Map<string, PaseoAgentMapping> }> {
+  const index = await getAgentIndex({
+    homeDir,
+    forceRefresh: options?.bypassCache === true,
+  });
+  const mappings = new Map<string, PaseoAgentMapping>();
+  for (const [cid, rec] of index.byConversationId.entries()) {
+    if (!CONV_ID_RE.test(cid)) continue;
+    mappings.set(cid, {
+      agentId: rec.id,
+      workspaceId: rec.workspaceId,
+      title: rec.title,
+      conversationId: cid,
+      updatedAtMs: rec.updatedAtMs,
+    });
+  }
+  return { index, mappings };
+}
+
+function resolveScopeForRequest(
   input: RpcInput<typeof inspectSwarmWorkflowRpc>,
   mappings: Map<string, PaseoAgentMapping>,
+  index: AgentIndexSnapshot,
   swarms?: LocalSwarmSummary[],
-): string | null {
+): { conversationId: string | null; workspaceId: string | null; agentRecordFound: boolean; requestedAgentMatched: boolean } {
   if (input.conversationId && CONV_ID_RE.test(input.conversationId.trim())) {
-    return input.conversationId.trim();
+    const cid = input.conversationId.trim();
+    const mapped = mappings.get(cid) ?? null;
+    return {
+      conversationId: cid,
+      workspaceId: mapped?.workspaceId ?? input.workspaceId ?? null,
+      agentRecordFound: Boolean(mapped),
+      requestedAgentMatched: Boolean(mapped),
+    };
   }
   if (input.agentId) {
     const reqAgent = input.agentId.trim();
+    const directRec = index.byId.get(reqAgent) ?? null;
+    if (directRec) {
+      const cid =
+        directRec.conversationId && CONV_ID_RE.test(directRec.conversationId)
+          ? directRec.conversationId
+          : null;
+      // Strict agent isolation: when `agentId` resolves to a known Paseo agent record,
+      // NEVER fall through to another (possibly older) agent's swarm in the same workspace.
+      return {
+        conversationId: cid,
+        workspaceId: directRec.workspaceId ?? input.workspaceId ?? null,
+        agentRecordFound: true,
+        requestedAgentMatched: true,
+      };
+    }
     for (const m of mappings.values()) {
-      if (m.agentId === reqAgent) return m.conversationId;
+      if (m.agentId === reqAgent) {
+        return {
+          conversationId: m.conversationId,
+          workspaceId: m.workspaceId ?? input.workspaceId ?? null,
+          agentRecordFound: true,
+          requestedAgentMatched: true,
+        };
+      }
     }
   }
   if (input.workspaceId) {
@@ -566,20 +564,37 @@ function resolveConversationForRequest(
             if (mem.conversationId) swarmConvIds.add(mem.conversationId);
           }
         }
+        // Only prefer a workspace candidate with an active/existing swarm when no newer
+        // non-swarm agent was explicitly addressed via `agentId`.
         const withSwarm = wsCandidates.find((c) => swarmConvIds.has(c.conversationId));
-        if (withSwarm) return withSwarm.conversationId;
+        if (withSwarm) {
+          return {
+            conversationId: withSwarm.conversationId,
+            workspaceId: withSwarm.workspaceId ?? input.workspaceId,
+            agentRecordFound: true,
+            requestedAgentMatched: false,
+          };
+        }
       }
-      return wsCandidates[0]!.conversationId;
+      return {
+        conversationId: wsCandidates[0]!.conversationId,
+        workspaceId: wsCandidates[0]!.workspaceId ?? input.workspaceId,
+        agentRecordFound: true,
+        requestedAgentMatched: false,
+      };
     }
+    return { conversationId: null, workspaceId: input.workspaceId, agentRecordFound: false, requestedAgentMatched: false };
   }
-  return null;
+  return { conversationId: null, workspaceId: null, agentRecordFound: false, requestedAgentMatched: false };
 }
 
-function listAppDataBrainRoots(homeDir = os.homedir()): Array<{
-  appData: string;
-  brainDir: string;
-  label: "agy-cli" | "antigravity-app" | "other";
-}> {
+async function listAppDataBrainRoots(homeDir = os.homedir()): Promise<
+  Array<{
+    appData: string;
+    brainDir: string;
+    label: "agy-cli" | "antigravity-app" | "other";
+  }>
+> {
   const out: Array<{ appData: string; brainDir: string; label: "agy-cli" | "antigravity-app" | "other" }> = [];
   const preferred: Array<{ name: string; label: "agy-cli" | "antigravity-app" }> = [
     { name: "antigravity-cli", label: "agy-cli" },
@@ -589,18 +604,19 @@ function listAppDataBrainRoots(homeDir = os.homedir()): Array<{
   for (const item of preferred) {
     const appData = path.join(homeDir, ".gemini", item.name);
     const brainDir = path.join(appData, "brain");
-    if (fsSync.existsSync(brainDir)) {
+    if (await pathExistsAsync(brainDir)) {
       seen.add(item.name);
       out.push({ appData, brainDir, label: item.label });
     }
   }
   try {
     const geminiDir = path.join(homeDir, ".gemini");
-    for (const entry of fsSync.readdirSync(geminiDir)) {
+    const entries = await fs.readdir(geminiDir);
+    for (const entry of entries) {
       if (entry.startsWith(".") || seen.has(entry)) continue;
       const appData = path.join(geminiDir, entry);
       const brainDir = path.join(appData, "brain");
-      if (fsSync.existsSync(brainDir)) {
+      if (await pathExistsAsync(brainDir)) {
         out.push({ appData, brainDir, label: "other" });
       }
     }
@@ -610,116 +626,71 @@ function listAppDataBrainRoots(homeDir = os.homedir()): Array<{
   return out;
 }
 
-function readTailUtf8(filePath: string, tailBytes = 16 * 1024): string | null {
-  try {
-    const st = fsSync.statSync(filePath);
-    if (!st.isFile() || st.size === 0) return null;
-    const len = Math.min(st.size, tailBytes);
-    const start = st.size - len;
-    const fd = fsSync.openSync(filePath, "r");
-    try {
-      const buf = Buffer.allocUnsafe(len);
-      fsSync.readSync(fd, buf, 0, len, start);
-      const txt = buf.toString("utf8");
-      return start > 0 ? txt.slice(txt.indexOf("\n") + 1) : txt;
-    } finally {
-      fsSync.closeSync(fd);
-    }
-  } catch {
-    return null;
-  }
-}
-
-function readMemberRuntimeState(
+async function readMemberRuntimeState(
   appData: string,
+  memberName: string,
   memberCid: string,
   raw: Record<string, unknown>,
-): { status: "working" | "waiting" | "stopped" | "killed"; activity?: string } {
-  if (raw.killed === true || String(raw.phase ?? "").toUpperCase() === "KILLED") {
-    return { status: "killed" };
-  }
-  const phase = String(raw.phase ?? "").toUpperCase();
-  if (phase === "STOPPED") return { status: "stopped" };
-
+  membersFileMtimeMs?: number,
+  boardDone?: SwarmBoardDoneState | null,
+): Promise<{ status: "working" | "waiting" | "stopped" | "killed"; activity?: string }> {
+  let rows: Array<Record<string, unknown>> | null = null;
+  let transcriptMtimeMs: number | null = null;
   if (memberCid && CONV_ID_RE.test(memberCid)) {
     const tp = path.join(appData, "brain", memberCid, ".system_generated", "logs", "transcript.jsonl");
-    const tail = readTailUtf8(tp, 20 * 1024);
-    if (tail) {
-      const rows: Array<Record<string, unknown>> = [];
-      for (const ln of tail.split("\n")) {
+    const tailRes = await readTranscriptTailChunk(tp, {
+      initialBytes: 24 * 1024,
+      maxBytes: 24 * 1024,
+    });
+    if (tailRes?.text) {
+      transcriptMtimeMs = tailRes.mtimeMs;
+      rows = [];
+      for (const ln of tailRes.text.split("\n")) {
         if (!ln.trim()) continue;
         try {
-          rows.push(JSON.parse(ln) as Record<string, unknown>);
+          const parsed = JSON.parse(ln) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            rows.push(parsed as Record<string, unknown>);
+          }
         } catch {
           // ignore partial leading line
         }
       }
-      let lastPlannerIdx = -1;
-      for (let i = rows.length - 1; i >= 0; i--) {
-        if (rows[i]?.type === "PLANNER_RESPONSE") {
-          lastPlannerIdx = i;
-          break;
-        }
-      }
-      if (lastPlannerIdx >= 0) {
-        const planner = rows[lastPlannerIdx]!;
-        const tcs = Array.isArray(planner.tool_calls) ? (planner.tool_calls as Array<Record<string, unknown>>) : [];
-        if (tcs.length === 0) {
-          return { status: "waiting" };
-        }
-        const hasSwarmWait = tcs.some((tc) => String(tc?.name ?? "").toLowerCase() === "swarm_wait");
-        const trailing = rows.slice(lastPlannerIdx + 1);
-        if (hasSwarmWait) {
-          const waitDone = trailing.some(
-            (r) => r.type === "GENERIC" && String(r.status ?? "").toUpperCase() === "DONE",
-          );
-          if (waitDone) return { status: "waiting" };
-        }
-        const lastTc = tcs[tcs.length - 1];
-        const tcName = typeof lastTc?.name === "string" ? lastTc.name : "";
-        const tcArgs =
-          lastTc?.args && typeof lastTc.args === "object"
-            ? (lastTc.args as Record<string, unknown>)
-            : {};
-        const target =
-          unquoteArg(tcArgs.Path) ||
-          unquoteArg(tcArgs.AbsolutePath) ||
-          unquoteArg(tcArgs.TargetFile) ||
-          unquoteArg(tcArgs.toolSummary) ||
-          unquoteArg(tcArgs.CommandLine) ||
-          "";
-        const shortTarget = target
-          ? target.includes("/")
-            ? path.basename(target)
-            : target.slice(0, 48)
-          : "";
-        const activity = tcName
-          ? shortTarget
-            ? `${tcName} ${shortTarget}`
-            : tcName
-          : undefined;
-        // If no planner step is still actively updating (stale > 5 min), treat as waiting.
-        try {
-          const mtimeMs = fsSync.statSync(tp).mtimeMs;
-          if (Date.now() - mtimeMs > 5 * 60_000) {
-            return { status: "waiting" };
-          }
-        } catch {
-          // fall through
-        }
-        return { status: "working", activity };
-      }
     }
   }
-  const wake = String(raw.wake_mode ?? "").toLowerCase();
-  if (wake === "working") return { status: "working" };
-  return { status: "waiting" };
+  const phase = String(raw.phase ?? "").toUpperCase();
+  const desiredState = String(raw.desired_state ?? "").toUpperCase();
+  const isKilledOrStopped = raw.killed === true || phase === "KILLED" || desiredState === "KILLED" || phase === "STOPPED";
+  const looksMidTurn = !isKilledOrStopped && (!rows || rows.length === 0 || !didSwarmTurnEnd(rows));
+  const dbTail = looksMidTurn && memberCid && CONV_ID_RE.test(memberCid)
+    ? readAntigravityConversationTailStep(memberCid)
+    : null;
+  const coordinatorDoneWithoutRematch = Boolean(
+    boardDone?.hasDone && !boardDone.mentionedAfterDone.has(memberName.trim().toLowerCase()),
+  );
+  const classified = classifySwarmMemberRuntimeStatus({
+    rawMember: raw,
+    transcriptRows: rows,
+    transcriptMtimeMs,
+    membersFileMtimeMs,
+    dbTailAborted: dbTail?.isAborted,
+    dbTailError: dbTail?.isError,
+    dbTailCompletedReply: dbTail?.isCompletedReply,
+    coordinatorDoneWithoutRematch,
+    nowMs: Date.now(),
+  });
+  return {
+    status: classified.memberState,
+    ...(classified.activity ? { activity: classified.activity } : {}),
+  };
 }
 
-function discoverSwarmDirEntries(
+async function discoverSwarmDirEntries(
   homeDir: string,
   bypassCache = false,
-): Array<{ appData: string; brainDir: string; label: "agy-cli" | "antigravity-app" | "other"; cid: string }> {
+): Promise<
+  Array<{ appData: string; brainDir: string; label: "agy-cli" | "antigravity-app" | "other"; cid: string }>
+> {
   const now = Date.now();
   if (!bypassCache) {
     const cached = swarmDirIndexCache.get(homeDir);
@@ -727,36 +698,39 @@ function discoverSwarmDirEntries(
       return cached.entries;
     }
   }
-  const roots = listAppDataBrainRoots(homeDir);
+  const roots = await listAppDataBrainRoots(homeDir);
   const seen = new Set<string>();
   const entries: Array<{ appData: string; brainDir: string; label: "agy-cli" | "antigravity-app" | "other"; cid: string }> = [];
   for (const { appData, brainDir, label } of roots) {
     let convIds: string[] = [];
     try {
-      convIds = fsSync.readdirSync(brainDir);
+      convIds = await fs.readdir(brainDir);
     } catch {
       continue;
     }
-    for (const cid of convIds) {
-      if (!CONV_ID_RE.test(cid) || seen.has(cid)) continue;
+    const validCids = convIds.filter((cid) => CONV_ID_RE.test(cid) && !seen.has(cid));
+    const hits = await runWithConcurrency(validCids, 24, async (cid) => {
       const membersFile = path.join(brainDir, cid, ".system_generated", "swarm", "members.json");
-      if (!fsSync.existsSync(membersFile)) continue;
+      return (await pathExistsAsync(membersFile)) ? cid : null;
+    });
+    for (const cid of hits) {
+      if (!cid || seen.has(cid)) continue;
       seen.add(cid);
       entries.push({ appData, brainDir, label, cid });
     }
   }
-  swarmDirIndexCache.set(homeDir, { at: now, entries });
+  swarmDirIndexCache.set(homeDir, { at: Date.now(), entries });
   return entries;
 }
 
-function readSingleSwarmSummary(
+async function readSingleSwarmSummary(
   entry: { appData: string; brainDir: string; label: "agy-cli" | "antigravity-app" | "other"; cid: string },
   mappings: Map<string, PaseoAgentMapping>,
-): LocalSwarmSummary | null {
+): Promise<LocalSwarmSummary | null> {
   const { appData, brainDir, label, cid } = entry;
   const sDir = path.join(brainDir, cid, ".system_generated", "swarm");
   const membersFile = path.join(sDir, "members.json");
-  const rawMembers = readTextSafe(membersFile, 512 * 1024);
+  const rawMembers = await readTextSafe(membersFile, 512 * 1024);
   if (!rawMembers) return null;
   try {
     const parsed = JSON.parse(rawMembers) as {
@@ -765,35 +739,40 @@ function readSingleSwarmSummary(
     };
     const memberEntries = parsed.members && typeof parsed.members === "object" ? Object.entries(parsed.members) : [];
     const boardFile = path.join(sDir, "board.jsonl");
+    const [membersStat, boardStat, hasPlan, hasView] = await Promise.all([
+      fs.stat(membersFile).catch(() => null),
+      fs.stat(boardFile).catch(() => null),
+      pathExistsAsync(path.join(sDir, "plan.json")),
+      pathExistsAsync(path.join(sDir, "view.json")),
+    ]);
     let postCount = 0;
-    let updatedAtMs = 0;
-    try {
-      updatedAtMs = Math.max(updatedAtMs, fsSync.statSync(membersFile).mtimeMs);
-    } catch {
-      // ignore
-    }
-    if (fsSync.existsSync(boardFile)) {
-      try {
-        const st = fsSync.statSync(boardFile);
-        updatedAtMs = Math.max(updatedAtMs, st.mtimeMs);
-        if (st.size <= 4 * 1024 * 1024) {
-          const boardText = fsSync.readFileSync(boardFile, "utf8");
+    let updatedAtMs = membersStat?.mtimeMs ?? 0;
+    let boardDone: SwarmBoardDoneState | null = null;
+    if (boardStat?.isFile()) {
+      updatedAtMs = Math.max(updatedAtMs, boardStat.mtimeMs);
+      if (boardStat.size <= 4 * 1024 * 1024) {
+        try {
+          const boardText = await fs.readFile(boardFile, "utf8");
           for (const ln of boardText.split("\n")) {
             if (ln.trim()) postCount += 1;
           }
+          boardDone = parseSwarmBoardDoneState(boardText);
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
       }
     }
+    const validMembers = memberEntries.filter(([, mObj]) => Boolean(mObj && typeof mObj === "object"));
+    const runtimeResults = await runWithConcurrency(validMembers, 8, async ([mName, mObj]) => {
+      const mCid = typeof mObj.conversation_id === "string" ? mObj.conversation_id : "";
+      const runtime = await readMemberRuntimeState(appData, mName, mCid, mObj, membersStat?.mtimeMs, boardDone);
+      return { mName, mObj, mCid, runtime };
+    });
     const members: SwarmMemberSummary[] = [];
     let activeCount = 0;
     let waitingCount = 0;
     let killedCount = 0;
-    for (const [mName, mObj] of memberEntries) {
-      if (!mObj || typeof mObj !== "object") continue;
-      const mCid = typeof mObj.conversation_id === "string" ? mObj.conversation_id : "";
-      const runtime = readMemberRuntimeState(appData, mCid, mObj);
+    for (const { mName, mObj, mCid, runtime } of runtimeResults) {
       const status = runtime.status;
       if (status === "working") activeCount += 1;
       else if (status === "killed") killedCount += 1;
@@ -814,8 +793,7 @@ function readSingleSwarmSummary(
       });
     }
     const rootMap = mappings.get(cid) ?? null;
-    const hasPlan = fsSync.existsSync(path.join(sDir, "plan.json"));
-    const hasOverview = hasPlan || fsSync.existsSync(path.join(sDir, "view.json"));
+    const hasOverview = hasPlan || hasView;
     return {
       swarmId: cid,
       title: (typeof parsed.title === "string" && parsed.title.trim()) || rootMap?.title || `Swarm ${cid.slice(0, 8)}`,
@@ -839,23 +817,28 @@ function readSingleSwarmSummary(
   }
 }
 
-export function listLocalSwarms(homeDir = os.homedir(), limit = 40, options?: { bypassCache?: boolean }): LocalSwarmSummary[] {
-  const mappings = readPaseoAgentMappings(homeDir, { bypassCache: options?.bypassCache });
-  const dirEntries = discoverSwarmDirEntries(homeDir, options?.bypassCache);
-  const swarms: LocalSwarmSummary[] = [];
-  for (const entry of dirEntries) {
-    const summary = readSingleSwarmSummary(entry, mappings);
-    if (summary) swarms.push(summary);
-  }
+export async function listLocalSwarms(
+  homeDir = os.homedir(),
+  limit = 40,
+  options?: { bypassCache?: boolean },
+): Promise<LocalSwarmSummary[]> {
+  const [mappings, dirEntries] = await Promise.all([
+    readPaseoAgentMappings(homeDir, { bypassCache: options?.bypassCache }),
+    discoverSwarmDirEntries(homeDir, options?.bypassCache),
+  ]);
+  const rawSummaries = await runWithConcurrency(dirEntries, 8, (entry) =>
+    readSingleSwarmSummary(entry, mappings),
+  );
+  const swarms = rawSummaries.filter((s): s is LocalSwarmSummary => s !== null);
   swarms.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
   return swarms.slice(0, limit);
 }
 
-export function readSwarmSnapshotDirect(
+export async function readSwarmSnapshotDirect(
   conversationId: string,
   homeDir = os.homedir(),
   prelistedSwarms?: LocalSwarmSummary[],
-): {
+): Promise<{
   swarmId: string;
   title: string;
   memberCount: number;
@@ -868,9 +851,9 @@ export function readSwarmSnapshotDirect(
   paseoWorkspaceId: string | null;
   members: SwarmMemberSummary[];
   messages: SwarmBoardMessage[];
-} | null {
+} | null> {
   if (!CONV_ID_RE.test(conversationId)) return null;
-  const swarms = prelistedSwarms ?? listLocalSwarms(homeDir, 100);
+  const swarms = prelistedSwarms ?? (await listLocalSwarms(homeDir, 100));
   const hit =
     swarms.find((s) => s.swarmId === conversationId) ??
     swarms.find((s) => s.members.some((m) => m.conversationId === conversationId)) ??
@@ -878,7 +861,7 @@ export function readSwarmSnapshotDirect(
   if (!hit) return null;
   const boardFile = path.join(hit.appDataRoot, "brain", hit.swarmId, ".system_generated", "swarm", "board.jsonl");
   const messages: SwarmBoardMessage[] = [];
-  const raw = readTextSafe(boardFile, 2 * 1024 * 1024);
+  const raw = await readTextSafe(boardFile, 2 * 1024 * 1024);
   if (raw) {
     for (const line of raw.split("\n")) {
       if (!line.trim()) continue;
@@ -929,77 +912,87 @@ function unquoteArg(val: unknown): string {
 const WORKFLOW_SCAN_TTL_MS = 12_000;
 const workflowScanCache = new Map<string, { at: number; runs: LocalWorkflowRun[] }>();
 
-function resolveRipgrepExecutable(): string | null {
+async function resolveRipgrepExecutable(): Promise<string | null> {
   for (const cand of ["/opt/homebrew/bin/rg", "/usr/local/bin/rg", "/usr/bin/rg"]) {
-    try {
-      if (fsSync.existsSync(cand)) return cand;
-    } catch {
-      // continue
-    }
+    if (await pathExistsAsync(cand)) return cand;
   }
   return "rg";
 }
 
-function discoverWorkflowTranscriptPathsViaRg(
+async function discoverWorkflowTranscriptPathsViaRg(
   roots: Array<{ brainDir: string; label: "agy-cli" | "antigravity-app" | "other" }>,
-): Array<{ cid: string; brainDir: string; label: "agy-cli" | "antigravity-app" | "other"; mtimeMs: number }> | null {
-  const rgBin = resolveRipgrepExecutable();
+): Promise<Array<{ cid: string; brainDir: string; label: "agy-cli" | "antigravity-app" | "other"; mtimeMs: number }> | null> {
+  const rgBin = await resolveRipgrepExecutable();
   if (!rgBin || roots.length === 0) return null;
   const brainDirs = roots.map((r) => r.brainDir);
-  const res = spawnSync(
-    rgBin,
-    [
-      "--hidden",
-      "--no-ignore",
-      "--max-depth",
-      "4",
-      "-l",
-      "-F",
-      "--no-messages",
-      "-g",
-      "transcript.jsonl",
-      '"run_workflow"',
-      ...brainDirs,
-    ],
-    {
-      encoding: "utf8",
-      timeout: 4500,
-      maxBuffer: 4 * 1024 * 1024,
-    },
-  );
-  if (res.error || (res.status !== 0 && res.status !== 1)) {
+  let stdout = "";
+  try {
+    const res = await execFileAsync(
+      rgBin,
+      [
+        "--hidden",
+        "--no-ignore",
+        "--max-depth",
+        "4",
+        "-l",
+        "-F",
+        "--no-messages",
+        "-g",
+        "transcript.jsonl",
+        '"run_workflow"',
+        ...brainDirs,
+      ],
+      {
+        encoding: "utf8",
+        timeout: 4500,
+        maxBuffer: 4 * 1024 * 1024,
+      },
+    );
+    stdout = res.stdout ?? "";
+  } catch (err) {
+    const code = (err as { code?: unknown })?.code;
+    if (code === 1) {
+      return [];
+    }
     return null;
   }
-  const hits: Array<{ cid: string; brainDir: string; label: "agy-cli" | "antigravity-app" | "other"; mtimeMs: number }> = [];
   const seen = new Set<string>();
-  const lines = String(res.stdout ?? "").split("\n");
-  for (const rawPath of lines) {
+  const matchedPaths: Array<{ tp: string; cid: string; brainDir: string; label: "agy-cli" | "antigravity-app" | "other" }> = [];
+  for (const rawPath of stdout.split("\n")) {
     const tp = rawPath.trim();
     if (!tp) continue;
     const owner = roots.find((r) => tp.startsWith(r.brainDir + path.sep));
     if (!owner) continue;
     const rel = path.relative(owner.brainDir, tp);
     const cid = rel.split(path.sep)[0] ?? "";
-    if (!CONV_ID_RE.test(cid) || seen.has(`${owner.brainDir}:${cid}`)) continue;
+    const key = `${owner.brainDir}:${cid}`;
+    if (!CONV_ID_RE.test(cid) || seen.has(key)) continue;
+    seen.add(key);
+    matchedPaths.push({ tp, cid, brainDir: owner.brainDir, label: owner.label });
+  }
+  const statted = await runWithConcurrency(matchedPaths, 16, async (item) => {
     try {
-      const st = fsSync.statSync(tp);
+      const st = await fs.stat(item.tp);
       if (st.isFile() && st.size > 0 && st.size <= 32 * 1024 * 1024) {
-        seen.add(`${owner.brainDir}:${cid}`);
-        hits.push({ cid, brainDir: owner.brainDir, label: owner.label, mtimeMs: st.mtimeMs });
+        return { cid: item.cid, brainDir: item.brainDir, label: item.label, mtimeMs: st.mtimeMs };
       }
     } catch {
       // skip
     }
-  }
-  return hits;
+    return null;
+  });
+  return statted.filter(
+    (h): h is { cid: string; brainDir: string; label: "agy-cli" | "antigravity-app" | "other"; mtimeMs: number } =>
+      h !== null,
+  );
 }
 
-export function listLocalWorkflows(
+export async function listLocalWorkflows(
   homeDir = os.homedir(),
   filterConversationId?: string | null,
   limit = 25,
   options?: { bypassCache?: boolean },
-): LocalWorkflowRun[] {
+): Promise<LocalWorkflowRun[]> {
   const now = Date.now();
   if (!filterConversationId && !options?.bypassCache) {
     const cached = workflowScanCache.get(homeDir);
@@ -1008,8 +1001,10 @@ export function listLocalWorkflows(
     }
   }
 
-  const mappings = readPaseoAgentMappings(homeDir);
-  const roots = listAppDataBrainRoots(homeDir);
+  const [mappings, roots] = await Promise.all([
+    readPaseoAgentMappings(homeDir),
+    listAppDataBrainRoots(homeDir),
+  ]);
   let candidates: Array<{
     cid: string;
     brainDir: string;
@@ -1027,10 +1022,12 @@ export function listLocalWorkflows(
   for (const { brainDir, label } of roots) {
     let entries: string[] = [];
     if (filterConversationId && CONV_ID_RE.test(filterConversationId)) {
-      entries = fsSync.existsSync(path.join(brainDir, filterConversationId)) ? [filterConversationId] : [];
+      entries = (await pathExistsAsync(path.join(brainDir, filterConversationId)))
+        ? [filterConversationId]
+        : [];
     } else {
       try {
-        entries = fsSync.readdirSync(brainDir);
+        entries = await fs.readdir(brainDir);
       } catch {
         continue;
       }
@@ -1039,27 +1036,40 @@ export function listLocalWorkflows(
     rootEntries.push({ brainDir, label, entries });
   }
 
-  // On real user machines (hundreds/thousands of brain dirs), use fast ripgrep pre-filtering so
-  // historical /run-workflow transcripts are never missed by a recency cap. Small dirs (tests)
-  // stay on pure FS scan with zero external process dependency.
-  const rgHits = !filterConversationId && totalDirCount > 120 ? discoverWorkflowTranscriptPathsViaRg(roots) : null;
+  const rgHits =
+    !filterConversationId && totalDirCount > 120
+      ? await discoverWorkflowTranscriptPathsViaRg(roots)
+      : null;
   if (rgHits !== null) {
     candidates = rgHits;
   } else {
+    const toStat: Array<{ cid: string; brainDir: string; label: "agy-cli" | "antigravity-app" | "other"; tp: string }> = [];
     for (const { brainDir, label, entries } of rootEntries) {
       for (const cid of entries) {
         if (!CONV_ID_RE.test(cid)) continue;
-        const tp = path.join(brainDir, cid, ".system_generated", "logs", "transcript.jsonl");
-        try {
-          const st = fsSync.statSync(tp);
-          if (st.isFile() && st.size > 0 && st.size <= 32 * 1024 * 1024) {
-            candidates.push({ cid, brainDir, label, mtimeMs: st.mtimeMs });
-          }
-        } catch {
-          // skip
-        }
+        toStat.push({
+          cid,
+          brainDir,
+          label,
+          tp: path.join(brainDir, cid, ".system_generated", "logs", "transcript.jsonl"),
+        });
       }
     }
+    const statted = await runWithConcurrency(toStat, 24, async (item) => {
+      try {
+        const st = await fs.stat(item.tp);
+        if (st.isFile() && st.size > 0 && st.size <= 32 * 1024 * 1024) {
+          return { cid: item.cid, brainDir: item.brainDir, label: item.label, mtimeMs: st.mtimeMs };
+        }
+      } catch {
+        // skip
+      }
+      return null;
+    });
+    candidates = statted.filter(
+      (c): c is { cid: string; brainDir: string; label: "agy-cli" | "antigravity-app" | "other"; mtimeMs: number } =>
+        c !== null,
+    );
   }
 
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
@@ -1069,7 +1079,7 @@ export function listLocalWorkflows(
   for (let i = 0; i < scannedCap && runs.length < limit; i++) {
     const cand = candidates[i]!;
     const tp = path.join(cand.brainDir, cand.cid, ".system_generated", "logs", "transcript.jsonl");
-    const raw = readTextSafe(tp, 12 * 1024 * 1024);
+    const raw = await readTextSafe(tp, 12 * 1024 * 1024);
     if (!raw || !raw.includes('"run_workflow"')) continue;
     const lines = raw.split("\n");
     const rootMap = mappings.get(cand.cid) ?? null;
@@ -1093,7 +1103,6 @@ export function listLocalWorkflows(
         const desc = unquoteArg(args.Description) || "Dynamic workflow";
         const scriptPath = unquoteArg(args.ScriptPath) || null;
 
-        // Find matching tool result / background task log in following transcript steps
         let taskId: string | null = null;
         let logPath: string | null = null;
         let inlineResult = "";
@@ -1123,12 +1132,10 @@ export function listLocalWorkflows(
             // continue
           }
         }
-        // Fallback task log path: `.system_generated/tasks/task-<stepIndex+1>.log`
         if (!logPath) {
           const guessLog = path.join(cand.brainDir, cand.cid, ".system_generated", "tasks", `task-${stepIndex + 1}.log`);
-          if (fsSync.existsSync(guessLog)) logPath = guessLog;
+          if (await pathExistsAsync(guessLog)) logPath = guessLog;
         }
-        // Check later SYSTEM_MESSAGE completion notice for this taskId
         if (taskId) {
           for (let look = li + 1; look < lines.length; look++) {
             const sLine = lines[look]!;
@@ -1139,12 +1146,12 @@ export function listLocalWorkflows(
           }
         }
 
-        const rawLog = logPath ? readTextSafe(logPath, 2 * 1024 * 1024) ?? "" : "";
+        const rawLog = logPath ? (await readTextSafe(logPath, 2 * 1024 * 1024)) ?? "" : "";
         const parsedLog = parseWorkflowTaskLog(rawLog || inlineResult);
         let updatedAtMs = cand.mtimeMs;
         if (logPath) {
           try {
-            updatedAtMs = Math.max(updatedAtMs, fsSync.statSync(logPath).mtimeMs);
+            updatedAtMs = Math.max(updatedAtMs, (await fs.stat(logPath)).mtimeMs);
           } catch {
             // ignore
           }
@@ -1228,7 +1235,7 @@ export async function disposeSwarmBoardBridge(): Promise<void> {
   }
   if (bridge.fallbackLoaderDir) {
     try {
-      fsSync.rmSync(bridge.fallbackLoaderDir, { recursive: true, force: true });
+      await fs.rm(bridge.fallbackLoaderDir, { recursive: true, force: true });
     } catch {
       // ignore
     }
@@ -1237,7 +1244,7 @@ export async function disposeSwarmBoardBridge(): Promise<void> {
 }
 
 async function ensureSwarmBoardBridgeStarted(forceRestart = false, homeDir = os.homedir()): Promise<void> {
-  const located = locateOfficialSwarmBoard(homeDir);
+  const located = await locateOfficialSwarmBoard(homeDir);
   if (!located) {
     bridge.lastError = "Official Antigravity swarm_board sidecar not found under $HOME/.gemini/antigravity*/builtin/plugins/swarm/sidecars/swarm_board";
     return;
@@ -1266,8 +1273,8 @@ async function ensureSwarmBoardBridgeStarted(forceRestart = false, homeDir = os.
         if (bridge.child) bridge.restarts += 1;
         await stopUpstreamChildOnly();
         const upstreamPort = await allocateFreeLoopbackPort();
-        const officialLoader = locateSidecarSdkRegisterLoader(homeDir);
-        const loaderPath = officialLoader ?? ensureFallbackSidecarSdkLoader();
+        const officialLoader = await locateSidecarSdkRegisterLoader(homeDir);
+        const loaderPath = officialLoader ?? (await ensureFallbackSidecarSdkLoader());
         bridge.sidecarSdkMode = officialLoader ? "official" : "fallback-shim";
 
         const childEnv: NodeJS.ProcessEnv = {
@@ -1285,7 +1292,7 @@ async function ensureSwarmBoardBridgeStarted(forceRestart = false, homeDir = os.
         delete childEnv.NODE_OPTIONS;
 
         const child = spawn(
-          resolveNodeExecutable(),
+          await resolveNodeExecutable(),
           ["--import", pathToFileURL(loaderPath).href, path.join(located.dir, "main.mjs")],
           {
             cwd: located.dir,
@@ -1352,14 +1359,18 @@ async function ensureSwarmBoardBridgeStarted(forceRestart = false, homeDir = os.
               } catch {
                 cid = "";
               }
-              const mapped = cid ? readPaseoAgentMappings(homeDir).get(cid) ?? null : null;
-              res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-              res.end(
-                JSON.stringify({
-                  title: mapped?.title ?? "",
-                  response: { conversationMetadata: { metadata: { title: mapped?.title ?? "", projectId: "" } } },
-                }),
-              );
+              void (cid ? readPaseoAgentMappings(homeDir) : Promise.resolve(new Map<string, PaseoAgentMapping>()))
+                .then((map) => map.get(cid) ?? null)
+                .catch(() => null)
+                .then((mapped) => {
+                  res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+                  res.end(
+                    JSON.stringify({
+                      title: mapped?.title ?? "",
+                      response: { conversationMetadata: { metadata: { title: mapped?.title ?? "", projectId: "" } } },
+                    }),
+                  );
+                });
             });
             return;
           }
@@ -1409,13 +1420,25 @@ async function ensureSwarmBoardBridgeStarted(forceRestart = false, homeDir = os.
   await bridge.starting;
 }
 
-function readAgyVersionAndNativeSkills(homeDir = os.homedir()): {
+async function readAgyVersionAndNativeSkills(homeDir = os.homedir()): Promise<{
   agyVersion: string | null;
   nativeSwarmSkillPath: string | null;
   runWorkflowSkillPath: string | null;
-} {
+}> {
   let agyVersion: string | null = null;
-  const cacheJson = readTextSafe(path.join(homeDir, ".paseo", "vec-patches", "subharness-slash-cache.json"), 64 * 1024);
+  const nativeSwarmCandidates = [
+    path.join(homeDir, ".gemini", "antigravity-cli", "builtin", "skills", "native_swarm", "SKILL.md"),
+    path.join(homeDir, ".gemini", "antigravity", "builtin", "skills", "native_swarm", "SKILL.md"),
+  ];
+  const runWorkflowCandidates = [
+    path.join(homeDir, ".gemini", "antigravity-cli", "builtin", "skills", "run-workflow", "SKILL.md"),
+    path.join(homeDir, ".gemini", "antigravity", "builtin", "skills", "run-workflow", "SKILL.md"),
+  ];
+  const [cacheJson, swarmChecks, wfChecks] = await Promise.all([
+    readTextSafe(path.join(homeDir, ".paseo", "vec-patches", "subharness-slash-cache.json"), 64 * 1024),
+    Promise.all(nativeSwarmCandidates.map(pathExistsAsync)),
+    Promise.all(runWorkflowCandidates.map(pathExistsAsync)),
+  ]);
   if (cacheJson) {
     try {
       const parsed = JSON.parse(cacheJson) as { agy_version?: unknown };
@@ -1426,24 +1449,18 @@ function readAgyVersionAndNativeSkills(homeDir = os.homedir()): {
       // ignore
     }
   }
-  const nativeSwarmCandidates = [
-    path.join(homeDir, ".gemini", "antigravity-cli", "builtin", "skills", "native_swarm", "SKILL.md"),
-    path.join(homeDir, ".gemini", "antigravity", "builtin", "skills", "native_swarm", "SKILL.md"),
-  ];
-  const runWorkflowCandidates = [
-    path.join(homeDir, ".gemini", "antigravity-cli", "builtin", "skills", "run-workflow", "SKILL.md"),
-    path.join(homeDir, ".gemini", "antigravity", "builtin", "skills", "run-workflow", "SKILL.md"),
-  ];
   return {
     agyVersion,
-    nativeSwarmSkillPath: nativeSwarmCandidates.find((p) => fsSync.existsSync(p)) ?? null,
-    runWorkflowSkillPath: runWorkflowCandidates.find((p) => fsSync.existsSync(p)) ?? null,
+    nativeSwarmSkillPath: nativeSwarmCandidates.find((_, i) => swarmChecks[i]) ?? null,
+    runWorkflowSkillPath: runWorkflowCandidates.find((_, i) => wfChecks[i]) ?? null,
   };
 }
 
-function buildBridgeStatus(homeDir = os.homedir()): SwarmBoardBridgeStatus {
-  const located = locateOfficialSwarmBoard(homeDir);
-  const meta = readAgyVersionAndNativeSkills(homeDir);
+async function buildBridgeStatus(homeDir = os.homedir()): Promise<SwarmBoardBridgeStatus> {
+  const [located, meta] = await Promise.all([
+    locateOfficialSwarmBoard(homeDir),
+    readAgyVersionAndNativeSkills(homeDir),
+  ]);
   const running = Boolean(
     bridge.child &&
       bridge.child.exitCode === null &&
@@ -1453,6 +1470,12 @@ function buildBridgeStatus(homeDir = os.homedir()): SwarmBoardBridgeStatus {
       bridge.proxyPort,
   );
   const dir = bridge.upstreamDir ?? located?.dir ?? null;
+  const [hasHive, hasGif] = dir
+    ? await Promise.all([
+        pathExistsAsync(path.join(dir, "hive.js")),
+        pathExistsAsync(path.join(dir, "gif.js")),
+      ])
+    : [false, false];
   return {
     running,
     proxyUrl: running && bridge.proxyPort ? `http://127.0.0.1:${bridge.proxyPort}` : null,
@@ -1467,8 +1490,8 @@ function buildBridgeStatus(homeDir = os.homedir()): SwarmBoardBridgeStatus {
       overview: true,
       graph: true,
       raw: true,
-      hive: Boolean(dir && fsSync.existsSync(path.join(dir, "hive.js"))),
-      gifExport: Boolean(dir && fsSync.existsSync(path.join(dir, "gif.js"))),
+      hive: hasHive,
+      gifExport: hasGif,
     },
     restarts: bridge.restarts,
     lastError: bridge.lastError,
@@ -1496,57 +1519,90 @@ function httpGetText(
   });
 }
 
-function checkOverlayNativeSlashPassthrough(homeDir = os.homedir()): { ok: boolean; detail: string } {
+export async function checkOverlayNativeSlashPassthrough(
+  homeDir = os.homedir(),
+): Promise<{ ok: boolean; detail: string }> {
   const overlayBase = path.join(homeDir, ".paseo", "vec-builtin-plugins");
-  let promptPath = "";
+  let overlayRoot = "";
   try {
-    const activeJson = readTextSafe(path.join(overlayBase, "runtime-active.json"), 16 * 1024);
+    const activeJson = await readTextSafe(path.join(overlayBase, "runtime-active.json"), 16 * 1024);
     if (activeJson) {
       const parsed = JSON.parse(activeJson) as { overlayRoot?: string };
       if (parsed.overlayRoot) {
-        promptPath = path.join(parsed.overlayRoot, "antigravity-provider", "server", "internal", "prompt.ts");
+        overlayRoot = parsed.overlayRoot;
       }
     }
   } catch {
     // fallback below
   }
-  if (!promptPath || !fsSync.existsSync(promptPath)) {
+  if (!overlayRoot || !(await pathExistsAsync(overlayRoot))) {
     try {
-      const vers = fsSync
-        .readdirSync(overlayBase)
+      const vers = (await fs.readdir(overlayBase))
         .filter((v) => /^\d+\.\d+/.test(v))
         .sort()
         .reverse();
       if (vers[0]) {
-        promptPath = path.join(overlayBase, vers[0], "antigravity-provider", "server", "internal", "prompt.ts");
+        overlayRoot = path.join(overlayBase, vers[0]);
       }
     } catch {
       // ignore
     }
   }
-  const src = promptPath ? readTextSafe(promptPath, 512 * 1024) : null;
-  if (!src) return { ok: false, detail: "antigravity-provider prompt.ts not found in overlay" };
-  const hasNativeSwarm = /VEC_NATIVE_WORKFLOW_SLASH\s*=\s*new Set\(\[[\s\S]*?"swarm"/.test(src);
-  const hasNativeRunWf = /VEC_NATIVE_WORKFLOW_SLASH\s*=\s*new Set\(\[[\s\S]*?"run-workflow"/.test(src);
-  const noFakeSwarmDirective = !/<SWARM>\nThe user invoked/.test(src);
-  const ok = hasNativeSwarm && hasNativeRunWf && noFakeSwarmDirective;
+  if (!overlayRoot) {
+    return { ok: false, detail: "vec-builtin-plugins overlay root not found" };
+  }
+  const verLabel = path.basename(overlayRoot);
+  const promptPath = path.join(overlayRoot, "antigravity-provider", "server", "internal", "prompt.ts");
+  const promptSrc = await readTextSafe(promptPath, 512 * 1024);
+  if (promptSrc) {
+    const hasNativeSwarm = /VEC_NATIVE_WORKFLOW_SLASH\s*=\s*new Set\(\[[\s\S]*?"swarm"/.test(promptSrc);
+    const hasNativeRunWf = /VEC_NATIVE_WORKFLOW_SLASH\s*=\s*new Set\(\[[\s\S]*?"run-workflow"/.test(promptSrc);
+    const noFakeSwarmDirective = !/<SWARM>\nThe user invoked/.test(promptSrc);
+    const ok = hasNativeSwarm && hasNativeRunWf && noFakeSwarmDirective;
+    return {
+      ok,
+      detail: ok
+        ? `legacy native passthrough active in ${verLabel}/internal/prompt.ts`
+        : `swarm=${hasNativeSwarm} run-workflow=${hasNativeRunWf} noFakeDirective=${noFakeSwarmDirective}`,
+    };
+  }
+
+  // Paseo 0.17.4+ ACP Antigravity provider: MUST carry `vec-acp-slash-v1` (inline workflow hoisting,
+  // `<PASEO_SWARM_BOARD>` guidance, server-side 0-token `/swarm board` guard) AND deferred-tool exemption
+  // for `swarm`/`run_workflow`. Bare `runAcpProvider` drops inline `/swarm` and `/swarm board` guards.
+  const providerPath = path.join(overlayRoot, "antigravity-provider", "server", "provider.ts");
+  const providerSrc = await readTextSafe(providerPath, 1024 * 1024);
+  if (!providerSrc) {
+    return { ok: false, detail: `neither internal/prompt.ts nor ACP server/provider.ts found in ${verLabel}` };
+  }
+  const hasAcpProvider = /\brunAcpProvider\b/.test(providerSrc);
+  const noFakeSwarmDirective = !/<SWARM>\nThe user invoked/.test(providerSrc);
+  const hasAcpSlashWrapper =
+    providerSrc.includes("vec-acp-slash-v1") &&
+    /\bvecAcpTransformSlashPrompt\b/.test(providerSrc) &&
+    providerSrc.includes("<PASEO_SWARM_BOARD>") &&
+    /\bvecSlashIsSwarmBoardUiCommand\b/.test(providerSrc);
+  const hasDeferredExemptSwarm =
+    /VEC_DEFERRED_EXEMPT_TOOLS\s*=\s*new Set\(\[[\s\S]*?"swarm"/.test(providerSrc) &&
+    /VEC_DEFERRED_EXEMPT_TOOLS\s*=\s*new Set\(\[[\s\S]*?"run_workflow"/.test(providerSrc);
+  const ok = hasAcpProvider && noFakeSwarmDirective && hasAcpSlashWrapper && hasDeferredExemptSwarm;
   return {
     ok,
     detail: ok
-      ? `native passthrough active in ${path.basename(path.dirname(path.dirname(path.dirname(path.dirname(promptPath)))))}/prompt.ts`
-      : `swarm=${hasNativeSwarm} run-workflow=${hasNativeRunWf} noFakeDirective=${noFakeSwarmDirective}`,
+      ? `ACP slash wrapper (vec-acp-slash-v1) & deferredExempt active in ${verLabel}/server/provider.ts`
+      : `acpProvider=${hasAcpProvider} acpSlashWrapper=${hasAcpSlashWrapper} deferredExempt=${hasDeferredExemptSwarm} noFakeDirective=${noFakeSwarmDirective} (run antigravity-ops doctor --fix)`,
   };
 }
 
-function readSwarmDirectByConversationId(
+async function readSwarmDirectByConversationId(
   cid: string,
   homeDir: string,
   mappings: Map<string, PaseoAgentMapping>,
-): LocalSwarmSummary | null {
+): Promise<LocalSwarmSummary | null> {
   if (!CONV_ID_RE.test(cid)) return null;
-  for (const { appData, brainDir, label } of listAppDataBrainRoots(homeDir)) {
+  for (const { appData, brainDir, label } of await listAppDataBrainRoots(homeDir)) {
     const membersFile = path.join(brainDir, cid, ".system_generated", "swarm", "members.json");
-    if (fsSync.existsSync(membersFile)) {
+    if (await pathExistsAsync(membersFile)) {
       return readSingleSwarmSummary({ appData, brainDir, label, cid }, mappings);
     }
   }
@@ -1562,28 +1618,55 @@ export async function handleInspectSwarmWorkflow(
   const homeDir = options?.homeDir ?? os.homedir();
   const action = input.action ?? "status";
   const limit = input.limit ?? 30;
-  const mappings = readPaseoAgentMappings(homeDir, {
-    bypassCache: action === "probe" || action === "restart_board",
+  const forceFresh = action === "probe" || action === "restart_board";
+  let { index, mappings } = await readAgentIndexAndMappings(homeDir, {
+    bypassCache: forceFresh,
   });
 
   if (action === "ensure_board_server" || action === "probe" || action === "restart_board") {
     await ensureSwarmBoardBridgeStarted(action === "restart_board", homeDir);
   }
 
+  const hasExplicitScope = Boolean(input.conversationId || input.agentId || input.workspaceId);
+
+  // Self-healing cache miss recovery: when an explicit new agent/workspace misses in the
+  // 3s warm agent-index cache (including a brand-new `agentId` inside an existing workspace!),
+  // force one immediate incremental refresh before concluding or falling back.
+  let preScope = resolveScopeForRequest(input, mappings, index);
+  const needsFreshAgentIndex =
+    hasExplicitScope &&
+    !forceFresh &&
+    ((Boolean(input.agentId) && !preScope.requestedAgentMatched) ||
+      (!preScope.conversationId && Boolean(input.agentId || input.workspaceId)));
+  if (needsFreshAgentIndex) {
+    const refreshed = await readAgentIndexAndMappings(homeDir, { bypassCache: true });
+    index = refreshed.index;
+    mappings = refreshed.mappings;
+    const retryScope = resolveScopeForRequest(input, mappings, index);
+    if (retryScope.requestedAgentMatched || retryScope.conversationId || retryScope.agentRecordFound) {
+      autoHealedCacheMissesTotal += 1;
+    }
+    preScope = retryScope;
+  }
+
   // O(1) fast path for live card / header polling: avoid scanning all 1,100+ brain dirs when
   // the scoped conversation directly owns `.system_generated/swarm/members.json`.
-  const hasExplicitScope = Boolean(input.conversationId || input.agentId || input.workspaceId);
   if (action === "inspect_swarm_snapshot" && hasExplicitScope) {
-    const directCid = resolveConversationForRequest(input, mappings);
+    const directCid = preScope.conversationId;
     if (directCid) {
-      const directSummary = readSwarmDirectByConversationId(directCid, homeDir, mappings);
+      const directSummary = await readSwarmDirectByConversationId(directCid, homeDir, mappings);
       if (directSummary) {
-        const snap = readSwarmSnapshotDirect(directCid, homeDir, [directSummary]);
-        const bridgeStatus = buildBridgeStatus(homeDir);
+        const [snap, bridgeStatus] = await Promise.all([
+          readSwarmSnapshotDirect(directCid, homeDir, [directSummary]),
+          buildBridgeStatus(homeDir),
+        ]);
         return {
           ok: true,
           action,
           resolvedConversationId: directCid,
+          resolvedWorkspaceId: preScope.workspaceId ?? directSummary.paseoWorkspaceId ?? null,
+          scopeStatus: "owned",
+          autoHealedCacheMisses: autoHealedCacheMissesTotal,
           bridge: bridgeStatus,
           swarms: [directSummary],
           workflows: [],
@@ -1596,37 +1679,68 @@ export async function handleInspectSwarmWorkflow(
     }
   }
 
-  const swarms = listLocalSwarms(homeDir, Math.max(limit, 50), {
-    bypassCache: action === "probe" || action === "restart_board",
+  const swarms = await listLocalSwarms(homeDir, Math.max(limit, 50), {
+    bypassCache: forceFresh,
   });
-  const resolvedConversationId = resolveConversationForRequest(input, mappings, swarms);
+  let resolvedScope = resolveScopeForRequest(input, mappings, index, swarms);
+  const resolvedConversationId = resolvedScope.conversationId;
+  const resolvedWorkspaceId = resolvedScope.workspaceId;
+
+  // Self-healing fresh swarm discovery: if the scoped conversation's `members.json` was just
+  // created within the 10s `swarmDirIndexCache` TTL, read it directly in O(1) and refresh cache.
+  if (
+    resolvedConversationId &&
+    !swarms.some((s) => swarmMatchesConversation(s, resolvedConversationId))
+  ) {
+    const freshOwn = await readSwarmDirectByConversationId(resolvedConversationId, homeDir, mappings);
+    if (freshOwn) {
+      swarmDirIndexCache.delete(homeDir);
+      autoHealedCacheMissesTotal += 1;
+      swarms.unshift(freshOwn);
+      swarms.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+      resolvedScope = resolveScopeForRequest(input, mappings, index, swarms);
+    }
+  }
+
   const skipWorkflowScan =
     action === "inspect_swarm_snapshot" || action === "list_swarms" || action === "status";
   const cachedWorkflows = skipWorkflowScan ? (workflowScanCache.get(homeDir)?.runs.slice(0, limit) ?? []) : [];
   const workflows = skipWorkflowScan
     ? cachedWorkflows
-    : listLocalWorkflows(
+    : await listLocalWorkflows(
         homeDir,
         action === "list_workflows" ? resolvedConversationId : null,
         limit,
         { bypassCache: action === "restart_board" || action === "list_workflows" },
       );
 
-  // For `inspect_swarm_snapshot` with an explicit agent/workspace/conversation scope, ONLY return
-  // the swarm belonging to that scope (never silently substitute an unrelated workspace's swarm).
-  const targetCid =
-    action === "inspect_swarm_snapshot" && hasExplicitScope
-      ? resolvedConversationId
-      : (resolvedConversationId ?? swarms[0]?.swarmId ?? null);
-  const activeSwarmSnapshot =
+  // Strict scope isolation invariant: whenever ANY explicit scope (`workspaceId`, `agentId`, or
+  // `conversationId`) is provided, NEVER silently substitute `swarms[0]` from an unrelated thread.
+  // Unscoped calls (e.g. global Settings `probe` or global `status`) may still inspect a sample swarm.
+  const targetCid = hasExplicitScope
+    ? resolvedConversationId
+    : (resolvedConversationId ?? swarms[0]?.swarmId ?? null);
+  const [activeSwarmSnapshot, bridgeStatus] = await Promise.all([
     targetCid &&
     (action === "inspect_swarm_snapshot" || action === "status" || action === "ensure_board_server")
       ? readSwarmSnapshotDirect(targetCid, homeDir, swarms)
-      : null;
+      : Promise.resolve(null),
+    buildBridgeStatus(homeDir),
+  ]);
+
+  const scopeStatus: "owned" | "awaiting_swarm" | "unscoped" | "manual_other" = !hasExplicitScope
+    ? "unscoped"
+    : activeSwarmSnapshot
+      ? input.conversationId &&
+        input.workspaceId &&
+        activeSwarmSnapshot.paseoWorkspaceId &&
+        normalizeWorkspaceIdForMatch(activeSwarmSnapshot.paseoWorkspaceId) !==
+          normalizeWorkspaceIdForMatch(input.workspaceId)
+        ? "manual_other"
+        : "owned"
+      : "awaiting_swarm";
 
   const returnedSwarms = swarms.slice(0, limit);
-
-  const bridgeStatus = buildBridgeStatus(homeDir);
   let probeResult: RpcOutput<typeof inspectSwarmWorkflowRpc>["probe"] = null;
 
   if (action === "probe") {
@@ -1646,11 +1760,122 @@ export async function handleInspectSwarmWorkflow(
       ok: Boolean(bridgeStatus.runWorkflowSkillPath),
       detail: bridgeStatus.runWorkflowSkillPath ?? "Missing run-workflow/SKILL.md",
     });
-    const passthrough = checkOverlayNativeSlashPassthrough(homeDir);
+    const passthrough = await checkOverlayNativeSlashPassthrough(homeDir);
     checks.push({
       name: "native_slash_passthrough",
       ok: passthrough.ok,
       detail: passthrough.detail,
+    });
+    const acpSampleCid = "95419fba-7653-4994-9ab3-4787f74761e2";
+    const acpParsed = extractAntigravityConversationIdFromAgentDoc({
+      persistence: {
+        sessionId: `plugin:${JSON.stringify({ version: 1, data: { sessionId: acpSampleCid } })}`,
+        metadata: { pluginProviderPersistence: { version: 1, data: { sessionId: acpSampleCid } } },
+      },
+    });
+    const fakeScope = resolveScopeForRequest(
+      { action: "ensure_board_server", workspaceId: "wks___probe_isolation_sentinel___" },
+      mappings,
+      index,
+      swarms,
+    );
+    const scopeGuardOk = acpParsed === acpSampleCid && fakeScope.conversationId === null;
+    checks.push({
+      name: "scope_isolation_guard",
+      ok: scopeGuardOk,
+      detail: scopeGuardOk
+        ? `strict workspace isolation active · ACP data.sessionId=ok · autoHealed=${autoHealedCacheMissesTotal}`
+        : `acpParsed=${String(acpParsed)} fakeScopeCid=${String(fakeScope.conversationId)}`,
+    });
+
+    const probeNowMs = Date.now();
+    const longWorking = classifySwarmMemberRuntimeStatus({
+      rawMember: { phase: "RUNNING", wake_mode: "working", killed: false },
+      transcriptRows: [
+        { type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file", args: { Path: '"/tmp/a.ts"' } }] },
+      ],
+      transcriptMtimeMs: probeNowMs - 240_000,
+      nowMs: probeNowMs,
+    });
+    const standbyMember = classifySwarmMemberRuntimeStatus({
+      rawMember: { phase: "RUNNING", wake_mode: "mentions", killed: false },
+      transcriptRows: [
+        { type: "PLANNER_RESPONSE", tool_calls: [{ name: "swarm_wait", args: {} }] },
+        { type: "GENERIC", status: "DONE", content: "parked" },
+      ],
+      transcriptMtimeMs: probeNowMs - 45_000,
+      nowMs: probeNowMs,
+    });
+    const standbyLifecycle = summarizeSwarmLifecycle({
+      swarmId: "probe-swarm",
+      title: "Probe",
+      members: [
+        {
+          name: "worker-a",
+          role: "worker",
+          memberState: standbyMember.memberState,
+          subagentStatus: standbyMember.subagentStatus,
+        },
+        { name: "monitor", role: "worker", memberState: "waiting", subagentStatus: "completed" },
+      ],
+    });
+    const finishedWithMonitor = summarizeSwarmLifecycle({
+      swarmId: "probe-done",
+      title: "Done Probe",
+      members: [
+        { name: "worker-a", role: "worker", memberState: "killed", subagentStatus: "completed" },
+        { name: "monitor", role: "worker", memberState: "waiting", subagentStatus: "completed" },
+      ],
+    });
+    const inactiveDonePlan = planSidebarTreePresentation({
+      tree: {
+        agentId: "ag-probe",
+        workspaceId: "wks_probe",
+        rootConversationId: "probe-done",
+        subagentSummary: {
+          total: 2,
+          running: 0,
+          completed: 2,
+          failed: 0,
+          maxDepth: 1,
+          totalSubagentSteps: 10,
+        },
+        swarmMeta: finishedWithMonitor,
+        flatSubagents: [
+          {
+            conversationId: "c1",
+            parentConversationId: "probe-done",
+            depth: 1,
+            subAgentType: "Swarm Worker",
+            role: "worker-a",
+            status: "completed",
+            swarmMemberState: "killed",
+            stepCount: 8,
+            updatedAt: "",
+          },
+        ],
+      },
+      isActiveWorkspace: false,
+      allArchived: false,
+      formatNodeName: (n) => n.role || n.subAgentType,
+    });
+    const sidebarSsotOk =
+      longWorking.memberState === "working" &&
+      longWorking.subagentStatus === "running" &&
+      standbyMember.memberState === "waiting" &&
+      standbyLifecycle.phase === "standby" &&
+      standbyLifecycle.inProgress === true &&
+      finishedWithMonitor.phase === "completed" &&
+      // Default since sidebar schema v2 (T-195): a finished Swarm on a background thread stays
+      // mounted as one collapsed line; only an archived parent hides it.
+      inactiveDonePlan.visible === true &&
+      inactiveDonePlan.collapsed === true;
+    checks.push({
+      name: "sidebar_swarm_state_ssot",
+      ok: sidebarSsotOk,
+      detail: sidebarSsotOk
+        ? "4m working preserved · standby != done · monitor folded · inactive finished kept as 1 collapsed line"
+        : `longWorking=${longWorking.memberState} standby=${standbyLifecycle.phase} doneWithMon=${finishedWithMonitor.phase} inactiveVis=${String(inactiveDonePlan.visible)} inactiveCollapsed=${String(inactiveDonePlan.collapsed)}`,
     });
 
     let httpStatus: number | null = null;
@@ -1736,6 +1961,9 @@ export async function handleInspectSwarmWorkflow(
     ok,
     action,
     resolvedConversationId,
+    resolvedWorkspaceId,
+    scopeStatus,
+    autoHealedCacheMisses: autoHealedCacheMissesTotal,
     bridge: bridgeStatus,
     swarms: returnedSwarms,
     workflows,
