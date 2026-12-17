@@ -10,6 +10,8 @@ export const enMessages = {
     headerButtonTitle: "Reveal files & images in Finder",
     labelsButtonTitle: "Labels",
     labelsButtonTitleWithCount: "Labels ({{count}})",
+    pinWorkspaceTitle: "Pin workspace",
+    unpinWorkspaceTitle: "Unpin workspace",
     composerPillTitle: "Reveal files in Finder",
     composerPillLabel: "Finder",
   },
@@ -77,6 +79,9 @@ export const enMessages = {
       "Open the Task Decisions Queue to approve options and resume paused Paseo sessions in-place",
     decisionsSlashHint: "[optional task short id]",
     syncPinPrefixes: "Finder: Sync [pin] Prefix on Pinned Sessions",
+    toggleWorkspacePin: "Finder: Pin or Unpin Current Workspace",
+    pinSlashDescription: "Pin or unpin the current workspace (works on desktop and mobile)",
+    pinSlashHint: "[on | off | toggle]",
     inspectQuotaQueue: "Finder: Inspect Quota-Held Queued Messages",
     quotaQueueSlashDescription:
       "Inspect, check, or drain queued messages held on 429 or quota cooldown",
@@ -350,6 +355,20 @@ export const enMessages = {
     pinWorkspaceShortcutHint:
       "Press Cmd+Option+P (Ctrl+Alt+P) to pin or unpin current workspace. Injects ⌘⌥P shortcut hint into sidebar context menu next to 'Pin to top'.",
     testPinWorkspaceBtn: "Test Pin (⌘⌥P)",
+    pinHeaderButtonModeLabel: "Pin button in Workspace actions",
+    pinHeaderButtonModeHint:
+      "Choose when the Pin / Unpin workspace action appears in the top-right Workspace actions menu.",
+    pinHeaderButtonStatusLabel: "Pin menu entry status",
+    pinHeaderButtonStatusLine:
+      "Platform {{platform}} · Viewport {{viewport}} · Mode {{mode}} ({{source}}) · {{visibility}} · {{count}} registered · {{pinned}} pinned",
+    pinHeaderButtonProbeBtn: "Probe pin status",
+    pinHeaderButtonProbeLive: "Live: {{message}}",
+    pinHeaderButtonProbeError: "Probe failed: {{message}}",
+    pinHeaderButtonResetLabel: "Restore pin menu default",
+    pinHeaderButtonResetHint:
+      "Reset the Workspace actions pin button visibility back to Mobile and narrow viewports.",
+    pinHeaderButtonRestoredToast: "Restored pin menu default",
+    pinHeaderButtonResetFailedToast: "Failed to restore pin menu default",
     pinTitlePrefixLabel: "Add [pin] prefix to pinned session titles",
     pinTitlePrefixHint:
       "Automatically prepends [pin] to the session title when pinned and strips it when unpinned, so pinned status is directly readable in the header, tabs, and Cmd+K.",
@@ -709,6 +728,8 @@ export const zhMessages: PluginMessageCatalog = {
     headerButtonTitle: "在 Finder 中显示文件与图片",
     labelsButtonTitle: "标签",
     labelsButtonTitleWithCount: "标签 ({{count}})",
+    pinWorkspaceTitle: "置顶工作区",
+    unpinWorkspaceTitle: "取消置顶工作区",
     composerPillTitle: "在 Finder 中定位文件",
     composerPillLabel: "Finder",
   },
@@ -768,6 +789,9 @@ export const zhMessages: PluginMessageCatalog = {
     decisionsSlashDescription: "打开待拍板任务队列，选择方案并直接唤醒原 Paseo 会话续跑",
     decisionsSlashHint: "[可选任务短编号]",
     syncPinPrefixes: "Finder：为已置顶会话同步 [pin] 标题前缀",
+    toggleWorkspacePin: "Finder：置顶或取消置顶当前工作区",
+    pinSlashDescription: "置顶或取消置顶当前工作区（桌面端与手机端通用）",
+    pinSlashHint: "[on | off | toggle]",
     inspectQuotaQueue: "Finder：检查配额冷却中暂缓的排队消息",
     quotaQueueSlashDescription: "检查、探测配额刷新或逐条恢复被 429 限流暂缓的排队消息",
     openModelRouting: "Finder：配置默认模型与智能路由策略",
@@ -1036,6 +1060,20 @@ export const zhMessages: PluginMessageCatalog = {
     pinWorkspaceShortcutHint:
       "按 Cmd+Option+P（Windows/Linux 为 Ctrl+Alt+P）快速置顶或取消置顶当前工作区。并在左侧边栏右键菜单「置顶 / Pin to top」旁展示 ⌘⌥P 快捷键提示。",
     testPinWorkspaceBtn: "测试置顶切换 (⌘⌥P)",
+    pinHeaderButtonModeLabel: "工作区操作菜单中的置顶入口",
+    pinHeaderButtonModeHint:
+      "选择右上角工作区操作菜单何时显示置顶 / 取消置顶工作区操作。",
+    pinHeaderButtonStatusLabel: "置顶菜单入口状态",
+    pinHeaderButtonStatusLine:
+      "平台 {{platform}} · 视口 {{viewport}} · 模式 {{mode}}（{{source}}） · 当前{{visibility}} · 已注册工作区 {{count}} · 已置顶 {{pinned}}",
+    pinHeaderButtonProbeBtn: "探测置顶状态",
+    pinHeaderButtonProbeLive: "实测：{{message}}",
+    pinHeaderButtonProbeError: "探测失败：{{message}}",
+    pinHeaderButtonResetLabel: "恢复置顶入口默认设置",
+    pinHeaderButtonResetHint:
+      "将工作区操作菜单中的置顶入口显示策略恢复为移动端与窄屏。",
+    pinHeaderButtonRestoredToast: "已恢复置顶入口默认设置",
+    pinHeaderButtonResetFailedToast: "恢复置顶入口默认设置失败",
     pinTitlePrefixLabel: "置顶会话时自动在标题前添加 [pin] 前缀",
     pinTitlePrefixHint:
       "置顶会话时自动在标题前添加 [pin] 前缀，取消置顶时自动移除，无需对照侧边栏即可在顶部标题栏与搜索中直接识别置顶状态。",

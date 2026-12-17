@@ -97,6 +97,20 @@ export type WorkspaceLabelsHeaderButtonMode = z.infer<
   typeof WorkspaceLabelsHeaderButtonModeSchema
 >;
 
+export const WORKSPACE_PIN_HEADER_BUTTON_MODES = [
+  "mobile_compact",
+  "all_platforms",
+  "off",
+] as const;
+
+export const WorkspacePinHeaderButtonModeSchema = z.enum(
+  WORKSPACE_PIN_HEADER_BUTTON_MODES,
+);
+
+export type WorkspacePinHeaderButtonMode = z.infer<
+  typeof WorkspacePinHeaderButtonModeSchema
+>;
+
 export const InlineRenameSourceSchema = z.enum([
   "inline-sidebar",
   "inline-header",
@@ -215,6 +229,7 @@ export const pluginSettings = defineSettings({
     labelNumberShortcutMode: LabelNumberShortcutModeSchema.default("empty-input"),
     showWorkspaceLabelsInHeader: z.boolean().default(true),
     workspaceLabelsHeaderButtonMode: WorkspaceLabelsHeaderButtonModeSchema.default("mobile_compact"),
+    workspacePinHeaderButtonMode: WorkspacePinHeaderButtonModeSchema.default("mobile_compact"),
     enableThreadNavigationShortcuts: z.boolean().default(true),
     enablePinWorkspaceShortcut: z.boolean().default(true),
     enablePinTitlePrefix: z.boolean().default(true),

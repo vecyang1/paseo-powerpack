@@ -5,4 +5,4 @@
  * contract (`window[Symbol.for("paseo.powerpack.window-instances.v2")]`).
  */
 export const POWERPACK_WINDOW_PROTOCOL = 2;
-export const POWERPACK_VERSION = "1.10.2";
+export const POWERPACK_VERSION = "1.10.3";
