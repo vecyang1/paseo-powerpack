@@ -51,16 +51,48 @@ export const OrchestratorLiveReceiptSchema = z.object({
   fileUpdated: z.boolean(),
 });
 
-export const manageOrchestratorHarnessRpc = defineRpc({
-  name: "finder.manage_orchestrator_harness",
-  input: z.object({
-    action: z
-      .enum(["status", "probe", "live_probe", "set_route", "reset"])
-      .default("status"),
-    route: OrchestratorRouteSchema.optional(),
-    model: z.string().optional(),
-  }),
-  output: z.object({
+export const OrchestratorAcpExtraControlSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  category: z.string(),
+  type: z.string(),
+  currentValue: z.string().nullable(),
+  choiceCount: z.number(),
+});
+export type OrchestratorAcpExtraControl = z.infer<
+  typeof OrchestratorAcpExtraControlSchema
+>;
+
+export const OrchestratorAcpCapabilitiesSchema = z.object({
+  ok: z.boolean(),
+  agyVersion: z.string(),
+  modelId: z.string(),
+  exposedConfigIds: z.array(z.string()),
+  hasThoughtLevel: z.boolean(),
+  thoughtLevels: z.array(z.string()),
+  extraControls: z.array(OrchestratorAcpExtraControlSchema),
+  supportsPlannerEffort: z.boolean(),
+  supportsExecutorConfig: z.boolean(),
+  upstreamRefs: z.array(z.string()),
+  error: z.string().nullable(),
+});
+export type OrchestratorAcpCapabilities = z.infer<
+  typeof OrchestratorAcpCapabilitiesSchema
+>;
+
+export const OrchestratorSettingsDriftSchema = z.object({
+  configured: z.boolean(),
+  planner: z.string(),
+  executor: z.string(),
+  ignoredByAcp: z.boolean(),
+  settingsPath: z.string(),
+  message: z.string(),
+});
+export type OrchestratorSettingsDrift = z.infer<
+  typeof OrchestratorSettingsDriftSchema
+>;
+
+export const OrchestratorHarnessOutputSchema = z.object({
     ok: z.boolean(),
     action: z.enum(["status", "probe", "live_probe", "set_route", "reset"]),
     checkedAt: z.string(),
@@ -111,6 +143,9 @@ export const manageOrchestratorHarnessRpc = defineRpc({
       bugPresent: z.boolean(),
       detail: z.string(),
     }),
+    acpCapabilities: OrchestratorAcpCapabilitiesSchema.nullable().optional(),
+    settingsDrift: OrchestratorSettingsDriftSchema.nullable().optional(),
+    upstreamRefs: z.array(z.string()).optional(),
     probe: z
       .object({
         ok: z.boolean(),
@@ -126,5 +161,21 @@ export const manageOrchestratorHarnessRpc = defineRpc({
     warnings: z.array(z.string()),
     message: z.string(),
     durationMs: z.number(),
+  });
+
+export type OrchestratorHarnessResponse = z.infer<
+  typeof OrchestratorHarnessOutputSchema
+>;
+export type OrchestratorHarnessStatus = OrchestratorHarnessResponse;
+
+export const manageOrchestratorHarnessRpc = defineRpc({
+  name: "finder.manage_orchestrator_harness",
+  input: z.object({
+    action: z
+      .enum(["status", "probe", "live_probe", "set_route", "reset"])
+      .default("status"),
+    route: OrchestratorRouteSchema.optional(),
+    model: z.string().optional(),
   }),
+  output: OrchestratorHarnessOutputSchema,
 });

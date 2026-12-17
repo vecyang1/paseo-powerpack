@@ -1,5 +1,5 @@
 import { useRpc } from "@getpaseo/plugin/client";
-import { SettingsSection, useToast } from "@getpaseo/plugin/client/ui";
+import { ExternalLink, SettingsSection, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { RpcOutput } from "@getpaseo/plugin";
@@ -7,8 +7,25 @@ import {
   type OrchestratorRoute,
   manageOrchestratorHarnessRpc,
 } from "../shared/orchestrator-harness-contracts";
+import {
+  collectUpstreamIssueLinks,
+  formatAcpCapabilitiesLines,
+  formatSettingsDriftLine,
+} from "../shared/orchestrator-harness-format";
+
+export {
+  type AcpCapabilitiesFormattedLines,
+  type UpstreamIssueLink,
+  collectUpstreamIssueLinks,
+  formatAcpCapabilitiesLines,
+  formatAcpExtraControl,
+  formatSettingsDriftLine,
+  isExecutorExtraControl,
+  parseUpstreamIssueRef,
+} from "../shared/orchestrator-harness-format";
 
 type OrchestratorSnapshot = RpcOutput<typeof manageOrchestratorHarnessRpc>;
+type OrchestratorAction = "status" | "probe" | "live_probe" | "set_route" | "reset";
 
 type Styles = Record<
   | "diagBox"
@@ -32,38 +49,43 @@ export function OrchestratorHarnessSettingsSection({
   const toast = useToast();
   const callHarness = useRpc(manageOrchestratorHarnessRpc);
   const [snap, setSnap] = useState<OrchestratorSnapshot | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<OrchestratorAction | null>(null);
+  const busy = busyAction !== null;
 
   useEffect(() => {
     let alive = true;
     void callHarness({ action: "status" })
       .then((res) => {
-        if (alive) setSnap(res);
+        if (!alive) return;
+        setSnap(res);
+        setLoadError(null);
       })
-      .catch(() => {
-        // Silent initial read
+      .catch((err: unknown) => {
+        if (!alive) return;
+        setLoadError(err instanceof Error ? err.message : String(err));
       });
     return () => {
       alive = false;
     };
   }, [callHarness]);
 
-  const runAction = (
-    action: "status" | "probe" | "live_probe" | "set_route" | "reset",
-    route?: OrchestratorRoute,
-  ) => {
+  const runAction = (action: OrchestratorAction, route?: OrchestratorRoute) => {
     if (busy) return;
-    setBusy(true);
+    setBusyAction(action);
     void callHarness({ action, ...(route ? { route } : {}) })
       .then((res) => {
         setSnap(res);
+        setLoadError(null);
         toast.show(res.message, res.ok ? undefined : { variant: "error" });
       })
       .catch((err: unknown) => {
-        toast.show(err instanceof Error ? err.message : String(err), { variant: "error" });
+        const msg = err instanceof Error ? err.message : String(err);
+        setLoadError(msg);
+        toast.show(msg, { variant: "error" });
       })
       .finally(() => {
-        setBusy(false);
+        setBusyAction(null);
       });
   };
 
@@ -80,9 +102,13 @@ export function OrchestratorHarnessSettingsSection({
     ? isZh
       ? `原生登录账号：${snap.nativeAuth.email || "未检测到"} · 档位：${snap.nativeAuth.tier || "未知"} · 余量：${snap.nativeAuth.geminiPct !== null ? `${snap.nativeAuth.geminiPct}%` : "未知"}`
       : `Native account: ${snap.nativeAuth.email || "not detected"} · Tier: ${snap.nativeAuth.tier || "unknown"} · Quota: ${snap.nativeAuth.geminiPct !== null ? `${snap.nativeAuth.geminiPct}%` : "unknown"}`
-    : isZh
-      ? "正在读取原生账号与路由状态"
-      : "Loading native account and route status";
+    : loadError
+      ? isZh
+        ? `读取失败：${loadError}`
+        : `Failed to load status: ${loadError}`
+      : isZh
+        ? "正在读取原生账号与路由状态"
+        : "Loading native account and route status";
 
   const recent = snap?.recentSessions;
   const recentSummary = recent
@@ -92,6 +118,18 @@ export function OrchestratorHarnessSettingsSection({
     : "";
 
   const probe = snap?.probe;
+  const acpCapabilities = snap?.acpCapabilities ?? null;
+  const acpLines = acpCapabilities ? formatAcpCapabilitiesLines(acpCapabilities, isZh) : null;
+  const settingsDriftLine = formatSettingsDriftLine(snap?.settingsDrift, isZh);
+  const upstreamLinks = collectUpstreamIssueLinks(snap);
+
+  const diagBoxTokens = styles.diagBox as { borderColor?: string };
+  const dividerBlockStyle = {
+    borderTopWidth: 1,
+    borderTopColor: diagBoxTokens.borderColor,
+    paddingTop: 8,
+    gap: 4,
+  };
 
   return (
     <SettingsSection
@@ -135,6 +173,84 @@ export function OrchestratorHarnessSettingsSection({
               : `Proxy telemetry: ${snap.proxyThinkingBug.affectedCount} zeroed thinking-budget requests observed in the last 24h; native route bypasses this.`}
           </Text>
         ) : null}
+
+        <View style={dividerBlockStyle} testID="orchestrator-harness-acp-capabilities">
+          <Text style={styles.label}>
+            {isZh ? "ACP 协议能力" : "ACP Protocol Capabilities"}
+          </Text>
+
+          {busyAction === "probe" || busyAction === "live_probe" ? (
+            <Text style={styles.detail} testID="orchestrator-harness-acp-loading">
+              {isZh
+                ? "正在执行零 token ACP 协议能力探测..."
+                : "Running zero-token ACP capability check..."}
+            </Text>
+          ) : acpLines ? (
+            <>
+              <Text
+                style={styles.detail}
+                testID={
+                  acpCapabilities?.ok
+                    ? "orchestrator-harness-acp-overview"
+                    : "orchestrator-harness-acp-error"
+                }
+              >
+                {acpLines.overviewLine}
+              </Text>
+              {acpLines.plannerEffortLine ? (
+                <Text style={styles.detail} testID="orchestrator-harness-acp-planner-effort">
+                  {acpLines.plannerEffortLine}
+                </Text>
+              ) : null}
+              {acpLines.executorConfigLine ? (
+                <Text style={styles.detail} testID="orchestrator-harness-acp-executor-config">
+                  {acpLines.executorConfigLine}
+                </Text>
+              ) : null}
+              {acpLines.otherControlsLine ? (
+                <Text style={styles.detail} testID="orchestrator-harness-acp-other-controls">
+                  {acpLines.otherControlsLine}
+                </Text>
+              ) : null}
+            </>
+          ) : (
+            <Text style={styles.detail} testID="orchestrator-harness-acp-unprobed">
+              {snap
+                ? isZh
+                  ? "尚未探测 ACP 协议能力；点击下方“探测原生通道”执行零 token 能力校验。"
+                  : 'ACP capabilities not probed yet. Click "Verify Native Route" below for a zero-token check.'
+                : loadError
+                  ? isZh
+                    ? "无法读取 ACP 协议能力状态，点击“刷新状态”或“探测原生通道”重试。"
+                    : 'Unable to load ACP capability state. Click "Refresh" or "Verify Native Route" to retry.'
+                  : isZh
+                    ? "正在读取 ACP 协议能力状态..."
+                    : "Loading ACP capability state..."}
+            </Text>
+          )}
+
+          {settingsDriftLine ? (
+            <Text style={styles.detail} testID="orchestrator-harness-settings-drift">
+              {settingsDriftLine}
+            </Text>
+          ) : null}
+
+          {upstreamLinks.length > 0 ? (
+            <View style={styles.row} testID="orchestrator-harness-upstream-refs">
+              <Text style={styles.detail}>{isZh ? "上游追踪：" : "Upstream:"}</Text>
+              {upstreamLinks.map((link, idx) => (
+                <ExternalLink
+                  key={link.ref}
+                  accessibilityLabel={link.ref}
+                  href={link.url}
+                  testID={`orchestrator-harness-upstream-ref-${idx}`}
+                >
+                  {link.ref}
+                </ExternalLink>
+              ))}
+            </View>
+          ) : null}
+        </View>
 
         {probe ? (
           <Text style={styles.detail} testID="orchestrator-harness-probe-result">

@@ -4,7 +4,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
-import type { manageOrchestratorHarnessRpc } from "../shared/orchestrator-harness-contracts";
+import type {
+  manageOrchestratorHarnessRpc,
+  OrchestratorAcpCapabilities,
+  OrchestratorAcpExtraControl,
+  OrchestratorSettingsDrift,
+} from "../shared/orchestrator-harness-contracts";
 
 const execFileAsync = promisify(execFile);
 
@@ -37,6 +42,59 @@ const asNullableBool = (v: unknown): boolean | null =>
   typeof v === "boolean" ? v : null;
 const asStringArray = (v: unknown): string[] =>
   Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+
+const asNullableControlValue = (v: unknown): string | null => {
+  if (typeof v === "string") return v;
+  if (typeof v === "boolean" || typeof v === "number") return String(v);
+  return null;
+};
+
+function parseAcpExtraControls(raw: unknown): OrchestratorAcpExtraControl[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(isRecord).map((c) => ({
+    id: asString(c.id),
+    name: asString(c.name, asString(c.id)),
+    category: asString(c.category),
+    type: asString(c.type),
+    currentValue: asNullableControlValue(c.currentValue),
+    choiceCount: asNumber(c.choiceCount, 0),
+  }));
+}
+
+function parseAcpCapabilities(
+  raw: unknown,
+  fallbackModel: string,
+): OrchestratorAcpCapabilities | null {
+  if (!isRecord(raw)) return null;
+  return {
+    ok: asBool(raw.ok, false),
+    agyVersion: asString(raw.agyVersion),
+    modelId: asString(raw.modelId, fallbackModel),
+    exposedConfigIds: asStringArray(raw.exposedConfigIds),
+    hasThoughtLevel: asBool(raw.hasThoughtLevel, false),
+    thoughtLevels: asStringArray(raw.thoughtLevels),
+    extraControls: parseAcpExtraControls(raw.extraControls),
+    supportsPlannerEffort: asBool(raw.supportsPlannerEffort, false),
+    supportsExecutorConfig: asBool(raw.supportsExecutorConfig, false),
+    upstreamRefs: asStringArray(raw.upstreamRefs),
+    error: asNullableString(raw.error),
+  };
+}
+
+function parseSettingsDrift(raw: unknown): OrchestratorSettingsDrift | null {
+  if (!isRecord(raw)) return null;
+  return {
+    configured: asBool(raw.configured, false),
+    planner: asString(raw.planner),
+    executor: asString(raw.executor),
+    ignoredByAcp: asBool(raw.ignoredByAcp, true),
+    settingsPath: asString(
+      raw.settingsPath,
+      path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json"),
+    ),
+    message: asString(raw.message),
+  };
+}
 
 function defaultCliPath(homeDir: string): string {
   const envBin = process.env.PASEO_ORCHESTRATOR_CLI;
@@ -120,6 +178,9 @@ function emptyOutput(
       bugPresent: false,
       detail: "",
     },
+    acpCapabilities: null,
+    settingsDrift: null,
+    upstreamRefs: [],
     probe: null,
     issues: [message],
     warnings: [],
@@ -142,10 +203,10 @@ export async function handleManageOrchestratorHarness(
   let timeoutMs = 30_000;
   if (action === "probe") {
     cliArgs = ["probe", "--model", model, "--json"];
-    timeoutMs = 55_000;
+    timeoutMs = 75_000;
   } else if (action === "live_probe") {
     cliArgs = ["probe", "--model", model, "--live-turn", "--json"];
-    timeoutMs = 110_000;
+    timeoutMs = 135_000;
   } else if (action === "set_route") {
     const route = input.route === "proxy" ? "proxy" : "native";
     cliArgs = ["config", "--route", route, "--json"];
@@ -172,6 +233,11 @@ export async function handleManageOrchestratorHarness(
     const sess = isRecord(parsed.recentSessions) ? parsed.recentSessions : {};
     const pbug = isRecord(parsed.proxyThinkingBug) ? parsed.proxyThinkingBug : {};
     const pr = isRecord(parsed.probe) ? parsed.probe : null;
+    const acpCapabilities = parseAcpCapabilities(parsed.acpCapabilities, model);
+    const settingsDrift = parseSettingsDrift(parsed.settingsDrift);
+    const upstreamRefs = Array.isArray(parsed.upstreamRefs)
+      ? asStringArray(parsed.upstreamRefs)
+      : undefined;
 
     return {
       ok: asBool(parsed.ok, false),
@@ -264,6 +330,9 @@ export async function handleManageOrchestratorHarness(
         bugPresent: asBool(pbug.bugPresent, false),
         detail: asString(pbug.detail),
       },
+      ...(acpCapabilities !== null ? { acpCapabilities } : {}),
+      ...(settingsDrift !== null ? { settingsDrift } : {}),
+      ...(upstreamRefs !== undefined ? { upstreamRefs } : {}),
       probe: pr
         ? {
             ok: asBool(pr.ok, false),
