@@ -6,6 +6,7 @@ export const enMessages = {
     docPanelTitle: "Document Preview",
     mediaPanelTitle: "Media Player",
     workspacePanelTitle: "Finder & Media",
+    autofixScreenTitle: "Auto-Fix",
     settingsTitle: "Paseo Powerpack",
     headerButtonTitle: "Reveal files & images in Finder",
     labelsButtonTitle: "Labels",
@@ -90,6 +91,11 @@ export const enMessages = {
     modelRoutingSlashDescription:
       "Open Default Model & Autonomous Task Routing panel to configure or sync cadence and bug-fix models",
     modelRoutingSlashHint: "[status | sync | reset]",
+    openAutofixControl:
+      "Finder: Open Auto-Fix & Model Routing Tab (Sentry / Helium)",
+    autofixSlashDescription:
+      "Open the Auto-Fix & Model Routing screen to observe Sentry self-healing runs and configure its model or runtime",
+    autofixSlashHint: "[routing | dry-run | status]",
     moveThreadToProject: "Finder: Move Thread to Project Folder (⌥M)",
     moveThreadSlashDescription:
       "Move the current workspace/thread to another Paseo project folder (or open the project picker)",
@@ -724,6 +730,7 @@ export const zhMessages: PluginMessageCatalog = {
     docPanelTitle: "多格式文档预览",
     mediaPanelTitle: "音视频播放器",
     workspacePanelTitle: "Finder 与媒体",
+    autofixScreenTitle: "缺陷自愈",
     settingsTitle: "Paseo Powerpack",
     headerButtonTitle: "在 Finder 中显示文件与图片",
     labelsButtonTitle: "标签",
@@ -798,6 +805,10 @@ export const zhMessages: PluginMessageCatalog = {
     modelRoutingSlashDescription:
       "打开默认模型与智能路由中枢，配置或一键同步周期任务与缺陷自愈模型",
     modelRoutingSlashHint: "[status | sync | reset]",
+    openAutofixControl: "Finder：打开缺陷自愈与模型路由页签",
+    autofixSlashDescription:
+      "打开缺陷自愈与模型路由界面，观测 Sentry 自动修复历史并配置自愈模型与运行时",
+    autofixSlashHint: "[routing | dry-run | status]",
     moveThreadToProject: "Finder：将当前会话移动到项目文件夹 (⌥M)",
     moveThreadSlashDescription:
       "将当前工作区/会话移动到另一个 Paseo 项目文件夹（留空打开项目选择器）",

@@ -82,16 +82,33 @@ function mapLane(lane: ModelRoutingLaneId, raw: unknown): ModelRoutingLaneStatus
   const reasons = Array.isArray(obj.reasons)
     ? obj.reasons.filter((x): x is string => typeof x === "string")
     : [];
+  const rawRuntime = asString(obj.runtime);
+  const runtime: "paseo" | "antigravity_ide" | "auto" =
+    rawRuntime === "antigravity_ide" || rawRuntime === "auto" ? rawRuntime : "paseo";
+  const defaultHelium = lane === "bug_fix" || lane === "cadence";
   return {
     lane,
     decisionMode: dm,
     mode,
-    presetId: asString(obj.preset_id, "auto:flash:high"),
+    presetId: asString(obj.preset_id, defaultHelium ? "auto:helium:xhigh" : "auto:flash:high"),
     provider: asString(obj.provider, "antigravity"),
-    model: asString(obj.model, "gemini-4-hydrogen-high"),
-    target: asString(obj.target, "antigravity/gemini-4-hydrogen-high"),
-    displayLabel: asString(obj.display_label, "Gemini 4 Hydrogen (High)"),
-    effort: asString(obj.effort, "high"),
+    model: asString(obj.model, defaultHelium ? "gemini-helium-xhigh" : "gemini-4-hydrogen-high"),
+    baseModel: asString(obj.base_model) || undefined,
+    thinkingOptionId:
+      typeof obj.thinking_option_id === "string"
+        ? obj.thinking_option_id
+        : null,
+    target: asString(
+      obj.target,
+      defaultHelium ? "antigravity/gemini-helium-xhigh" : "antigravity/gemini-4-hydrogen-high",
+    ),
+    displayLabel: asString(
+      obj.display_label,
+      defaultHelium ? "Gemini Helium (XHigh)" : "Gemini 4 Hydrogen (High)",
+    ),
+    effort: asString(obj.effort, defaultHelium ? "xhigh" : "high"),
+    runtime,
+    nativeAvailable: asBool(obj.native_available, false),
     readyAccounts: asNumber(obj.ready_accounts, 0),
     bestQuotaPct: asNumber(obj.best_quota_pct, 0),
     fallbackTarget: asString(
@@ -153,13 +170,20 @@ function mapSimulation(raw: Json): ModelRoutingSimulation {
   const reasons = Array.isArray(route.reasons)
     ? route.reasons.filter((x): x is string => typeof x === "string")
     : [];
+  const rawRuntime = asString(route.runtime);
+  const runtime: "paseo" | "antigravity_ide" | "auto" | undefined =
+    rawRuntime === "paseo" || rawRuntime === "antigravity_ide" || rawRuntime === "auto"
+      ? rawRuntime
+      : undefined;
   return {
     scenario: asString(raw.scenario, "bug_fix"),
     scenarioLabel: asString(raw.scenario_label, "bug_fix"),
     summary: asString(raw.summary),
-    target: asString(route.target, "antigravity/gemini-4-hydrogen-high"),
-    displayLabel: asString(route.display_label, "Gemini 4 Hydrogen (High)"),
-    effort: asString(route.effort, "high"),
+    target: asString(route.target, "antigravity/gemini-helium-xhigh"),
+    displayLabel: asString(route.display_label, "Gemini Helium (XHigh)"),
+    effort: asString(route.effort, "xhigh"),
+    runtime,
+    nativeAvailable: asBool(route.native_available, false),
     readyAccounts: asNumber(route.ready_accounts, 0),
     bestQuotaPct: asNumber(route.best_quota_pct, 0),
     dedupPerWorkspace: asBool(route.dedup_per_workspace, false),
@@ -195,6 +219,7 @@ export async function handleManageModelRouting(
     if (input.lane) args.push("--lane", input.lane);
     if (input.presetId) args.push("--preset", input.presetId);
     if (input.effort) args.push("--effort", input.effort);
+    if (input.runtime) args.push("--runtime", input.runtime);
     if (input.routingMode) args.push("--routing-mode", input.routingMode);
     if (input.dedupPerWorkspace !== undefined) {
       args.push("--dedup-workspace", input.dedupPerWorkspace ? "on" : "off");

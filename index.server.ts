@@ -111,6 +111,8 @@ import { manageIntakeDecisionsRpc } from "./shared/intake-decisions-contracts";
 import { handleManageIntakeDecisions } from "./server/intake-decisions-handlers";
 import { manageModelRoutingRpc } from "./shared/model-routing-contracts";
 import { handleManageModelRouting } from "./server/model-routing-handlers";
+import { inspectAutofixControlRpc } from "./shared/autofix-contracts";
+import { handleInspectAutofixControl } from "./server/autofix-handlers";
 import { manageQuotaQueueRpc } from "./shared/quota-queue-contracts";
 import { verifySendReceiptRpc } from "./shared/send-ack-guard-contracts";
 import { handleVerifySendReceipt } from "./server/send-ack-guard-handlers";
@@ -190,6 +192,7 @@ export default function contribute(rawServer: PluginServerContext) {
   server.handle(inspectAntigravityContextRpc, (input) => handleInspectAntigravityContext(input));
   server.handle(manageIntakeDecisionsRpc, (input) => handleManageIntakeDecisions(input));
   server.handle(manageModelRoutingRpc, (input) => handleManageModelRouting(input));
+  server.handle(inspectAutofixControlRpc, (input) => handleInspectAutofixControl(input));
   server.handle(manageOrchestratorHarnessRpc, (input) => handleManageOrchestratorHarness(input));
   server.handle(manageProxyTrafficRpc, (input) => handleManageProxyTraffic(input));
   server.handle(manageQuotaQueueRpc, (input, context) => handleManageQuotaQueue(input, context));
@@ -1516,6 +1519,67 @@ export default function contribute(rawServer: PluginServerContext) {
     },
   });
 
+  const finderManageAutofixTool = defineAgentTool({
+    name: "finder_manage_autofix",
+    title: "Observe & Configure Auto-Fix Pipeline and Model Routing",
+    description:
+      "Read live Sentry auto-fix telemetry, persistent recent auto-fix runs, code provenance, run a real dry-run diagnosis, or update the bug_fix model preset/runtime/escalation policy in ~/.paseo/vec-model-routing.json.",
+    input: z.object({
+      action: z
+        .enum(["overview", "diagnose", "set", "simulate", "reset"])
+        .default("overview"),
+      limit: z.number().int().min(1).max(100).optional(),
+      presetId: z.string().optional(),
+      runtime: z.enum(["paseo", "antigravity_ide", "auto"]).optional(),
+      escalateOnRetryTier: z
+        .enum(["neon", "pro", "carbon", "opus-ag", "helium", "flash"])
+        .optional(),
+      dedupPerWorkspace: z.boolean().optional(),
+      dedupCooldownMinutes: z.number().int().min(1).max(240).optional(),
+      sampleProject: z.string().optional(),
+      sampleTitle: z.string().optional(),
+      sampleCulprit: z.string().optional(),
+      scenario: z.enum(["bug_fix", "bug_fix_retry"]).optional(),
+    }),
+    async execute(input) {
+      const act = input.action ?? "overview";
+      if (act === "overview" || act === "diagnose") {
+        const res = await handleInspectAutofixControl({
+          action: act,
+          limit: input.limit,
+          sampleProject: input.sampleProject,
+          sampleTitle: input.sampleTitle,
+          sampleCulprit: input.sampleCulprit,
+        });
+        return { text: JSON.stringify(res, null, 2), structuredContent: res, isError: !res.ok };
+      }
+      if (act === "simulate") {
+        const res = await handleManageModelRouting({
+          action: "simulate",
+          scenario: input.scenario ?? "bug_fix",
+        });
+        return { text: JSON.stringify(res, null, 2), structuredContent: res, isError: !res.ok };
+      }
+      if (act === "reset") {
+        const res = await handleManageModelRouting({
+          action: "reset",
+          lane: "bug_fix",
+        });
+        return { text: JSON.stringify(res, null, 2), structuredContent: res, isError: !res.ok };
+      }
+      const res = await handleManageModelRouting({
+        action: "set",
+        lane: "bug_fix",
+        presetId: input.presetId,
+        runtime: input.runtime,
+        escalateOnRetryTier: input.escalateOnRetryTier,
+        dedupPerWorkspace: input.dedupPerWorkspace,
+        dedupCooldownMinutes: input.dedupCooldownMinutes,
+      });
+      return { text: JSON.stringify(res, null, 2), structuredContent: res, isError: !res.ok };
+    },
+  });
+
   // No `archive_workspace` agent tool here on purpose. Paseo ships a built-in
   // tool of that name, and Paseo 0.15.3 throws in registerPluginTools when a
   // plugin tool reuses a built-in name, which fails every agent create and
@@ -1561,6 +1625,7 @@ export default function contribute(rawServer: PluginServerContext) {
         finderSearchPastThreadsTool,
         finderMultiModelRaceTool,
         finderMoveThreadTool,
+        finderManageAutofixTool,
       ],
     };
   });

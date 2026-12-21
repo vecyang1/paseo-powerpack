@@ -4,6 +4,19 @@ import { z } from "zod";
 export const ModelRoutingLaneIdSchema = z.enum(["bug_fix", "cadence", "intake"]);
 export type ModelRoutingLaneId = z.infer<typeof ModelRoutingLaneIdSchema>;
 
+export const ModelRoutingRuntimeSchema = z.enum(["paseo", "antigravity_ide", "auto"]);
+export type ModelRoutingRuntime = z.infer<typeof ModelRoutingRuntimeSchema>;
+
+export const ModelRoutingEscalateTierSchema = z.enum([
+  "neon",
+  "pro",
+  "carbon",
+  "opus-ag",
+  "helium",
+  "flash",
+]);
+export type ModelRoutingEscalateTier = z.infer<typeof ModelRoutingEscalateTierSchema>;
+
 export const ModelRoutingPresetSchema = z.object({
   id: z.string(),
   labelZh: z.string(),
@@ -19,9 +32,13 @@ export const ModelRoutingLaneStatusSchema = z.object({
   presetId: z.string(),
   provider: z.string(),
   model: z.string(),
+  baseModel: z.string().optional(),
+  thinkingOptionId: z.string().nullable().optional(),
   target: z.string(),
   displayLabel: z.string(),
   effort: z.string(),
+  runtime: ModelRoutingRuntimeSchema.optional(),
+  nativeAvailable: z.boolean().optional(),
   readyAccounts: z.number(),
   bestQuotaPct: z.number(),
   fallbackTarget: z.string(),
@@ -55,6 +72,8 @@ export const ModelRoutingSimulationSchema = z.object({
   target: z.string(),
   displayLabel: z.string(),
   effort: z.string(),
+  runtime: ModelRoutingRuntimeSchema.optional(),
+  nativeAvailable: z.boolean().optional(),
   readyAccounts: z.number(),
   bestQuotaPct: z.number(),
   dedupPerWorkspace: z.boolean(),
@@ -74,12 +93,13 @@ export const manageModelRoutingRpc = defineRpc({
     lane: ModelRoutingLaneIdSchema.optional(),
     presetId: z.string().optional(),
     effort: z.enum(["high", "xhigh", "medium", "low"]).optional(),
+    runtime: ModelRoutingRuntimeSchema.optional(),
     routingMode: z
       .enum(["flash_for_routine", "by_difficulty", "flash_first"])
       .optional(),
     dedupPerWorkspace: z.boolean().optional(),
     dedupCooldownMinutes: z.number().int().min(1).max(240).optional(),
-    escalateOnRetryTier: z.enum(["pro", "carbon", "opus-ag", "flash"]).optional(),
+    escalateOnRetryTier: ModelRoutingEscalateTierSchema.optional(),
     quotaFallbackEnabled: z.boolean().optional(),
     syncSchedules: z.boolean().optional(),
     scenario: z

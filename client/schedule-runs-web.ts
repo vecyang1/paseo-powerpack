@@ -1632,6 +1632,7 @@ function isInjectedScheduleRunsNode(node: unknown): boolean {
     if (
       cursor.id === "paseo-finder-all-runs-toolbar" ||
       cursor.id === "paseo-finder-all-runs-summary" ||
+      cursor.id === "paseo-finder-schedules-model-routing-btn" ||
       cursor.id === "paseo-finder-schedules-filter-input" ||
       cursor.id === "paseo-finder-schedules-filter-empty" ||
       cursor.id === "paseo-finder-schedules-col-header" ||
@@ -1648,6 +1649,7 @@ function isInjectedScheduleRunsNode(node: unknown): boolean {
       const tid = cursor.getAttribute("data-testid") ?? "";
       if (
         tid === "schedules-all-runs-btn" ||
+        tid === "schedules-model-routing-btn" ||
         tid === "schedules-col-header" ||
         tid === "schedule-runs-drawer" ||
         tid === "paseo-finder-cadence-toast" ||

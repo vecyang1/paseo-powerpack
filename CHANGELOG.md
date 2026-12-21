@@ -1,5 +1,15 @@
 # Changelog — Paseo Powerpack (`file-inspector-finder`)
 
+## [1.10.4] - 2026-12-20
+
+### Added
+- **Auto-Fix & Model Routing native sidebar tab and full screen (`autofix-control`)**: Registered a first-class Paseo sidebar item (`Auto-Fix`) and two-tab screen (`Auto-Fix` | `Model Routing`), backed by `finder.inspect_autofix_control` and the `finder_manage_autofix` agent tool alongside `/autofix` and Command Center actions. Exposes live Webhook Hub telemetry, persistent recent Sentry auto-fix runs (with one-click `Open Agent`, `Sentry`, and `Reveal` actions), real dry-run diagnosis against `/api/sentry/diagnose`, clickable canonical code provenance, and live model/runtime policy editing (`Gemini Helium (Extra High)`, `Paseo` / `Antigravity IDE` / `Auto` runtime selection, `Neon` / `Helium` retry escalation, and per-workspace concurrency deduplication).
+- **Recurring Schedules default model & reasoning effort controls (Schedules toolbar, Sidebar `Model Routing` tab, and Settings)**: Exposed live recurring-schedule default model and `thinkingOptionId` (`XHigh` / `High` / `Medium` / `Low`) configuration across existing and future Paseo schedules, defaulting to `Gemini Helium (XHigh)` with live `Native ready` status badges, dry-run cadence simulation, quota-fallback toggle, and automatic fleet sync.
+
+### Fixed
+- **Schedules toolbar Model Routing button mount (`model-routing-web.ts`)**: Anchored the live `Default: <model>` button next to `[data-testid="schedules-all-runs-btn"]` inside `#paseo-finder-all-runs-toolbar` (fixing the stale `#paseo-finder-all-runs-toolbar-btn` lookup) with live post-update refresh across all 7 Paseo themes.
+- **Occluded Electron window boot witness (`flap-ledger-reporter`)**: Emit a single 1.5s initial ledger witness when `document.visibilityState === "hidden"` after a reload so background plugin landings succeed without requiring foreground focus, while keeping ongoing 10s polling paused when hidden.
+
 ## [1.10.3] - 2026-12-17
 
 ### Added
