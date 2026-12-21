@@ -1,6 +1,8 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type {
+  ModelRoutingEscalateTier,
   ModelRoutingLaneId,
+  ModelRoutingRuntime,
   manageModelRoutingRpc,
 } from "../shared/model-routing-contracts";
 import { createVisibilityAwareInterval } from "./dom-observer-bus";
@@ -18,6 +20,65 @@ type RoutingSnapshot = RpcOutput<typeof manageModelRoutingRpc>;
 const OVERLAY_ID = "paseo-finder-model-routing-overlay";
 const STYLE_ID = "paseo-finder-model-routing-style";
 const SCHEDULES_BTN_ID = "paseo-finder-schedules-model-routing-btn";
+const ROUTING_UPDATED_EVENT = "paseo-finder:model-routing-updated";
+
+export function formatLaneReadiness(
+  lane: { readyAccounts: number; bestQuotaPct: number; nativeAvailable?: boolean },
+  isZh: boolean,
+): string {
+  if (lane.readyAccounts > 0) {
+    return isZh
+      ? `可用号 ${lane.readyAccounts} (${Math.round(lane.bestQuotaPct)}%)`
+      : `${lane.readyAccounts} ready (${Math.round(lane.bestQuotaPct)}%)`;
+  }
+  if (lane.nativeAvailable) {
+    return isZh ? "原生已就绪" : "Native ready";
+  }
+  return isZh ? "待检测" : "Unverified";
+}
+
+export function formatLaneTargetSummary(
+  lane: {
+    provider: string;
+    model: string;
+    baseModel?: string;
+    thinkingOptionId?: string | null;
+    target: string;
+    effort: string;
+  },
+): string {
+  if (lane.baseModel && lane.thinkingOptionId) {
+    return `${lane.provider}/${lane.baseModel} · thinking=${lane.thinkingOptionId}`;
+  }
+  return lane.target;
+}
+
+export function formatSchedulesToolbarLabel(
+  snap: RoutingSnapshot | null,
+  isZh: boolean,
+): string {
+  if (!snap) {
+    return isZh ? "默认模型路由" : "Default Model";
+  }
+  const label = snap.lanes.cadence.displayLabel || snap.lanes.cadence.model;
+  const drifted = snap.scheduleAlignment.drifted;
+  if (drifted > 0) {
+    return isZh
+      ? `默认: ${label} · ${drifted} 待同步`
+      : `Default: ${label} · ${drifted} drifted`;
+  }
+  return isZh ? `默认: ${label}` : `Default: ${label}`;
+}
+
+function notifyRoutingUpdated(win: Window, snap: RoutingSnapshot): void {
+  try {
+    if (typeof win.dispatchEvent === "function" && typeof CustomEvent === "function") {
+      win.dispatchEvent(new CustomEvent(ROUTING_UPDATED_EVENT, { detail: snap }));
+    }
+  } catch {
+    // ignore non-standard DOM environments
+  }
+}
 
 function detectZhLocale(win: Window): boolean {
   try {
@@ -45,16 +106,16 @@ function laneHint(lane: ModelRoutingLaneId, isZh: boolean): string {
   switch (lane) {
     case "bug_fix":
       return isZh
-        ? "默认由最新高速高推理模型接管线上故障，同目录自动防重归并，二次重试自动升级强推理模型。"
-        : "Routes production incidents to the newest high-reasoning Flash model, deduplicates concurrent workspace runs, and escalates on retry.";
+        ? "默认由高推理模型接管线上缺陷自愈，同目录自动防重归并，失败重试自动升级更强模型。"
+        : "Routes production incidents to the configured high-reasoning default, deduplicates workspace runs, and escalates on retry.";
     case "cadence":
       return isZh
-        ? "统一控制全部周期巡检与后台计划的默认模型，池耗尽时自动回退备用高速档位。"
-        : "Governs all recurring schedules with automatic quota-aware fallback when primary pool accounts are exhausted.";
+        ? "统一控制全部现有与未来周期调度任务的默认模型与思考强度；切换后自动同步所有非 @pin 计划。"
+        : "Governs the default model and reasoning effort for existing and future recurring schedules; changes sync all non-@pin schedules.";
     case "intake":
       return isZh
-        ? "常规执行与修复优先走最新高速高推理模型，复杂跨模块设计自动上浮至旗舰模型。"
-        : "Prioritizes the newest Flash model for routine work and escalates complex multi-module architecture automatically.";
+        ? "常规执行与修复优先走高速默认模型，复杂跨模块设计自动上浮至旗舰模型。"
+        : "Prioritizes the fast default model for routine work and escalates complex multi-module architecture automatically.";
   }
 }
 
@@ -165,9 +226,9 @@ function ensureModalStyles(doc: Document): void {
       cursor: pointer;
     }
     .pf-mr-btn-primary {
-      background: #1e6f47;
-      color: #ffffff;
-      border-color: #1e6f47;
+      background: var(--paseo-finder-primary, #18181b);
+      color: var(--paseo-finder-primary-fg, #ffffff);
+      border-color: var(--paseo-finder-primary, #18181b);
     }
     .pf-mr-footer {
       display: flex;
@@ -310,9 +371,7 @@ export async function openModelRoutingDrawer(
           : isZh
             ? ` · 推理 ${lane.effort.toUpperCase()}`
             : ` · ${lane.effort.toUpperCase()}`;
-        badge.textContent = isZh
-          ? `${lane.displayLabel}${effSuffix} · 可用号 ${lane.readyAccounts} (${Math.round(lane.bestQuotaPct)}%)`
-          : `${lane.displayLabel}${effSuffix} · ${lane.readyAccounts} ready (${Math.round(lane.bestQuotaPct)}%)`;
+        badge.textContent = `${lane.displayLabel}${effSuffix} · ${formatLaneReadiness(lane, isZh)}`;
 
         top.appendChild(lTitle);
         top.appendChild(badge);
@@ -320,7 +379,19 @@ export async function openModelRoutingDrawer(
 
         const desc = doc.createElement("div");
         desc.className = "pf-mr-meta";
-        desc.textContent = laneHint(laneId, isZh);
+        const targetSpec = formatLaneTargetSummary(lane);
+        if (laneId === "cadence") {
+          const al = state.scheduleAlignment;
+          const driftPreview =
+            al.drifted > 0 && al.driftedSamples.length > 0
+              ? ` (${al.driftedSamples.slice(0, 2).join(", ")})`
+              : "";
+          desc.textContent = isZh
+            ? `${laneHint(laneId, isZh)} 生效配置：${targetSpec} · 已对齐 ${al.aligned}/${al.total}${al.drifted > 0 ? `，待同步 ${al.drifted}${driftPreview}` : ""}。`
+            : `${laneHint(laneId, isZh)} Active: ${targetSpec} · Aligned ${al.aligned}/${al.total}${al.drifted > 0 ? `, ${al.drifted} drifted${driftPreview}` : ""}.`;
+        } else {
+          desc.textContent = `${laneHint(laneId, isZh)} (${targetSpec})`;
+        }
         card.appendChild(desc);
 
         const controls = doc.createElement("div");
@@ -347,6 +418,7 @@ export async function openModelRoutingDrawer(
           }).then((next) => {
             state = next;
             statusLine = next.message;
+            notifyRoutingUpdated(win, next);
             render();
           });
         };
@@ -376,17 +448,48 @@ export async function openModelRoutingDrawer(
           };
           controls.appendChild(dedupBtn);
 
+          const rtSel = doc.createElement("select");
+          rtSel.className = "pf-mr-select";
+          rtSel.style.flex = "0 1 160px";
+          rtSel.setAttribute("data-testid", "model-routing-runtime-select");
+          const rtOpts: Array<[ModelRoutingRuntime, string, string]> = [
+            ["paseo", "运行时：Paseo", "Runtime: Paseo"],
+            ["antigravity_ide", "运行时：Antigravity IDE", "Runtime: Antigravity IDE"],
+            ["auto", "运行时：自动回退", "Runtime: Auto"],
+          ];
+          const curRt = (lane.runtime ?? "paseo") as ModelRoutingRuntime;
+          for (const [val, zh, en] of rtOpts) {
+            const o = doc.createElement("option");
+            o.value = val;
+            o.textContent = isZh ? zh : en;
+            if (val === curRt) o.selected = true;
+            rtSel.appendChild(o);
+          }
+          rtSel.onchange = () => {
+            void rpc({
+              action: "set",
+              lane: "bug_fix",
+              runtime: rtSel.value as ModelRoutingRuntime,
+            }).then((next) => {
+              state = next;
+              render();
+            });
+          };
+          controls.appendChild(rtSel);
+
           const escSel = doc.createElement("select");
           escSel.className = "pf-mr-select";
           escSel.style.flex = "0 1 170px";
           escSel.setAttribute("data-testid", "model-routing-escalate-select");
-          const escOpts: Array<[string, string, string]> = [
+          const escOpts: Array<[ModelRoutingEscalateTier, string, string]> = [
+            ["neon", "重试升级：Neon", "Retry: Neon"],
             ["pro", "重试升级：Argon / Pro", "Retry: Argon / Pro"],
             ["carbon", "重试升级：Carbon", "Retry: Carbon"],
             ["opus-ag", "重试升级：Opus", "Retry: Opus"],
+            ["helium", "重试保留 Helium", "Retry: Keep Helium"],
             ["flash", "重试保留 Flash", "Retry: Keep Flash"],
           ];
-          const curEsc = lane.escalateOnRetryTier || "pro";
+          const curEsc = lane.escalateOnRetryTier || "neon";
           for (const [val, zh, en] of escOpts) {
             const o = doc.createElement("option");
             o.value = val;
@@ -398,7 +501,7 @@ export async function openModelRoutingDrawer(
             void rpc({
               action: "set",
               lane: "bug_fix",
-              escalateOnRetryTier: escSel.value as "pro" | "carbon" | "opus-ag" | "flash",
+              escalateOnRetryTier: escSel.value as ModelRoutingEscalateTier,
             }).then((next) => {
               state = next;
               render();
@@ -432,6 +535,38 @@ export async function openModelRoutingDrawer(
         }
 
         if (laneId === "cadence") {
+          const effSel = doc.createElement("select");
+          effSel.className = "pf-mr-select";
+          effSel.style.flex = "0 1 150px";
+          effSel.setAttribute("data-testid", "model-routing-cadence-effort-select");
+          const effOpts: Array<["xhigh" | "high" | "medium" | "low", string, string]> = [
+            ["xhigh", "思考强度：XHigh", "Effort: XHigh"],
+            ["high", "思考强度：High", "Effort: High"],
+            ["medium", "思考强度：Medium", "Effort: Medium"],
+            ["low", "思考强度：Low", "Effort: Low"],
+          ];
+          const curEff = (lane.effort || "xhigh").toLowerCase();
+          for (const [val, zh, en] of effOpts) {
+            const o = doc.createElement("option");
+            o.value = val;
+            o.textContent = isZh ? zh : en;
+            if (val === curEff) o.selected = true;
+            effSel.appendChild(o);
+          }
+          effSel.onchange = () => {
+            void rpc({
+              action: "set",
+              lane: "cadence",
+              effort: effSel.value as "xhigh" | "high" | "medium" | "low",
+              syncSchedules: true,
+            }).then((next) => {
+              state = next;
+              notifyRoutingUpdated(win, next);
+              render();
+            });
+          };
+          controls.appendChild(effSel);
+
           const qfbBtn = doc.createElement("button");
           qfbBtn.type = "button";
           qfbBtn.className = "pf-mr-btn";
@@ -451,6 +586,7 @@ export async function openModelRoutingDrawer(
               quotaFallbackEnabled: !qfbOn,
             }).then((next) => {
               state = next;
+              notifyRoutingUpdated(win, next);
               render();
             });
           };
@@ -518,7 +654,7 @@ export async function openModelRoutingDrawer(
         simBox.setAttribute("data-testid", "model-routing-simulation-result");
         simBox.textContent = isZh
           ? sim.summary
-          : `Simulated ${sim.scenario}: ${sim.displayLabel} (${sim.target}, ${sim.readyAccounts} ready at ${Math.round(sim.bestQuotaPct)}%${sim.dedupPerWorkspace ? `, workspace dedup ${sim.dedupCooldownMinutes}m` : ""})`;
+          : `Simulated ${sim.scenario}: ${sim.displayLabel} (${sim.target}, ${formatLaneReadiness(sim, false)}${sim.dedupPerWorkspace ? `, workspace dedup ${sim.dedupCooldownMinutes}m` : ""})`;
         body.appendChild(simBox);
       }
     }
@@ -543,6 +679,7 @@ export async function openModelRoutingDrawer(
       syncBtn.textContent = isZh ? "正在同步调度..." : "Syncing schedules...";
       void rpc({ action: "sync" }).then((next) => {
         state = next;
+        notifyRoutingUpdated(win, next);
         render();
       });
     };
@@ -555,6 +692,7 @@ export async function openModelRoutingDrawer(
     resetBtn.onclick = () => {
       void rpc({ action: "reset", syncSchedules: true }).then((next) => {
         state = next;
+        notifyRoutingUpdated(win, next);
         render();
       });
     };
@@ -582,31 +720,107 @@ export function installModelRoutingSchedulesButton(
   if (!targetWin?.document) return () => {};
   const doc = targetWin.document;
 
-  const injectIfOnSchedules = () => {
-    const loc = `${targetWin.location?.pathname ?? ""} ${targetWin.location?.hash ?? ""}`;
-    if (!loc.toLowerCase().includes("schedule")) return;
-    if (doc.getElementById(SCHEDULES_BTN_ID)) return;
+  let cachedSnap: RoutingSnapshot | null = null;
+  let fetchInFlight = false;
+  let lastFetchAt = 0;
 
-    const allRunsBtn = doc.getElementById("paseo-finder-all-runs-toolbar-btn");
-    const hostBar = allRunsBtn?.parentElement;
-    if (!hostBar) return;
-
+  const updateButtonText = (btn: HTMLElement | null) => {
+    if (!btn) return;
     const isZh = detectZhLocale(targetWin);
+    const nextText = formatSchedulesToolbarLabel(cachedSnap, isZh);
+    if (btn.textContent !== nextText) {
+      btn.textContent = nextText;
+    }
+    if (cachedSnap) {
+      const cad = cachedSnap.lanes.cadence;
+      const al = cachedSnap.scheduleAlignment;
+      btn.title = isZh
+        ? `周期任务默认模型：${formatLaneTargetSummary(cad)} · 已对齐 ${al.aligned}/${al.total}（点击调整现有与未来调度默认模型）`
+        : `Recurring schedule default: ${formatLaneTargetSummary(cad)} · Aligned ${al.aligned}/${al.total} (click to edit existing & future defaults)`;
+    }
+  };
+
+  const refreshStatus = (force = false) => {
+    const now = Date.now();
+    if (fetchInFlight || (!force && cachedSnap && now - lastFetchAt < 60_000)) {
+      return;
+    }
+    fetchInFlight = true;
+    void rpc({ action: "status" })
+      .then((snap) => {
+        cachedSnap = snap;
+        lastFetchAt = Date.now();
+        updateButtonText(doc.getElementById(SCHEDULES_BTN_ID));
+      })
+      .catch(() => {
+        // Keep fallback button text silently if RPC is temporarily unreachable
+      })
+      .finally(() => {
+        fetchInFlight = false;
+      });
+  };
+
+  const onRoutingUpdated = (ev: Event) => {
+    const detail = (ev as CustomEvent<RoutingSnapshot>).detail;
+    if (detail && detail.lanes) {
+      cachedSnap = detail;
+      lastFetchAt = Date.now();
+      updateButtonText(doc.getElementById(SCHEDULES_BTN_ID));
+    } else {
+      refreshStatus(true);
+    }
+  };
+  targetWin.addEventListener?.(ROUTING_UPDATED_EVENT, onRoutingUpdated);
+
+  const findAnchorButton = (): HTMLElement | null => {
+    const toolbar = doc.getElementById("paseo-finder-all-runs-toolbar");
+    const insideToolbar = toolbar?.querySelector?.<HTMLElement>(
+      '[data-testid="schedules-all-runs-btn"]',
+    );
+    if (insideToolbar) return insideToolbar;
+    return (
+      doc.querySelector<HTMLElement>('[data-testid="schedules-all-runs-btn"]') ??
+      doc.getElementById("paseo-finder-all-runs-toolbar-btn")
+    );
+  };
+
+  const isOnSchedulesView = (): boolean => {
+    const loc = `${targetWin.location?.pathname ?? ""} ${targetWin.location?.hash ?? ""}`;
+    if (loc.toLowerCase().includes("schedule")) return true;
+    return Boolean(doc.getElementById("paseo-finder-all-runs-toolbar"));
+  };
+
+  const injectIfOnSchedules = () => {
+    if (!isOnSchedulesView()) return;
+    const existing = doc.getElementById(SCHEDULES_BTN_ID);
+    if (existing) {
+      updateButtonText(existing);
+      refreshStatus(false);
+      return;
+    }
+
+    const allRunsBtn = findAnchorButton();
+    const hostBar = allRunsBtn?.parentElement;
+    if (!hostBar || !allRunsBtn) return;
+
+    syncPaseoThemeCssVariables(doc);
     const btn = doc.createElement("button");
     btn.id = SCHEDULES_BTN_ID;
     btn.type = "button";
     btn.setAttribute("data-testid", "schedules-model-routing-btn");
-    btn.textContent = isZh ? "默认模型路由" : "Model Routing";
+    btn.setAttribute("data-finder-runs-injected", "true");
     btn.style.cssText =
-      "min-height:32px;padding:0 12px;border-radius:8px;border:1px solid var(--paseo-finder-border,#d1d5db);" +
-      "background:var(--paseo-finder-surface-0,#ffffff);color:var(--paseo-finder-fg,#111827);" +
-      "font-size:12px;font-weight:500;cursor:pointer;margin-right:6px;";
+      "padding:5px 10px;border-radius:6px;border:1px solid var(--paseo-finder-border,#e4e4e7);" +
+      "background:var(--paseo-finder-surface-0,#ffffff);color:var(--paseo-finder-fg,#18181b);" +
+      "font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;line-height:normal;";
+    updateButtonText(btn);
     btn.onclick = (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
       void openModelRoutingDrawer(rpc);
     };
     hostBar.insertBefore(btn, allRunsBtn);
+    refreshStatus(false);
   };
 
   const timer = createVisibilityAwareInterval(
@@ -616,15 +830,13 @@ export function installModelRoutingSchedulesButton(
     {
       doc,
       win: targetWin,
-      shouldRun: () => {
-        const loc = `${targetWin.location?.pathname ?? ""} ${targetWin.location?.hash ?? ""}`;
-        return loc.toLowerCase().includes("schedule") && !doc.getElementById(SCHEDULES_BTN_ID);
-      },
+      shouldRun: () => isOnSchedulesView() && !doc.getElementById(SCHEDULES_BTN_ID),
     },
   );
   injectIfOnSchedules();
   return () => {
     timer.stop();
+    targetWin.removeEventListener?.(ROUTING_UPDATED_EVENT, onRoutingUpdated);
     doc.getElementById(SCHEDULES_BTN_ID)?.remove();
   };
 }

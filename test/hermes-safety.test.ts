@@ -32,6 +32,7 @@ const HERMES_CRITICAL_FILES = [
   "client/workspace-labels-popover.tsx",
   "client/workspace-labels-bridge.ts",
   "client/workspace-finder.tsx",
+  "client/autofix-screen.tsx",
   "shared/workspace-labels.ts",
 ];
 

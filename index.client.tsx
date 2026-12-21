@@ -305,6 +305,8 @@ import { createKeyedSerialQueue } from "./client/keyed-serial";
 import { inspectAntigravityContextRpc } from "./shared/compaction-context-contracts";
 import { manageIntakeDecisionsRpc } from "./shared/intake-decisions-contracts";
 import { manageModelRoutingRpc } from "./shared/model-routing-contracts";
+import { AUTOFIX_SCREEN_ID } from "./shared/autofix-contracts";
+import { AutofixControlScreen, AutofixSidebarItem } from "./client/autofix-screen";
 import { manageOrchestratorHarnessRpc } from "./shared/orchestrator-harness-contracts";
 import { manageQuotaQueueRpc } from "./shared/quota-queue-contracts";
 import {
@@ -944,6 +946,24 @@ export default function contribute(client: PluginClientContext) {
     icon: "FolderSearch",
     Component: FinderPluginSettingsScreen,
   });
+
+  // 4b. Register Native Auto-Fix & Model Routing Screen + Sidebar Entry
+  const disposeAutofixScreen =
+    typeof client.addScreen === "function"
+      ? client.addScreen({
+          id: AUTOFIX_SCREEN_ID,
+          title: pluginTranslations.message("plugin.autofixScreenTitle"),
+          Component: AutofixControlScreen,
+        })
+      : () => {};
+  const disposeAutofixSidebarItem =
+    typeof client.addSidebarHeaderItem === "function"
+      ? client.addSidebarHeaderItem({
+          id: AUTOFIX_SCREEN_ID,
+          title: pluginTranslations.message("plugin.autofixScreenTitle"),
+          Component: AutofixSidebarItem,
+        })
+      : () => {};
 
   // 5. Register Command Center (⌘K) actions
   client.addCommandCenterItem({
@@ -4460,7 +4480,28 @@ export default function contribute(client: PluginClientContext) {
           shouldRun: () => epoch === domWritersEpoch && !lifetime.signal.aborted,
         },
       );
+      // Emit one initial boot witness even when the Electron window is occluded
+      // behind another app (visibilityState === "hidden"), while keeping ongoing
+      // 10s polling paused until the window becomes visible.
+      let bootFlapTimer: ReturnType<typeof setTimeout> | null =
+        (activeWin?.document as Document | undefined)?.visibilityState === "hidden"
+          ? setTimeout(() => {
+              bootFlapTimer = null;
+              if (
+                epoch === domWritersEpoch &&
+                !lifetime.signal.aborted &&
+                lastFlapSentAtMs === 0 &&
+                !flapReportInFlight
+              ) {
+                flushFlapLedger();
+              }
+            }, 1_500)
+          : null;
       return () => {
+        if (bootFlapTimer !== null) {
+          clearTimeout(bootFlapTimer);
+          bootFlapTimer = null;
+        }
         if (activeFlapTimeout !== null) {
           clearTimeout(activeFlapTimeout);
           activeFlapTimeout = null;
@@ -5134,6 +5175,39 @@ export default function contribute(client: PluginClientContext) {
   });
 
   client.addCommandCenterItem({
+    id: "open-autofix-control",
+    title: pluginTranslations.message("commands.openAutofixControl"),
+    icon: "Wrench",
+    keywords: [
+      "autofix",
+      "auto-fix",
+      "sentry",
+      "bug",
+      "fix",
+      "helium",
+      "model",
+      "routing",
+      "runtime",
+    ],
+    context: "global",
+    onSelect({ openScreen }) {
+      openScreen({ screenId: AUTOFIX_SCREEN_ID, params: { tab: "autofix" } });
+    },
+  });
+
+  client.addSlashCommand({
+    name: "autofix",
+    description: pluginTranslations.message("commands.autofixSlashDescription"),
+    argumentHint: pluginTranslations.message("commands.autofixSlashHint"),
+    context: "workspace",
+    async onSubmit({ args, openScreen }) {
+      const arg = args.trim().toLowerCase();
+      const tab = arg === "routing" || arg === "models" ? "routing" : "autofix";
+      openScreen({ screenId: AUTOFIX_SCREEN_ID, params: { tab } });
+    },
+  });
+
+  client.addCommandCenterItem({
     id: "open-model-routing",
     title: pluginTranslations.message("commands.openModelRouting"),
     icon: "Sliders",
@@ -5144,13 +5218,14 @@ export default function contribute(client: PluginClientContext) {
       "schedule",
       "bug",
       "fix",
+      "helium",
       "hydrogen",
       "flash",
       "default",
     ],
     context: "global",
-    onSelect({ rpc }) {
-      void openModelRoutingDrawer((input) => rpc(manageModelRoutingRpc, input));
+    onSelect({ openScreen }) {
+      openScreen({ screenId: AUTOFIX_SCREEN_ID, params: { tab: "routing" } });
     },
   });
 
@@ -5521,6 +5596,8 @@ export default function contribute(client: PluginClientContext) {
     dimensionsCleanup?.();
     dimensionsCleanup = null;
     uninstallSwarmLiveCard();
+    disposeAutofixSidebarItem();
+    disposeAutofixScreen();
     registerNativeMediaAudioBridge(null);
     uninstallClaudeWorkflowCard();
     for (const btn of headerButtons.values()) btn.remove();

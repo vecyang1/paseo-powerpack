@@ -4,10 +4,16 @@ import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { RpcOutput } from "@getpaseo/plugin";
 import {
+  type ModelRoutingEscalateTier,
   type ModelRoutingLaneId,
+  type ModelRoutingRuntime,
   manageModelRoutingRpc,
 } from "../shared/model-routing-contracts";
-import { openModelRoutingDrawer } from "./model-routing-web";
+import {
+  formatLaneReadiness,
+  formatLaneTargetSummary,
+  openModelRoutingDrawer,
+} from "./model-routing-web";
 
 type RoutingSnapshot = RpcOutput<typeof manageModelRoutingRpc>;
 
@@ -62,6 +68,56 @@ export function ModelRoutingSettingsSection({
       .then((res) => {
         setSnap(res);
         toast.show(res.message);
+      })
+      .catch((err: unknown) => {
+        toast.show(err instanceof Error ? err.message : String(err), {
+          variant: "error",
+        });
+      })
+      .finally(() => setBusy(false));
+  };
+
+  const updateCadenceEffort = (effort: "xhigh" | "high" | "medium" | "low") => {
+    if (busy) return;
+    setBusy(true);
+    void callRouting({
+      action: "set",
+      lane: "cadence",
+      effort,
+      syncSchedules: true,
+    })
+      .then((res) => {
+        setSnap(res);
+        toast.show(res.message);
+      })
+      .catch((err: unknown) => {
+        toast.show(err instanceof Error ? err.message : String(err), {
+          variant: "error",
+        });
+      })
+      .finally(() => setBusy(false));
+  };
+
+  const toggleCadenceQuotaFallback = () => {
+    if (busy || !snap) return;
+    setBusy(true);
+    const nextVal = snap.lanes.cadence.quotaFallbackEnabled === false;
+    void callRouting({
+      action: "set",
+      lane: "cadence",
+      quotaFallbackEnabled: nextVal,
+    })
+      .then((res) => {
+        setSnap(res);
+        toast.show(
+          isZh
+            ? nextVal
+              ? "已开启周期调度配额耗尽自动回退"
+              : "已关闭周期调度配额耗尽自动回退"
+            : nextVal
+              ? "Enabled cadence quota-exhaustion fallback"
+              : "Disabled cadence quota-exhaustion fallback",
+        );
       })
       .catch((err: unknown) => {
         toast.show(err instanceof Error ? err.message : String(err), {
@@ -180,8 +236,8 @@ export function ModelRoutingSettingsSection({
       <View style={styles.diagBox} testID="model-routing-settings-card">
         <Text style={styles.label}>
           {isZh
-            ? "按生产缺陷自愈、周期调度与收件箱分流三大通道统一治理默认模型。智能自动模式下实时解析最新高速高推理模型并在新模型上线时零人工自动迭代；同时提供人工固定覆盖与同工作区并发防重门禁。"
-            : "Centralizes default model selection across production bug-fix, recurring schedules, and task inbox lanes. Autonomous mode resolves the newest live high-reasoning Flash model automatically while supporting manual overrides and workspace deduplication."}
+            ? "按生产缺陷自愈、周期调度与收件箱分流三大通道统一治理默认模型与思考强度。周期调度默认使用 Gemini Helium (XHigh)，修改后自动同步全部现有非 @pin 计划并作为未来新建任务的默认配置。"
+            : "Centralizes default models and reasoning effort across production auto-fix, recurring schedules, and task inbox lanes. Recurring schedules default to Gemini Helium (XHigh); updates automatically sync all non-@pin existing schedules and apply to future schedules."}
         </Text>
 
         <Text style={styles.detail} testID="model-routing-live-summary">
@@ -200,8 +256,8 @@ export function ModelRoutingSettingsSection({
               }
               hint={
                 isZh
-                  ? `当前生效：${bugFix.target} · 可用池 ${bugFix.readyAccounts} 号 (${Math.round(bugFix.bestQuotaPct)}%) · 同目录并发归并：${bugFix.dedupPerWorkspace ? "开启" : "关闭"}`
-                  : `Resolved: ${bugFix.target} · ${bugFix.readyAccounts} ready (${Math.round(bugFix.bestQuotaPct)}%) · Workspace dedup: ${bugFix.dedupPerWorkspace ? "on" : "off"}`
+                  ? `当前生效：${formatLaneTargetSummary(bugFix)} · ${formatLaneReadiness(bugFix, true)} · 同目录并发归并：${bugFix.dedupPerWorkspace ? "开启" : "关闭"}`
+                  : `Resolved: ${formatLaneTargetSummary(bugFix)} · ${formatLaneReadiness(bugFix, false)} · Workspace dedup: ${bugFix.dedupPerWorkspace ? "on" : "off"}`
               }
               value={bugFix.presetId}
               options={options}
@@ -211,17 +267,40 @@ export function ModelRoutingSettingsSection({
             <SettingsSelect
               label={
                 isZh
-                  ? "周期调度任务默认策略"
-                  : "Recurring Cadence Default Model"
+                  ? "周期调度任务默认模型（现有 + 未来）"
+                  : "Recurring Cadence Default Model (Existing & Future)"
               }
               hint={
                 isZh
-                  ? `当前生效：${cadence.target} · 已对齐 ${align?.aligned ?? 0}/${align?.total ?? 0} 个调度（切换后自动同步全量非锁定计划）`
-                  : `Resolved: ${cadence.target} · ${align?.aligned ?? 0}/${align?.total ?? 0} schedules aligned`
+                  ? `当前生效：${formatLaneTargetSummary(cadence)} · ${formatLaneReadiness(cadence, true)} · 已对齐 ${align?.aligned ?? 0}/${align?.total ?? 0} 个调度（切换后自动同步全量非 @pin 计划）`
+                  : `Resolved: ${formatLaneTargetSummary(cadence)} · ${formatLaneReadiness(cadence, false)} · ${align?.aligned ?? 0}/${align?.total ?? 0} schedules aligned (syncs all non-@pin schedules)`
               }
               value={cadence.presetId}
               options={options}
               onValueChange={(next) => updateLanePreset("cadence", next)}
+            />
+
+            <SettingsSelect
+              label={
+                isZh
+                  ? "周期调度默认思考强度"
+                  : "Recurring Cadence Default Reasoning Effort"
+              }
+              hint={
+                isZh
+                  ? "控制周期任务在 Paseo 中写入的 thinkingOptionId（默认 XHigh，修改立即同步全量计划）"
+                  : "Sets thinkingOptionId for existing and future recurring schedules (default XHigh)"
+              }
+              value={(cadence.effort || "xhigh") as "xhigh" | "high" | "medium" | "low"}
+              options={[
+                { value: "xhigh", label: "Extra High (xhigh)" },
+                { value: "high", label: "High (high)" },
+                { value: "medium", label: "Medium (medium)" },
+                { value: "low", label: "Low (low)" },
+              ]}
+              onValueChange={(next) =>
+                updateCadenceEffort(next as "xhigh" | "high" | "medium" | "low")
+              }
             />
 
             <SettingsSelect
@@ -241,17 +320,48 @@ export function ModelRoutingSettingsSection({
             />
 
             <SettingsSelect
+              label={isZh ? "缺陷自愈执行运行时" : "Bug-Fix Execution Runtime"}
+              hint={
+                isZh
+                  ? "选择 Sentry 生产缺陷自愈默认在 Paseo 还是 Antigravity IDE 中运行"
+                  : "Select whether Sentry auto-fix sessions launch in Paseo or Antigravity IDE"
+              }
+              value={(bugFix.runtime ?? "paseo") as ModelRoutingRuntime}
+              options={[
+                { value: "paseo", label: isZh ? "Paseo 原生会话（推荐）" : "Paseo (Recommended)" },
+                { value: "antigravity_ide", label: "Antigravity IDE" },
+                { value: "auto", label: isZh ? "自动回退" : "Auto" },
+              ]}
+              onValueChange={(next) => {
+                if (busy) return;
+                setBusy(true);
+                void callRouting({
+                  action: "set",
+                  lane: "bug_fix",
+                  runtime: next as ModelRoutingRuntime,
+                })
+                  .then((res) => {
+                    setSnap(res);
+                    toast.show(res.message);
+                  })
+                  .finally(() => setBusy(false));
+              }}
+            />
+
+            <SettingsSelect
               label={isZh ? "缺陷自愈重试升级档位" : "Bug-Fix Retry Escalation Tier"}
               hint={
                 isZh
                   ? `首次触发默认 ${bugFix.target}，失败重试自动升级至所选推理档位`
                   : `Initial fix uses ${bugFix.target}; retries escalate to the selected tier`
               }
-              value={bugFix.escalateOnRetryTier ?? "pro"}
+              value={(bugFix.escalateOnRetryTier ?? "neon") as ModelRoutingEscalateTier}
               options={[
-                { value: "pro", label: isZh ? "Gemini 4 Argon / Pro" : "Gemini 4 Argon / Pro" },
+                { value: "neon", label: "Gemini 4 Neon" },
+                { value: "pro", label: "Gemini 4 Argon / Pro" },
                 { value: "carbon", label: "Gemini 4 Carbon" },
                 { value: "opus-ag", label: "Antigravity Opus" },
+                { value: "helium", label: isZh ? "保留 Gemini Helium" : "Keep Gemini Helium" },
                 { value: "flash", label: isZh ? "保留最新 Flash" : "Keep Latest Flash" },
               ]}
               onValueChange={(next) => {
@@ -260,7 +370,7 @@ export function ModelRoutingSettingsSection({
                 void callRouting({
                   action: "set",
                   lane: "bug_fix",
-                  escalateOnRetryTier: next as "pro" | "carbon" | "opus-ag" | "flash",
+                  escalateOnRetryTier: next as ModelRoutingEscalateTier,
                 })
                   .then((res) => {
                     setSnap(res);
@@ -314,7 +424,7 @@ export function ModelRoutingSettingsSection({
           <Text style={styles.detail} testID="model-routing-sim-output">
             {isZh
               ? snap.simulation.summary
-              : `Simulated ${snap.simulation.scenario}: ${snap.simulation.displayLabel} (${snap.simulation.target}, ${snap.simulation.readyAccounts} ready at ${Math.round(snap.simulation.bestQuotaPct)}%${snap.simulation.dedupPerWorkspace ? `, workspace dedup ${snap.simulation.dedupCooldownMinutes}m` : ""})`}
+              : `Simulated ${snap.simulation.scenario}: ${snap.simulation.displayLabel} (${snap.simulation.target}, ${formatLaneReadiness(snap.simulation, false)}${snap.simulation.dedupPerWorkspace ? `, workspace dedup ${snap.simulation.dedupCooldownMinutes}m` : ""})`}
           </Text>
         ) : null}
 
@@ -336,6 +446,21 @@ export function ModelRoutingSettingsSection({
           <Pressable
             accessibilityRole="button"
             disabled={busy}
+            onPress={() => runSimulate("cadence")}
+            style={[
+              styles.secondaryBtn,
+              { minHeight: 44, justifyContent: "center" },
+            ]}
+            testID="model-routing-sim-cadence-btn"
+          >
+            <Text style={styles.secondaryBtnText}>
+              {isZh ? "预演周期调度路由" : "Simulate Cadence"}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            disabled={busy}
             onPress={() => runSimulate("bug_fix")}
             style={[
               styles.secondaryBtn,
@@ -345,6 +470,27 @@ export function ModelRoutingSettingsSection({
           >
             <Text style={styles.secondaryBtnText}>
               {isZh ? "预演缺陷自愈路由" : "Simulate Bug Fix"}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            disabled={busy}
+            onPress={toggleCadenceQuotaFallback}
+            style={[
+              styles.secondaryBtn,
+              { minHeight: 44, justifyContent: "center" },
+            ]}
+            testID="model-routing-toggle-qfb-btn"
+          >
+            <Text style={styles.secondaryBtnText}>
+              {isZh
+                ? cadence?.quotaFallbackEnabled !== false
+                  ? "周期配额回退：已开启"
+                  : "周期配额回退：已关闭"
+                : cadence?.quotaFallbackEnabled !== false
+                  ? "Cadence Fallback: On"
+                  : "Cadence Fallback: Off"}
             </Text>
           </Pressable>
 
