@@ -1593,6 +1593,11 @@ export const SETTINGS_SEARCH_SEED: SettingsSearchSeed = {
           "group": "Move Thread to Project Folder"
         },
         {
+          "title": "Move button in Workspace actions",
+          "hint": "Choose when Move to project appears in the Workspace actions sheet (enabled on mobile by default)",
+          "group": "Move Thread to Project Folder"
+        },
+        {
           "title": "Move thread shortcut preset",
           "hint": "Default Option+M pairs with Option+R (Rename) and Option+D (Done) with zero collisions",
           "group": "Move Thread to Project Folder"

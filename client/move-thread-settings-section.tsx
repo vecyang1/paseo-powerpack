@@ -13,8 +13,15 @@ import {
   DEFAULT_MOVE_THREAD_CONFIG,
   type MoveThreadMode,
   type MoveThreadShortcutPreset,
+  type WorkspaceMoveHeaderButtonMode,
   manageMoveThreadRpc,
 } from "../shared/move-thread-contracts";
+import {
+  type WorkspaceMoveHeaderButtonStatus,
+  getWorkspaceMoveHeaderButtonStatus,
+  setWorkspaceMoveHeaderButtonMode,
+  subscribeWorkspaceMoveStatus,
+} from "./workspace-move-bridge";
 import {
   MOVE_THREAD_EVENT,
   captureKeyboardEventAsShortcut,
@@ -65,16 +72,30 @@ const DEFAULT_MODE_OPTIONS_ZH = [
   { value: "move_cwd", label: "同时切目录（迁移工作目录与空闲会话）" },
 ];
 
+const HEADER_BUTTON_MODE_OPTIONS_EN = [
+  { value: "mobile_compact", label: "Mobile and narrow viewports" },
+  { value: "all_platforms", label: "All platforms" },
+  { value: "off", label: "Off" },
+];
+
+const HEADER_BUTTON_MODE_OPTIONS_ZH = [
+  { value: "mobile_compact", label: "手机端与窄屏视图" },
+  { value: "all_platforms", label: "全部平台" },
+  { value: "off", label: "关闭" },
+];
+
 export interface MoveThreadSettingsSectionProps {
   isZh: boolean;
   styles: Styles;
   enabled: boolean;
+  headerButtonMode: WorkspaceMoveHeaderButtonMode;
   shortcutPreset: MoveThreadShortcutPreset;
   customShortcut: string;
   defaultMode: MoveThreadMode;
   includeChildWorkspaces: boolean;
   onSaveSettings: (patch: {
     enableMoveThreadShortcut?: boolean;
+    workspaceMoveHeaderButtonMode?: WorkspaceMoveHeaderButtonMode;
     moveThreadShortcutPreset?: MoveThreadShortcutPreset;
     moveThreadCustomShortcut?: string;
     moveThreadDefaultMode?: MoveThreadMode;
@@ -86,6 +107,7 @@ export function MoveThreadSettingsSection({
   isZh,
   styles,
   enabled,
+  headerButtonMode,
   shortcutPreset,
   customShortcut,
   defaultMode,
@@ -109,6 +131,14 @@ export function MoveThreadSettingsSection({
   const [clientDisplayBadge, setClientDisplayBadge] = useState(() =>
     formatMoveThreadShortcutBadge({ shortcutPreset, customShortcut }),
   );
+  const [moveBtnStatus, setMoveBtnStatus] = useState<WorkspaceMoveHeaderButtonStatus>(() =>
+    getWorkspaceMoveHeaderButtonStatus(),
+  );
+
+  useEffect(() => {
+    setMoveBtnStatus(getWorkspaceMoveHeaderButtonStatus());
+    return subscribeWorkspaceMoveStatus(setMoveBtnStatus);
+  }, []);
 
   useEffect(() => {
     setCustomInput(customShortcut);
@@ -302,6 +332,27 @@ export function MoveThreadSettingsSection({
         />
 
         <SettingsSelect
+          label={
+            isZh
+              ? "工作区操作菜单中的移动入口"
+              : "Move button in Workspace actions"
+          }
+          hint={
+            isZh
+              ? "选择右上角工作区操作菜单何时显示「移动到项目」（手机端默认开启）"
+              : "Choose when Move to project appears in the Workspace actions sheet (enabled on mobile by default)"
+          }
+          value={headerButtonMode}
+          options={isZh ? HEADER_BUTTON_MODE_OPTIONS_ZH : HEADER_BUTTON_MODE_OPTIONS_EN}
+          onValueChange={(val) => {
+            const nextMode = val as WorkspaceMoveHeaderButtonMode;
+            setWorkspaceMoveHeaderButtonMode(nextMode, "user_update");
+            setMoveBtnStatus(getWorkspaceMoveHeaderButtonStatus());
+            onSaveSettings({ workspaceMoveHeaderButtonMode: nextMode });
+          }}
+        />
+
+        <SettingsSelect
           label={isZh ? "移动会话快捷键预设" : "Move thread shortcut preset"}
           hint={
             isZh
@@ -402,6 +453,23 @@ export function MoveThreadSettingsSection({
             • {isZh ? "守护进程桥接" : "Daemon Bridge"}: {bridgeLabel}
           </Text>
           <Text style={styles.detail}>
+            • {isZh ? "移动端菜单入口" : "Workspace Actions Entry"}:{" "}
+            {moveBtnStatus.platformOS} ·{" "}
+            {typeof moveBtnStatus.viewportWidth === "number"
+              ? `${Math.round(moveBtnStatus.viewportWidth)}px`
+              : "-"}{" "}
+            · {moveBtnStatus.mode} ({moveBtnStatus.source}) ·{" "}
+            {moveBtnStatus.visible
+              ? isZh
+                ? "可见"
+                : "visible"
+              : isZh
+                ? "隐藏"
+                : "hidden"}{" "}
+            · {moveBtnStatus.registeredCount} {isZh ? "已注册" : "registered"}
+            {moveBtnStatus.lastActionSummary ? ` · ${moveBtnStatus.lastActionSummary}` : ""}
+          </Text>
+          <Text style={styles.detail}>
             • {isZh ? "生效快捷键" : "Active Shortcut"}: {clientDisplayBadge || "Off"} ·{" "}
             {isZh ? "默认模式" : "Default Mode"}: {defaultMode}
           </Text>
@@ -492,8 +560,11 @@ export function MoveThreadSettingsSection({
               disabled={busy}
               onPress={() => {
                 syncMoveThreadPrefs({ ...DEFAULT_MOVE_THREAD_CONFIG });
+                setWorkspaceMoveHeaderButtonMode("mobile_compact", "user_update");
+                setMoveBtnStatus(getWorkspaceMoveHeaderButtonStatus());
                 onSaveSettings({
                   enableMoveThreadShortcut: DEFAULT_MOVE_THREAD_CONFIG.enabled,
+                  workspaceMoveHeaderButtonMode: "mobile_compact",
                   moveThreadShortcutPreset: DEFAULT_MOVE_THREAD_CONFIG.shortcutPreset,
                   moveThreadCustomShortcut: DEFAULT_MOVE_THREAD_CONFIG.customShortcut,
                   moveThreadDefaultMode: DEFAULT_MOVE_THREAD_CONFIG.defaultMode,

@@ -1,6 +1,43 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
+export const WORKSPACE_MOVE_HEADER_BUTTON_MODES = [
+  "mobile_compact",
+  "all_platforms",
+  "off",
+] as const;
+
+export type WorkspaceMoveHeaderButtonMode =
+  (typeof WORKSPACE_MOVE_HEADER_BUTTON_MODES)[number];
+
+/** Matches `PASEO_COMPACT_VIEWPORT_MAX_WIDTH` in `shared/workspace-labels.ts` without a circular import through `shared/contracts.ts`. */
+export const PASEO_COMPACT_VIEWPORT_MAX_WIDTH = 600;
+
+export function isWorkspaceMoveHeaderButtonMode(
+  value: unknown,
+): value is WorkspaceMoveHeaderButtonMode {
+  return (
+    value === "mobile_compact" ||
+    value === "all_platforms" ||
+    value === "off"
+  );
+}
+
+export function shouldShowWorkspaceMoveHeaderButton(input: {
+  mode: WorkspaceMoveHeaderButtonMode;
+  platformOS: string;
+  viewportWidth?: number | null;
+}): boolean {
+  if (input.mode === "off") return false;
+  if (input.mode === "all_platforms") return true;
+  if (input.platformOS !== "web") return true;
+  return (
+    typeof input.viewportWidth === "number" &&
+    Number.isFinite(input.viewportWidth) &&
+    input.viewportWidth < PASEO_COMPACT_VIEWPORT_MAX_WIDTH
+  );
+}
+
 export const MoveThreadModeSchema = z.enum(["project_only", "move_cwd"]);
 export type MoveThreadMode = z.infer<typeof MoveThreadModeSchema>;
 

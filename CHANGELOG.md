@@ -1,5 +1,14 @@
 # Changelog — Paseo Powerpack (`file-inspector-finder`)
 
+## [1.10.5] - 2026-12-21
+
+### Added
+- **Workspace actions Move to project popover for mobile and narrow viewports**: Registered a native React Native `Move to project` header action (`workspace-move-btn`, `FolderInput` icon) that populates the mobile `Workspace actions` sheet (matching `Labels` in `1.10.2` and `Pin` in `1.10.3`). Supports fuzzy project search, `Keep folder` vs `Move folder` mode toggle, live `dry_run` blockers/warnings preview, optional child-workspace cascade, 44pt touch targets, and 1-tap `Undo` directly inside the sheet.
+- **Visibility controls and status telemetry in Move Thread Settings**: Added `workspaceMoveHeaderButtonMode` (`Mobile and narrow viewports`, `All platforms`, `Off`), live platform/viewport/mode/visibility/count status line, and `Restore defaults` reset to `mobile_compact`.
+
+### Fixed
+- **Paseo 0.22+ owner IPC Unix socket transport (`server/move-thread-handlers.ts`)**: `handleManageMoveThread` now speaks HTTP over Paseo 0.22+'s mode `0600` owner Unix IPC socket (`owner-<hash>.sock`) when present, with automatic fallback to loopback TCP HTTP + Bearer `local-credential` for Paseo 0.21.x.
+
 ## [1.10.4] - 2026-12-20
 
 ### Added

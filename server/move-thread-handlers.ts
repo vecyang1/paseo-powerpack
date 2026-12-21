@@ -1,4 +1,7 @@
+import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
+import * as fsSync from "node:fs";
+import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { RpcInput } from "@getpaseo/plugin";
@@ -39,9 +42,119 @@ export interface MoveThreadHandlerOptions {
   paseoHome?: string;
   dataDir?: string;
   daemonBaseUrl?: string;
+  ownerSocketPath?: string | null;
   credentialToken?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+}
+
+const OWNER_SOCKET_MAX_BYTES = 103;
+
+export function resolveOwnerSocketPath(paseoHome: string): string | null {
+  if (process.platform === "win32" || typeof process.getuid !== "function") {
+    return null;
+  }
+  const absHome = path.resolve(paseoHome);
+  const homeVariants: string[] = [absHome];
+  try {
+    const realHome = fsSync.realpathSync(paseoHome);
+    if (realHome !== absHome) {
+      homeVariants.push(realHome);
+    }
+  } catch {
+    // Keep resolved path when dir does not exist yet
+  }
+  const uid = process.getuid();
+  const dirs: string[] = [];
+  const xdg = process.env.XDG_RUNTIME_DIR?.trim();
+  if (xdg && path.isAbsolute(xdg)) {
+    dirs.push(path.join(xdg, "paseo"));
+  }
+  dirs.push(path.join(os.tmpdir(), `paseo-${uid}`));
+  const shortDir = path.join("/tmp", `paseo-${uid}`);
+  if (!dirs.includes(shortDir)) {
+    dirs.push(shortDir);
+  }
+  for (const hv of homeVariants) {
+    const homeHash = crypto.createHash("sha256").update(hv).digest("hex").slice(0, 16);
+    const fileName = `owner-${homeHash}.sock`;
+    for (const dir of dirs) {
+      const cand = path.join(dir, fileName);
+      if (Buffer.byteLength(cand) > OWNER_SOCKET_MAX_BYTES) continue;
+      try {
+        const st = fsSync.statSync(cand);
+        if (st.isSocket() && st.uid === uid) {
+          return cand;
+        }
+      } catch {
+        // Try next candidate
+      }
+    }
+  }
+  return null;
+}
+
+function resolveEffectiveOwnerSocket(
+  paseoHome: string,
+  opts?: MoveThreadHandlerOptions,
+): string | null {
+  if (opts?.ownerSocketPath !== undefined) {
+    return opts.ownerSocketPath ? opts.ownerSocketPath.trim() || null : null;
+  }
+  // Keep explicit mock fetch / URL override tests on HTTP unless a socket is passed.
+  if (opts?.fetchImpl || opts?.daemonBaseUrl?.trim()) {
+    return null;
+  }
+  return resolveOwnerSocketPath(paseoHome);
+}
+
+function callUnixSocketHttp(
+  socketPath: string,
+  endpointPath: string,
+  method: "GET" | "POST",
+  body: Record<string, unknown> | undefined,
+  timeoutMs: number,
+): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    const payload = method === "POST" ? JSON.stringify(body ?? {}) : undefined;
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      Host: "localhost",
+    };
+    if (payload !== undefined) {
+      headers["Content-Type"] = "application/json";
+      headers["Content-Length"] = String(Buffer.byteLength(payload));
+    }
+    const req = http.request(
+      {
+        socketPath,
+        path: endpointPath,
+        method,
+        headers,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            text: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      },
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error(`Owner socket request timed out after ${timeoutMs}ms`));
+    });
+    req.on("error", reject);
+    if (payload !== undefined) {
+      req.write(payload);
+    }
+    req.end();
+  });
 }
 
 function resolvePaseoHome(opts?: MoveThreadHandlerOptions): string {
@@ -290,6 +403,7 @@ async function callDaemonBridge(
   token: string,
   body?: Record<string, unknown>,
   opts?: MoveThreadHandlerOptions,
+  ownerSocketPath?: string | null,
 ): Promise<BridgeHttpResponse> {
   const fetchFn = opts?.fetchImpl ?? globalThis.fetch;
   const timeoutMs = opts?.timeoutMs ?? BRIDGE_TIMEOUT_MS;
@@ -298,24 +412,39 @@ async function callDaemonBridge(
   (timer as { unref?: () => void }).unref?.();
 
   try {
-    const headers: Record<string, string> = {
-      Accept: "application/json",
-    };
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
+    let status = 0;
+    let text = "";
+    if (ownerSocketPath) {
+      const sockRes = await callUnixSocketHttp(
+        ownerSocketPath,
+        endpointPath,
+        method,
+        body,
+        timeoutMs,
+      );
+      status = sockRes.status;
+      text = sockRes.text;
+    } else {
+      const headers: Record<string, string> = {
+        Accept: "application/json",
+      };
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+      if (method === "POST") {
+        headers["Content-Type"] = "application/json";
+      }
+      const res = await fetchFn(`${baseUrl}${endpointPath}`, {
+        method,
+        headers,
+        body: method === "POST" ? JSON.stringify(body ?? {}) : undefined,
+        signal: controller.signal,
+      });
+      status = res.status;
+      text = await res.text();
     }
-    if (method === "POST") {
-      headers["Content-Type"] = "application/json";
-    }
-    const res = await fetchFn(`${baseUrl}${endpointPath}`, {
-      method,
-      headers,
-      body: method === "POST" ? JSON.stringify(body ?? {}) : undefined,
-      signal: controller.signal,
-    });
     let json: Record<string, unknown> | null = null;
     try {
-      const text = await res.text();
       if (text.trim()) {
         const parsed = JSON.parse(text) as unknown;
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
@@ -331,25 +460,26 @@ async function callDaemonBridge(
     const isStructuredBridgeError = Boolean(
       method === "POST" && json && json.ok === false && typeof json.code === "string",
     );
-    if ((res.status === 404 || res.status === 501) && !isStructuredBridgeError) {
+    if ((status === 404 || status === 501) && !isStructuredBridgeError) {
       return {
         ok: false,
-        httpStatus: res.status,
+        httpStatus: status,
         inactive: true,
         json,
         error: BRIDGE_INACTIVE_GUIDANCE,
       };
     }
 
+    const ok = status >= 200 && status < 300;
     return {
-      ok: res.ok,
-      httpStatus: res.status,
+      ok,
+      httpStatus: status,
       inactive: false,
       json,
-      error: res.ok
+      error: ok
         ? null
         : scrubCredentialFromMessage(
-            typeof json?.error === "string" ? json.error : `Daemon bridge returned HTTP ${res.status}`,
+            typeof json?.error === "string" ? json.error : `Daemon bridge returned HTTP ${status}`,
             token,
           ),
     };
@@ -374,8 +504,17 @@ async function probeBridgeStatus(
   baseUrl: string,
   token: string,
   opts?: MoveThreadHandlerOptions,
+  ownerSocketPath?: string | null,
 ): Promise<{ active: boolean; status: MoveThreadBridgeStatus | null; error: string | null }> {
-  const res = await callDaemonBridge(baseUrl, "/api/vec/workspace-move/status", "GET", token, undefined, opts);
+  const res = await callDaemonBridge(
+    baseUrl,
+    "/api/vec/workspace-move/status",
+    "GET",
+    token,
+    undefined,
+    opts,
+    ownerSocketPath,
+  );
   if (res.inactive || !res.json) {
     return { active: false, status: null, error: res.error ?? BRIDGE_INACTIVE_GUIDANCE };
   }
@@ -452,9 +591,10 @@ export async function handleManageMoveThread(
   const paseoHome = resolvePaseoHome(opts);
   const dataDir = resolveDataDir(paseoHome, opts);
   const ledgerPath = path.join(dataDir, LEDGER_FILE_NAME);
+  const ownerSocketPath = resolveEffectiveOwnerSocket(paseoHome, opts);
   const [daemonBaseUrl, token, loadedConfig, rawRecords] = await Promise.all([
     resolveDaemonBaseUrl(paseoHome, opts),
-    readLocalCredential(paseoHome, opts),
+    ownerSocketPath ? Promise.resolve("") : readLocalCredential(paseoHome, opts),
     loadMoveThreadConfig(dataDir),
     readLedgerRecords(ledgerPath),
   ]);
@@ -472,7 +612,7 @@ export async function handleManageMoveThread(
       includeChildWorkspacesByDefault:
         input.includeChildWorkspacesByDefault ?? config.includeChildWorkspacesByDefault,
     });
-    const probe = await probeBridgeStatus(daemonBaseUrl, token, opts);
+    const probe = await probeBridgeStatus(daemonBaseUrl, token, opts, ownerSocketPath);
     return makeBaseOutput({
       ok: true,
       action,
@@ -488,7 +628,7 @@ export async function handleManageMoveThread(
 
   if (action === "reset") {
     config = await saveMoveThreadConfig(dataDir, { ...DEFAULT_MOVE_THREAD_CONFIG });
-    const probe = await probeBridgeStatus(daemonBaseUrl, token, opts);
+    const probe = await probeBridgeStatus(daemonBaseUrl, token, opts, ownerSocketPath);
     return makeBaseOutput({
       ok: true,
       action,
@@ -502,7 +642,7 @@ export async function handleManageMoveThread(
     });
   }
 
-  const probe = await probeBridgeStatus(daemonBaseUrl, token, opts);
+  const probe = await probeBridgeStatus(daemonBaseUrl, token, opts, ownerSocketPath);
 
   if (action === "status") {
     return makeBaseOutput({
@@ -574,6 +714,7 @@ export async function handleManageMoveThread(
         includeChildWorkspaces,
       },
       opts,
+      ownerSocketPath,
     );
 
     if (res.inactive) {
@@ -674,6 +815,7 @@ export async function handleManageMoveThread(
         includeChildWorkspaces,
       },
       opts,
+      ownerSocketPath,
     );
 
     if (res.inactive) {
@@ -880,6 +1022,7 @@ export async function handleManageMoveThread(
       rollbackSnapshot: snapshotToReplay,
     },
     opts,
+    ownerSocketPath,
   );
 
   if (undoRes.inactive) {
