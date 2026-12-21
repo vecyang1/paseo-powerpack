@@ -756,7 +756,7 @@ test("RA-M6: real index.client.tsx contribute() twice on one window -> 1 observe
       if (specifier.endsWith(".tsx") && !specifier.endsWith("index.client.tsx")) {
         return {
           shortCircuit: true,
-          url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
+          url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const WorkspaceMovePopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
         };
       }
       if (specifier.startsWith("./client/")) {
@@ -764,7 +764,7 @@ test("RA-M6: real index.client.tsx contribute() twice on one window -> 1 observe
         if (fs.existsSync(tsxPath)) {
           return {
             shortCircuit: true,
-            url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
+            url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const WorkspaceMovePopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
           };
         }
       }
@@ -1488,7 +1488,7 @@ test("N3a & N3b: throwing installer does not abort remaining installers and is l
       if (specifier.endsWith(".tsx") && !specifier.endsWith("index.client.tsx")) {
         return {
           shortCircuit: true,
-          url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
+          url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const WorkspaceMovePopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
         };
       }
       if (specifier.startsWith("./client/")) {
@@ -1496,7 +1496,7 @@ test("N3a & N3b: throwing installer does not abort remaining installers and is l
         if (fs.existsSync(tsxPath)) {
           return {
             shortCircuit: true,
-            url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
+            url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const WorkspaceMovePopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
           };
         }
       }
@@ -1703,7 +1703,7 @@ test("In-place upgrade hotfix: real contribute() succeeds on Wave-2 registry (cl
         if (specifier.endsWith(".tsx") && !specifier.endsWith("index.client.tsx")) {
           return {
             shortCircuit: true,
-            url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
+            url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const WorkspaceMovePopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
           };
         }
         if (specifier.startsWith("./client/")) {
@@ -1711,7 +1711,7 @@ test("In-place upgrade hotfix: real contribute() succeeds on Wave-2 registry (cl
           if (fs.existsSync(tsxPath)) {
             return {
               shortCircuit: true,
-              url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
+              url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const WorkspaceMovePopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
             };
           }
         }
@@ -2054,7 +2054,7 @@ test("Entry-point fallback: if registerWindowLeader throws, contribute() still s
       if (specifier.endsWith(".tsx") && !specifier.endsWith("index.client.tsx")) {
         return {
           shortCircuit: true,
-          url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
+          url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const WorkspaceMovePopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
         };
       }
       if (specifier.startsWith("./client/")) {
@@ -2062,7 +2062,7 @@ test("Entry-point fallback: if registerWindowLeader throws, contribute() still s
         if (fs.existsSync(tsxPath)) {
           return {
             shortCircuit: true,
-            url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
+            url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const WorkspaceMovePopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
           };
         }
       }
@@ -2268,7 +2268,7 @@ test("Hotfix round 2 M1 + R-M7: untagged Wave-2 __paseoFinderTimelineWireSanitiz
       if (specifier.endsWith(".tsx") && !specifier.endsWith("index.client.tsx")) {
         return {
           shortCircuit: true,
-          url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
+          url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const WorkspaceMovePopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
         };
       }
       if (specifier.startsWith("./client/")) {
@@ -2276,7 +2276,7 @@ test("Hotfix round 2 M1 + R-M7: untagged Wave-2 __paseoFinderTimelineWireSanitiz
         if (fs.existsSync(tsxPath)) {
           return {
             shortCircuit: true,
-            url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
+            url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const WorkspaceMovePopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
           };
         }
       }
@@ -2445,7 +2445,7 @@ test("Hotfix round 2 M2: Z1 rollback on post-insert throw, Z2 passive fallback w
       if (specifier.endsWith(".tsx") && !specifier.endsWith("index.client.tsx")) {
         return {
           shortCircuit: true,
-          url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
+          url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const WorkspaceMovePopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
         };
       }
       if (specifier.startsWith("./client/")) {
@@ -2453,7 +2453,7 @@ test("Hotfix round 2 M2: Z1 rollback on post-insert throw, Z2 passive fallback w
         if (fs.existsSync(tsxPath)) {
           return {
             shortCircuit: true,
-            url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
+            url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const WorkspaceMovePopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
           };
         }
       }
@@ -3052,7 +3052,7 @@ test("Round 3 real contribute(): F2 normal stops fallback-single & Z7 second fal
       if (specifier.endsWith(".tsx") && !specifier.endsWith("index.client.tsx")) {
         return {
           shortCircuit: true,
-          url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
+          url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const WorkspaceMovePopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
         };
       }
       if (specifier.startsWith("./client/")) {
@@ -3060,7 +3060,7 @@ test("Round 3 real contribute(): F2 normal stops fallback-single & Z7 second fal
         if (fs.existsSync(tsxPath)) {
           return {
             shortCircuit: true,
-            url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
+            url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const WorkspaceMovePopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
           };
         }
       }
@@ -3647,7 +3647,7 @@ test("Round 4 real contribute(): D20 (R5) 30s RPC timeout & late-answer ignore, 
       if (specifier.endsWith(".tsx") && !specifier.endsWith("index.client.tsx")) {
         return {
           shortCircuit: true,
-          url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
+          url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const WorkspaceMovePopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
         };
       }
       if (specifier.startsWith("./client/")) {
@@ -3655,7 +3655,7 @@ test("Round 4 real contribute(): D20 (R5) 30s RPC timeout & late-answer ignore, 
         if (fs.existsSync(tsxPath)) {
           return {
             shortCircuit: true,
-            url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
+            url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const WorkspaceMovePopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
           };
         }
       }
@@ -4152,7 +4152,7 @@ test("Round 5 N3 (unload order M15) and N6 (D20 stop/teardown M8, M9)", async (t
       if (specifier.endsWith(".tsx") && !specifier.endsWith("index.client.tsx")) {
         return {
           shortCircuit: true,
-          url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
+          url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const WorkspaceMovePopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
         };
       }
       if (specifier.startsWith("./client/")) {
@@ -4160,7 +4160,7 @@ test("Round 5 N3 (unload order M15) and N6 (D20 stop/teardown M8, M9)", async (t
         if (fs.existsSync(tsxPath)) {
           return {
             shortCircuit: true,
-            url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
+            url: `data:text/javascript,export const ImageInspectorFilePanel=()=>null;export const FinderPluginSettingsScreen=()=>null;export const WorkspaceFinderPanel=()=>null;export const WorkspaceFinderPopover=()=>null;export const WorkspaceLabelsPopover=()=>null;export const WorkspaceMovePopover=()=>null;export const SwarmWorkflowWorkspacePanel=()=>null;export const installSwarmLiveCard=()=>()=>{};export const installClaudeWorkflowCard=()=>()=>{};export const ForkSessionPopover=()=>null;export const DocumentInspectorFilePanel=()=>null;export const MediaInspectorFilePanel=()=>null;export const AutofixControlScreen=()=>null;export const AutofixSidebarItem=()=>null;export function registerNativeMediaAudioBridge(){}`,
           };
         }
       }

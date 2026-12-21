@@ -111,6 +111,20 @@ export type WorkspacePinHeaderButtonMode = z.infer<
   typeof WorkspacePinHeaderButtonModeSchema
 >;
 
+export const WORKSPACE_MOVE_HEADER_BUTTON_MODES = [
+  "mobile_compact",
+  "all_platforms",
+  "off",
+] as const;
+
+export const WorkspaceMoveHeaderButtonModeSchema = z.enum(
+  WORKSPACE_MOVE_HEADER_BUTTON_MODES,
+);
+
+export type WorkspaceMoveHeaderButtonMode = z.infer<
+  typeof WorkspaceMoveHeaderButtonModeSchema
+>;
+
 export const InlineRenameSourceSchema = z.enum([
   "inline-sidebar",
   "inline-header",
@@ -230,6 +244,7 @@ export const pluginSettings = defineSettings({
     showWorkspaceLabelsInHeader: z.boolean().default(true),
     workspaceLabelsHeaderButtonMode: WorkspaceLabelsHeaderButtonModeSchema.default("mobile_compact"),
     workspacePinHeaderButtonMode: WorkspacePinHeaderButtonModeSchema.default("mobile_compact"),
+    workspaceMoveHeaderButtonMode: WorkspaceMoveHeaderButtonModeSchema.default("mobile_compact"),
     enableThreadNavigationShortcuts: z.boolean().default(true),
     enablePinWorkspaceShortcut: z.boolean().default(true),
     enablePinTitlePrefix: z.boolean().default(true),

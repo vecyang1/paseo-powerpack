@@ -243,6 +243,17 @@ import {
   openMultiModelRaceModal,
 } from "./client/multi-model-race-web";
 import {
+  getWorkspaceMoveHeaderButtonMode,
+  setWorkspaceMoveHeaderButtonMode,
+  subscribeWorkspaceMoveMode,
+  updateWorkspaceMoveHeaderButtonStatus,
+} from "./client/workspace-move-bridge";
+import { WorkspaceMovePopover } from "./client/workspace-move-popover";
+import {
+  isWorkspaceMoveHeaderButtonMode,
+  shouldShowWorkspaceMoveHeaderButton,
+} from "./shared/move-thread-contracts";
+import {
   type MoveThreadMode,
   type MoveThreadShortcutPreset,
   manageMoveThreadRpc,
@@ -2413,6 +2424,8 @@ export default function contribute(client: PluginClientContext) {
   const workspacePinInFlight = createWorkspacePinInFlightGuard();
   const labelButtons = new Map<string, PluginButtonRegistration<PluginText>>();
   const labelButtonLastState = new Map<string, { count: number; visible: boolean }>();
+  const moveButtons = new Map<string, PluginButtonRegistration<PluginText>>();
+  const moveButtonLastVisible = new Map<string, boolean>();
   const workspaceAssignedLabelCounts = new Map<string, number>();
   const forkButtons = new Map<string, PluginButtonRegistration>();
   const swarmButtons = new Map<string, PluginButtonRegistration>();
@@ -2599,6 +2612,61 @@ export default function contribute(client: PluginClientContext) {
     const visible = syncWorkspacePinBridgeStatus();
     Array.from(pinButtons.entries()).forEach(([workspaceId, reg]) => {
       updatePinButtonIfChanged(workspaceId, reg, visible);
+    });
+  };
+
+  const computeWorkspaceMoveButtonVisible = (): boolean =>
+    shouldShowWorkspaceMoveHeaderButton({
+      mode: getWorkspaceMoveHeaderButtonMode(),
+      platformOS: readPlatformOS(),
+      viewportWidth: readViewportWidth(),
+    });
+
+  const syncWorkspaceMoveBridgeStatus = (lastActionSummary?: string | null): boolean => {
+    const mode = getWorkspaceMoveHeaderButtonMode();
+    const platformOS = readPlatformOS();
+    const viewportWidth = readViewportWidth();
+    const compactViewport =
+      platformOS !== "web" ||
+      (typeof viewportWidth === "number" &&
+        Number.isFinite(viewportWidth) &&
+        viewportWidth < PASEO_COMPACT_VIEWPORT_MAX_WIDTH);
+    const visible = shouldShowWorkspaceMoveHeaderButton({
+      mode,
+      platformOS,
+      viewportWidth,
+    });
+    updateWorkspaceMoveHeaderButtonStatus({
+      mode,
+      platformOS,
+      viewportWidth,
+      compactViewport,
+      visible,
+      registeredCount: moveButtons.size,
+      lastSyncedAt: new Date().toISOString(),
+      ...(lastActionSummary !== undefined ? { lastActionSummary } : {}),
+    });
+    return visible;
+  };
+
+  const updateMoveButtonIfChanged = (
+    workspaceId: string,
+    reg: PluginButtonRegistration<PluginText>,
+    visibleOverride?: boolean,
+  ) => {
+    const visible = visibleOverride ?? computeWorkspaceMoveButtonVisible();
+    if (moveButtonLastVisible.get(workspaceId) === visible) {
+      return;
+    }
+    moveButtonLastVisible.set(workspaceId, visible);
+    reg.update({ visible });
+  };
+
+  const syncAllMoveButtons = () => {
+    if (lifetime.signal.aborted) return;
+    const visible = syncWorkspaceMoveBridgeStatus();
+    Array.from(moveButtons.entries()).forEach(([workspaceId, reg]) => {
+      updateMoveButtonIfChanged(workspaceId, reg, visible);
     });
   };
 
@@ -2886,12 +2954,16 @@ export default function contribute(client: PluginClientContext) {
     labelButtons.delete(workspaceId);
     labelButtonLastState.delete(workspaceId);
     workspaceAssignedLabelCounts.delete(workspaceId);
+    moveButtons.get(workspaceId)?.remove();
+    moveButtons.delete(workspaceId);
+    moveButtonLastVisible.delete(workspaceId);
     forkButtons.get(workspaceId)?.remove();
     forkButtons.delete(workspaceId);
     swarmButtons.get(workspaceId)?.remove();
     swarmButtons.delete(workspaceId);
     syncWorkspacePinBridgeStatus();
     syncWorkspaceLabelsBridgeStatus();
+    syncWorkspaceMoveBridgeStatus();
   };
 
   const registerWorkspaceHeader = (workspace: {
@@ -2935,10 +3007,16 @@ export default function contribute(client: PluginClientContext) {
       updateLabelButtonIfChanged(workspaceId, existingLabelBtn);
     }
 
+    const existingMoveBtn = moveButtons.get(workspaceId);
+    if (existingMoveBtn) {
+      updateMoveButtonIfChanged(workspaceId, existingMoveBtn);
+    }
+
     if (
       headerButtons.has(workspaceId) &&
       pinButtons.has(workspaceId) &&
       labelButtons.has(workspaceId) &&
+      moveButtons.has(workspaceId) &&
       forkButtons.has(workspaceId) &&
       swarmButtons.has(workspaceId)
     ) {
@@ -3000,6 +3078,27 @@ export default function contribute(client: PluginClientContext) {
         visible: initialVisible,
       });
       syncWorkspaceLabelsBridgeStatus();
+    }
+    if (!moveButtons.has(workspaceId)) {
+      const initialVisible = computeWorkspaceMoveButtonVisible();
+      moveButtons.set(
+        workspaceId,
+        client.addHeaderButton({
+          id: "workspace-move-btn",
+          workspaceId,
+          button: {
+            title: pluginTranslations.message("plugin.moveToProjectTitle"),
+            icon: "FolderInput",
+            visible: initialVisible,
+            behavior: {
+              kind: "popover",
+              Content: WorkspaceMovePopover,
+            },
+          },
+        }),
+      );
+      moveButtonLastVisible.set(workspaceId, initialVisible);
+      syncWorkspaceMoveBridgeStatus();
     }
     if (!swarmButtons.has(workspaceId)) {
       const existingSwarm = workspaceSwarmPresence.get(workspaceId);
@@ -3139,6 +3238,7 @@ export default function contribute(client: PluginClientContext) {
   // clients receive header button visibility modes even without a DOM window.
   syncWorkspaceLabelsBridgeStatus();
   syncWorkspacePinBridgeStatus();
+  syncWorkspaceMoveBridgeStatus();
   void client
     .rpc(settingsRpc(pluginSettings.id).read, {})
     .then((res) => {
@@ -3156,11 +3256,18 @@ export default function contribute(client: PluginClientContext) {
       } else {
         syncWorkspacePinBridgeStatus();
       }
+      const rawMoveMode = valuesRec.workspaceMoveHeaderButtonMode;
+      if (isWorkspaceMoveHeaderButtonMode(rawMoveMode)) {
+        setWorkspaceMoveHeaderButtonMode(rawMoveMode, "host_settings", { onlyIfDefault: true });
+      } else {
+        syncWorkspaceMoveBridgeStatus();
+      }
     })
     .catch(() => {
       if (!lifetime.signal.aborted) {
         syncWorkspaceLabelsBridgeStatus();
         syncWorkspacePinBridgeStatus();
+        syncWorkspaceMoveBridgeStatus();
       }
     });
 
@@ -3172,9 +3279,14 @@ export default function contribute(client: PluginClientContext) {
     syncAllPinButtons();
   });
 
+  const unsubscribeMoveMode = subscribeWorkspaceMoveMode(() => {
+    syncAllMoveButtons();
+  });
+
   const onDimensionsChange = () => {
     syncAllLabelButtons();
     syncAllPinButtons();
+    syncAllMoveButtons();
   };
   let dimensionsCleanup: (() => void) | null = null;
   try {
@@ -3823,6 +3935,13 @@ export default function contribute(client: PluginClientContext) {
           if (isWorkspacePinHeaderButtonMode(v.workspacePinHeaderButtonMode)) {
             setWorkspacePinHeaderButtonMode(
               v.workspacePinHeaderButtonMode,
+              "host_settings",
+              { onlyIfDefault: true },
+            );
+          }
+          if (isWorkspaceMoveHeaderButtonMode(v.workspaceMoveHeaderButtonMode)) {
+            setWorkspaceMoveHeaderButtonMode(
+              v.workspaceMoveHeaderButtonMode,
               "host_settings",
               { onlyIfDefault: true },
             );
@@ -5592,6 +5711,7 @@ export default function contribute(client: PluginClientContext) {
     unsubscribeSwarmPresence();
     unsubscribeLabelsMode();
     unsubscribePinMode();
+    unsubscribeMoveMode();
     unsubscribeAssignedLabels();
     dimensionsCleanup?.();
     dimensionsCleanup = null;
@@ -5617,6 +5737,12 @@ export default function contribute(client: PluginClientContext) {
     labelButtonLastState.clear();
     workspaceAssignedLabelCounts.clear();
     syncWorkspaceLabelsBridgeStatus();
+    Array.from(moveButtons.values()).forEach((btn) => {
+      btn.remove();
+    });
+    moveButtons.clear();
+    moveButtonLastVisible.clear();
+    syncWorkspaceMoveBridgeStatus();
     for (const btn of forkButtons.values()) btn.remove();
     forkButtons.clear();
     for (const btn of swarmButtons.values()) btn.remove();

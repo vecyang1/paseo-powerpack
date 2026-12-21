@@ -69,6 +69,7 @@ import {
   setWorkspacePinHeaderButtonMode,
   subscribeWorkspacePinStatus,
 } from "./workspace-pin-bridge";
+import { setWorkspaceMoveHeaderButtonMode } from "./workspace-move-bridge";
 import {
   FLAP_LEDGER_DISPLAY_PATH,
   MONITORED_FLAP_SURFACES,
@@ -974,6 +975,10 @@ export function FinderPluginSettingsScreen({ theme, layout }: PluginSurfaceProps
           "host_settings",
         );
         setPinButtonStatus(getWorkspacePinHeaderButtonStatus());
+        setWorkspaceMoveHeaderButtonMode(
+          settings.values.workspaceMoveHeaderButtonMode ?? "mobile_compact",
+          "host_settings",
+        );
       }
       syncScheduleRunsPreferences(
         {
@@ -7548,6 +7553,7 @@ export function FinderPluginSettingsScreen({ theme, layout }: PluginSurfaceProps
         isZh={isZh}
         styles={styles}
         enabled={values.enableMoveThreadShortcut ?? true}
+        headerButtonMode={values.workspaceMoveHeaderButtonMode ?? "mobile_compact"}
         shortcutPreset={values.moveThreadShortcutPreset ?? "alt_m"}
         customShortcut={values.moveThreadCustomShortcut ?? "Alt+M"}
         defaultMode={values.moveThreadDefaultMode ?? "project_only"}
