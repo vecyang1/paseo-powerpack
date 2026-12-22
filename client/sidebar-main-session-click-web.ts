@@ -31,7 +31,11 @@ import { getMetroModuleList } from "./session-lineage-web";
 const ROW_PREFIX = "sidebar-workspace-row-";
 const COLLAPSE_TOGGLE_TESTID = "paseo-finder-sidebar-child-v2-toggle";
 const EVENT_HANDLED_SYM = Symbol.for("paseo.powerpack.main-session-click-handled.v1");
+const ATTENTION_EVENT_HANDLED_SYM = Symbol.for(
+  "paseo.powerpack.row-click-clear-attention.v1",
+);
 const WINDOW_GUARD_SYM = Symbol.for("paseo.powerpack.main-session-click-guard.v1");
+const ATTENTION_CLEAR_COOLDOWN_MS = 750;
 
 export interface WorkspaceTabLike {
   tabId: string;
@@ -107,13 +111,43 @@ export interface MainSessionClickRecord {
   reason: string;
 }
 
+export interface HostRuntimeClientLike {
+  clearWorkspaceAttention?: (workspaceId: string) => Promise<unknown>;
+}
+
+export interface HostRuntimeStoreLike {
+  getClient?: (serverId: string) => HostRuntimeClientLike | null | undefined;
+}
+
+export interface WorkspaceAttentionClearRecord {
+  at: string;
+  workspaceKey: string;
+  workspaceId: string;
+  statusBucket: string | null;
+  clearableAgentCount: number;
+  ok: boolean;
+  error?: string;
+}
+
+export interface WorkspaceAttentionClearResolution {
+  shouldClear: boolean;
+  reason: string;
+  statusBucket: string | null;
+  clearableAgentIds: string[];
+}
+
 export interface SidebarMainSessionClickStatus {
   installed: boolean;
   enabled: boolean;
+  attentionClearEnabled: boolean;
   layoutStoreFound: boolean;
   sessionStoreFound: boolean;
+  hostRuntimeFound: boolean;
   correctedCount: number;
+  clearedWorkspaceCount: number;
   lastClick: MainSessionClickRecord | null;
+  lastClearedWorkspace: WorkspaceAttentionClearRecord | null;
+  lastClearError: string | null;
 }
 
 export interface SidebarMainSessionClickOptions {
@@ -121,11 +155,14 @@ export interface SidebarMainSessionClickOptions {
   layoutStoreOverride?: WorkspaceLayoutStoreLike | null;
   sessionStoreOverride?: SessionStoreLike | null;
   selectionStoreOverride?: SidebarSelectionStoreLike | null;
+  hostRuntimeStoreOverride?: HostRuntimeStoreLike | null;
   isEnabled?: () => boolean;
+  isAttentionClearEnabled?: () => boolean;
 }
 
 interface MainSessionClickPrefs {
   enabled: boolean;
+  attentionClearEnabled: boolean;
   colleagues: boolean;
   includeRaceContenders: boolean;
 }
@@ -135,6 +172,12 @@ interface SharedWindowClickGuard {
   lastClick: MainSessionClickRecord | null;
   layoutStoreFound: boolean;
   sessionStoreFound: boolean;
+  hostRuntimeFound?: boolean;
+  clearedWorkspaceCount?: number;
+  lastClearedWorkspace?: WorkspaceAttentionClearRecord | null;
+  lastClearError?: string | null;
+  inFlightClearKeys?: Set<string>;
+  lastClearedAtByKey?: Map<string, number>;
   activePress: {
     workspaceKey: string;
     x: number;
@@ -151,13 +194,19 @@ let activeInstalledCount = 0;
 const cachedLayoutStoreByWindow = new WeakMap<Window, WorkspaceLayoutStoreLike>();
 const cachedSessionStoreByWindow = new WeakMap<Window, SessionStoreLike>();
 const cachedSelectionStoreByWindow = new WeakMap<Window, SidebarSelectionStoreLike>();
+const cachedHostRuntimeGetterByWindow = new WeakMap<Window, () => HostRuntimeStoreLike | null>();
 let lastStatusSnapshot: SidebarMainSessionClickStatus = {
   installed: false,
   enabled: true,
+  attentionClearEnabled: true,
   layoutStoreFound: false,
   sessionStoreFound: false,
+  hostRuntimeFound: false,
   correctedCount: 0,
+  clearedWorkspaceCount: 0,
   lastClick: null,
+  lastClearedWorkspace: null,
+  lastClearError: null,
 };
 
 function getWindowGuard(win: Window): SharedWindowClickGuard {
@@ -169,9 +218,23 @@ function getWindowGuard(win: Window): SharedWindowClickGuard {
       lastClick: null,
       layoutStoreFound: false,
       sessionStoreFound: false,
+      hostRuntimeFound: false,
+      clearedWorkspaceCount: 0,
+      lastClearedWorkspace: null,
+      lastClearError: null,
+      inFlightClearKeys: new Set<string>(),
+      lastClearedAtByKey: new Map<string, number>(),
       activePress: null,
     };
     bag[WINDOW_GUARD_SYM] = guard;
+  } else {
+    // Coexistence safety when an older copy initialized the guard before attention-clear fields existed.
+    if (guard.hostRuntimeFound === undefined) guard.hostRuntimeFound = false;
+    if (guard.clearedWorkspaceCount === undefined) guard.clearedWorkspaceCount = 0;
+    if (guard.lastClearedWorkspace === undefined) guard.lastClearedWorkspace = null;
+    if (guard.lastClearError === undefined) guard.lastClearError = null;
+    if (!guard.inFlightClearKeys) guard.inFlightClearKeys = new Set<string>();
+    if (!guard.lastClearedAtByKey) guard.lastClearedAtByKey = new Map<string, number>();
   }
   return guard;
 }
@@ -181,26 +244,43 @@ export function readMainSessionClickPrefs(win?: Window | null): MainSessionClick
     const w = resolveExplicitWebWindow<Window>(win);
     const st = w?.localStorage;
     if (!st) {
-      return { enabled: true, colleagues: true, includeRaceContenders: true };
+      return {
+        enabled: true,
+        attentionClearEnabled: true,
+        colleagues: true,
+        includeRaceContenders: true,
+      };
     }
     const raw =
       st.getItem(SIDEBAR_CHILD_SESSIONS_PREFS_KEY) ??
       st.getItem(LEGACY_SIDEBAR_CHILD_SESSIONS_PREFS_KEY);
     if (!raw) {
-      return { enabled: true, colleagues: true, includeRaceContenders: true };
+      return {
+        enabled: true,
+        attentionClearEnabled: true,
+        colleagues: true,
+        includeRaceContenders: true,
+      };
     }
     const parsed = JSON.parse(raw) as {
       mainRowOpensMainSession?: unknown;
+      clickRowClearsWorkspaceAttention?: unknown;
       colleagues?: unknown;
       includeRaceContenders?: unknown;
     };
     return {
       enabled: parsed?.mainRowOpensMainSession !== false,
+      attentionClearEnabled: parsed?.clickRowClearsWorkspaceAttention !== false,
       colleagues: parsed?.colleagues !== false,
       includeRaceContenders: parsed?.includeRaceContenders !== false,
     };
   } catch {
-    return { enabled: true, colleagues: true, includeRaceContenders: true };
+    return {
+      enabled: true,
+      attentionClearEnabled: true,
+      colleagues: true,
+      includeRaceContenders: true,
+    };
   }
 }
 
@@ -241,6 +321,154 @@ function findSidebarSelectionStore(win: Window): SidebarSelectionStoreLike | nul
     }
   }
   return null;
+}
+
+function findHostRuntimeStore(win: Window): HostRuntimeStoreLike | null {
+  const cachedGetter = cachedHostRuntimeGetterByWindow.get(win);
+  if (cachedGetter) {
+    try {
+      return cachedGetter();
+    } catch {
+      return null;
+    }
+  }
+  for (const mod of getMetroModuleList(win)) {
+    const getter = mod?.isInitialized ? mod.publicModule?.exports?.getHostRuntimeStore : null;
+    if (typeof getter === "function") {
+      const safeGetter = () => {
+        const res = (getter as () => unknown)();
+        return res && typeof (res as HostRuntimeStoreLike).getClient === "function"
+          ? (res as HostRuntimeStoreLike)
+          : null;
+      };
+      cachedHostRuntimeGetterByWindow.set(win, safeGetter);
+      try {
+        return safeGetter();
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function findWorkspaceRecord(
+  workspaces: unknown,
+  workspaceId: string,
+): Record<string, any> | null {
+  if (!workspaces) return null;
+  if (workspaces instanceof Map) {
+    const direct = workspaces.get(workspaceId);
+    if (direct && typeof direct === "object") return direct as Record<string, any>;
+  }
+  for (const ws of mapValues<Record<string, any>>(workspaces)) {
+    if (String(ws?.id ?? ws?.workspaceId ?? "") === workspaceId) return ws;
+  }
+  return null;
+}
+
+function readWorkspaceActivityStatus(activityMap: unknown, workspaceId: string): string | null {
+  if (!activityMap) return null;
+  let rec: unknown = null;
+  if (activityMap instanceof Map) {
+    rec = activityMap.get(workspaceId) ?? null;
+  } else if (typeof activityMap === "object") {
+    rec = (activityMap as Record<string, unknown>)[workspaceId] ?? null;
+  }
+  if (!rec || typeof rec !== "object") return null;
+  const st = (rec as { status?: unknown }).status;
+  return typeof st === "string" && st ? st : null;
+}
+
+/**
+ * Pure decision function: determines whether opening `workspaceKey` should issue
+ * `workspace.clear_attention.request`.
+ *
+ * Why needed: Paseo's `AgentConversationPanel` only calls `clear_agent_attention` for the single
+ * open tab, so sibling root agents or cross-workspace subagents promoted to workspace root by
+ * `resolveWorkspaceRootAgent` stay `requiresAttention: true` forever, pinning the workspace row
+ * in "Ready to review" / "Failed" even after the user clicks it. Calling Paseo's own
+ * `clearWorkspaceAttention` matches the kebab "Mark as read" action while never clearing
+ * `needs_input` / active permission prompts or `running` / `waiting` workspaces.
+ */
+export function resolveWorkspaceAttentionClearAction(input: {
+  workspaceKey: string;
+  session: Record<string, any> | null | undefined;
+}): WorkspaceAttentionClearResolution {
+  const parsed = parseRowKey(input.workspaceKey);
+  if (!parsed || !input.session || typeof input.session !== "object") {
+    return {
+      shouldClear: false,
+      reason: "missing-session-or-key",
+      statusBucket: null,
+      clearableAgentIds: [],
+    };
+  }
+  const workspace = findWorkspaceRecord(input.session.workspaces, parsed.workspaceId);
+  if (!workspace) {
+    return {
+      shouldClear: false,
+      reason: "workspace-not-found",
+      statusBucket: null,
+      clearableAgentIds: [],
+    };
+  }
+  if (readArchivedAt(workspace)) {
+    return {
+      shouldClear: false,
+      reason: "workspace-archived",
+      statusBucket: null,
+      clearableAgentIds: [],
+    };
+  }
+
+  const rawWsStatus = typeof workspace.status === "string" ? workspace.status : null;
+  const activityStatus = readWorkspaceActivityStatus(
+    input.session.workspaceAgentActivity,
+    parsed.workspaceId,
+  );
+  // Mirror Paseo's `deriveEffectiveWorkspaceStatus` (module 2245).
+  const effectiveStatus =
+    rawWsStatus && rawWsStatus !== "done"
+      ? rawWsStatus
+      : activityStatus && activityStatus !== "done"
+        ? activityStatus
+        : rawWsStatus;
+
+  if (effectiveStatus !== "attention" && effectiveStatus !== "failed") {
+    return {
+      shouldClear: false,
+      reason: `status:${effectiveStatus ?? "unknown"}`,
+      statusBucket: effectiveStatus,
+      clearableAgentIds: [],
+    };
+  }
+
+  const clearableAgentIds: string[] = [];
+  for (const agent of mapValues<Record<string, any>>(input.session.agents)) {
+    if (String(agent?.workspaceId ?? "") !== parsed.workspaceId) continue;
+    if (readArchivedAt(agent)) continue;
+    const permCount = Array.isArray(agent.pendingPermissions) ? agent.pendingPermissions.length : 0;
+    const reason = typeof agent.attentionReason === "string" ? agent.attentionReason : null;
+    if (permCount > 0 || reason === "permission") {
+      return {
+        shouldClear: false,
+        reason: "has-pending-permission",
+        statusBucket: effectiveStatus,
+        clearableAgentIds: [],
+      };
+    }
+    if (agent.requiresAttention === true && agent.id) {
+      clearableAgentIds.push(String(agent.id));
+    }
+  }
+
+  return {
+    shouldClear: true,
+    reason: clearableAgentIds.length > 0 ? "clearable-agents" : `stale-${effectiveStatus}`,
+    statusBucket: effectiveStatus,
+    clearableAgentIds,
+  };
 }
 
 function parseRowKey(key: string): { serverId: string; workspaceId: string } | null {
@@ -559,6 +787,14 @@ function markEventHandled(ev: Event): void {
   (ev as unknown as Record<symbol, boolean | undefined>)[EVENT_HANDLED_SYM] = true;
 }
 
+function isAttentionEventHandled(ev: Event): boolean {
+  return Boolean((ev as unknown as Record<symbol, boolean | undefined>)[ATTENTION_EVENT_HANDLED_SYM]);
+}
+
+function markAttentionEventHandled(ev: Event): void {
+  (ev as unknown as Record<symbol, boolean | undefined>)[ATTENTION_EVENT_HANDLED_SYM] = true;
+}
+
 export function getSidebarMainSessionClickStatus(
   winOverride?: Window | null,
 ): SidebarMainSessionClickStatus {
@@ -569,10 +805,15 @@ export function getSidebarMainSessionClickStatus(
   return {
     installed: activeInstalledCount > 0,
     enabled: prefs.enabled,
+    attentionClearEnabled: prefs.attentionClearEnabled,
     layoutStoreFound: Boolean(findWorkspaceLayoutStore(win) || guard.layoutStoreFound),
     sessionStoreFound: Boolean(findSessionStoreLocal(win) || guard.sessionStoreFound),
+    hostRuntimeFound: Boolean(findHostRuntimeStore(win) || guard.hostRuntimeFound),
     correctedCount: guard.correctedCount,
+    clearedWorkspaceCount: guard.clearedWorkspaceCount ?? 0,
     lastClick: guard.lastClick,
+    lastClearedWorkspace: guard.lastClearedWorkspace ?? null,
+    lastClearError: guard.lastClearError ?? null,
   };
 }
 
@@ -592,21 +833,104 @@ export function installSidebarMainSessionClick(
   const getLayoutStore = () => options.layoutStoreOverride ?? findWorkspaceLayoutStore(win);
   const getSessionStore = () => options.sessionStoreOverride ?? findSessionStoreLocal(win);
   const getSelectionStore = () => options.selectionStoreOverride ?? findSidebarSelectionStore(win);
+  const getHostRuntimeStore = () => options.hostRuntimeStoreOverride ?? findHostRuntimeStore(win);
 
   const updateSnapshot = () => {
     const prefs = readMainSessionClickPrefs(win);
     const hasLayoutStore = Boolean(getLayoutStore());
     const hasSessionStore = Boolean(getSessionStore());
+    const hasHostRuntime = Boolean(getHostRuntimeStore());
     guard.layoutStoreFound = hasLayoutStore;
     guard.sessionStoreFound = hasSessionStore;
+    guard.hostRuntimeFound = hasHostRuntime;
     lastStatusSnapshot = {
       installed: activeInstalledCount > 0,
       enabled: options.isEnabled ? options.isEnabled() : prefs.enabled,
+      attentionClearEnabled: options.isAttentionClearEnabled
+        ? options.isAttentionClearEnabled()
+        : prefs.attentionClearEnabled,
       layoutStoreFound: hasLayoutStore,
       sessionStoreFound: hasSessionStore,
+      hostRuntimeFound: hasHostRuntime,
       correctedCount: guard.correctedCount,
+      clearedWorkspaceCount: guard.clearedWorkspaceCount ?? 0,
       lastClick: guard.lastClick,
+      lastClearedWorkspace: guard.lastClearedWorkspace ?? null,
+      lastClearError: guard.lastClearError ?? null,
     };
+  };
+
+  const maybeClearWorkspaceAttention = (workspaceKey: string): void => {
+    const prefs = readMainSessionClickPrefs(win);
+    const enabled = options.isAttentionClearEnabled
+      ? options.isAttentionClearEnabled()
+      : prefs.attentionClearEnabled;
+    if (!enabled) return;
+
+    const parsed = parseRowKey(workspaceKey);
+    const sessionStore = getSessionStore();
+    if (!parsed || !sessionStore) return;
+    const session = sessionStore.getState()?.sessions?.[parsed.serverId] ?? null;
+    const resolution = resolveWorkspaceAttentionClearAction({ workspaceKey, session });
+    if (!resolution.shouldClear) return;
+
+    const inFlight = guard.inFlightClearKeys ?? (guard.inFlightClearKeys = new Set<string>());
+    const lastClearedAt =
+      guard.lastClearedAtByKey ?? (guard.lastClearedAtByKey = new Map<string, number>());
+    const now = Date.now();
+    if (inFlight.has(workspaceKey)) return;
+    const prevAt = lastClearedAt.get(workspaceKey) ?? 0;
+    if (now - prevAt < ATTENTION_CLEAR_COOLDOWN_MS) return;
+
+    const runtimeStore = getHostRuntimeStore();
+    const client = runtimeStore?.getClient?.(parsed.serverId);
+    if (!client || typeof client.clearWorkspaceAttention !== "function") {
+      guard.hostRuntimeFound = Boolean(runtimeStore);
+      updateSnapshot();
+      return;
+    }
+
+    guard.hostRuntimeFound = true;
+    inFlight.add(workspaceKey);
+    lastClearedAt.set(workspaceKey, now);
+    const clearableAgentCount = resolution.clearableAgentIds.length;
+
+    void Promise.resolve()
+      .then(() => client.clearWorkspaceAttention!(parsed.workspaceId))
+      .then(
+        () => {
+          guard.clearedWorkspaceCount = (guard.clearedWorkspaceCount ?? 0) + 1;
+          guard.lastClearError = null;
+          guard.lastClearedWorkspace = {
+            at: new Date().toISOString(),
+            workspaceKey,
+            workspaceId: parsed.workspaceId,
+            statusBucket: resolution.statusBucket,
+            clearableAgentCount,
+            ok: true,
+          };
+          updateSnapshot();
+        },
+        (err: unknown) => {
+          const message = err instanceof Error ? err.message : String(err);
+          guard.lastClearError = message;
+          guard.lastClearedWorkspace = {
+            at: new Date().toISOString(),
+            workspaceKey,
+            workspaceId: parsed.workspaceId,
+            statusBucket: resolution.statusBucket,
+            clearableAgentCount,
+            ok: false,
+            error: message,
+          };
+          // Clear cooldown so a retry click immediately re-attempts after transient failure.
+          lastClearedAt.delete(workspaceKey);
+          updateSnapshot();
+        },
+      )
+      .finally(() => {
+        inFlight.delete(workspaceKey);
+      });
   };
 
   const applyCorrection = (workspaceKey: string): boolean => {
@@ -783,37 +1107,51 @@ export function installSidebarMainSessionClick(
   };
 
   const onClick = (ev: MouseEvent) => {
-    if (isEventAlreadyHandled(ev)) return;
     if (typeof ev.button === "number" && ev.button !== 0) return;
     if (hasAnyModifier(ev)) return;
 
+    const alreadyRedirected = isEventAlreadyHandled(ev);
+    const alreadyCleared = isAttentionEventHandled(ev);
+    if (alreadyRedirected && alreadyCleared) return;
+
     const press = guard.activePress;
-    guard.activePress = null;
-    // Act on click ONLY when an earlier pointerdown on the same row was accepted (touch);
-    // never after a refused button press or a missing press.
+    if (!alreadyRedirected) guard.activePress = null;
+    // Act on click ONLY when an earlier pointerdown on the same row was accepted;
+    // never after a refused button press, a missing press, or a drag past the threshold.
     if (!press || !press.accepted || Date.now() - press.ts >= 1500) {
       return;
     }
-    if (press.dragged || press.corrected) {
-      markEventHandled(ev);
+    if (press.dragged) {
+      if (!alreadyRedirected) markEventHandled(ev);
       return;
     }
 
     const hit = findTargetRow(ev);
     if (!hit || hit.workspaceKey !== press.workspaceKey) return;
-    markEventHandled(ev);
-    applyCorrection(hit.workspaceKey);
+    if (!alreadyRedirected && !press.corrected) {
+      markEventHandled(ev);
+      applyCorrection(hit.workspaceKey);
+    }
+    if (!alreadyCleared) {
+      markAttentionEventHandled(ev);
+      maybeClearWorkspaceAttention(hit.workspaceKey);
+    }
   };
 
   const onKeyDown = (ev: KeyboardEvent) => {
-    if (isEventAlreadyHandled(ev)) return;
-    // Paseo 0.21.5 opens workspace rows on Enter only, not Space.
+    // Paseo 0.21.5+ opens workspace rows on Enter only, not Space.
     if (ev.key !== "Enter") return;
     if (hasAnyModifier(ev)) return;
     const hit = findTargetRow(ev);
     if (!hit) return;
-    markEventHandled(ev);
-    applyCorrection(hit.workspaceKey);
+    if (!isEventAlreadyHandled(ev)) {
+      markEventHandled(ev);
+      applyCorrection(hit.workspaceKey);
+    }
+    if (!isAttentionEventHandled(ev)) {
+      markAttentionEventHandled(ev);
+      maybeClearWorkspaceAttention(hit.workspaceKey);
+    }
   };
 
   const onPointerCancel = () => {

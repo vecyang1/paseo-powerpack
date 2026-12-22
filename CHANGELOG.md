@@ -1,5 +1,10 @@
 # Changelog — Paseo Powerpack (`file-inspector-finder`)
 
+## [1.10.6] - 2026-12-22
+
+### Fixed
+- **Sidebar workspace click clears whole-workspace attention (`client/sidebar-main-session-click-web.ts`)**: Paseo only sends `clear_agent_attention` for the single focused agent tab when opening a workspace, leaving sibling root threads and cross-workspace subagents promoted to workspace root stuck with `requiresAttention: true` so the row remains in `Ready to review` / `Failed` even after clicking. Non-dragged primary clicks and `Enter` presses on `Ready to review` or `Failed` workspace rows now invoke Paseo's `workspace.clear_attention.request` (`clearWorkspaceAttention`) once per workspace with cooldown dedupe, coexistence safety, and strict permission-prompt exclusion (`needs_input` / pending permissions are never cleared). Added toggle `clickRowClearsWorkspaceAttention` (default on) and live `clear-attn` telemetry under Settings → Sub-sessions in the sidebar.
+
 ## [1.10.5] - 2026-12-21
 
 ### Added

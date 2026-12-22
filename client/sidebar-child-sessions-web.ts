@@ -155,6 +155,8 @@ export interface SidebarChildSessionsPrefs {
   defaultState?: SidebarChildDefaultState;
   /** Whether clicking a main session row switches back to the main session tab. */
   mainRowOpensMainSession?: boolean;
+  /** Whether clicking a Ready-to-review or Failed workspace row clears all clearable attention in that workspace. */
+  clickRowClearsWorkspaceAttention?: boolean;
   /** Snapshot of the legacy settings key preserved on first migration for rollback. */
   legacyKeyBackup?: Record<string, unknown> | null;
 }
@@ -297,6 +299,7 @@ const DEFAULT_PREFS: SidebarChildSessionsPrefs = {
   includeRaceContenders: true,
   defaultState: "collapsed",
   mainRowOpensMainSession: true,
+  clickRowClearsWorkspaceAttention: true,
   legacyKeyBackup: null,
 };
 
@@ -365,6 +368,7 @@ export function readSidebarChildSessionsPrefs(win?: Window | null): SidebarChild
         includeRaceContenders: value.includeRaceContenders !== false,
         defaultState: normalizeSidebarChildDefaultState(value.defaultState),
         mainRowOpensMainSession: value.mainRowOpensMainSession !== false,
+        clickRowClearsWorkspaceAttention: value.clickRowClearsWorkspaceAttention !== false,
         legacyKeyBackup:
           value.legacyKeyBackup && typeof value.legacyKeyBackup === "object"
             ? (value.legacyKeyBackup as Record<string, unknown>)
@@ -396,6 +400,7 @@ export function readSidebarChildSessionsPrefs(win?: Window | null): SidebarChild
         includeRaceContenders: legacyObj.includeRaceContenders !== false,
         defaultState: "collapsed",
         mainRowOpensMainSession: true,
+        clickRowClearsWorkspaceAttention: true,
         legacyKeyBackup: disabledByV2 ? null : { ...legacyObj },
       };
       try {
@@ -445,6 +450,10 @@ export function syncSidebarChildSessionsPrefs(
       prefs.mainRowOpensMainSession !== undefined
         ? prefs.mainRowOpensMainSession !== false
         : prev.mainRowOpensMainSession !== false,
+    clickRowClearsWorkspaceAttention:
+      prefs.clickRowClearsWorkspaceAttention !== undefined
+        ? prefs.clickRowClearsWorkspaceAttention !== false
+        : prev.clickRowClearsWorkspaceAttention !== false,
     legacyKeyBackup:
       prefs.legacyKeyBackup !== undefined ? prefs.legacyKeyBackup : prev.legacyKeyBackup ?? null,
   };
@@ -3590,6 +3599,8 @@ function publish(status: SidebarChildSessionsStatus, win?: Window | null): void 
     prev.prefs.includeRaceContenders !== status.prefs.includeRaceContenders ||
     prev.prefs.defaultState !== status.prefs.defaultState ||
     prev.prefs.mainRowOpensMainSession !== status.prefs.mainRowOpensMainSession ||
+    prev.prefs.clickRowClearsWorkspaceAttention !==
+      status.prefs.clickRowClearsWorkspaceAttention ||
     prev.modelIconsShown !== status.modelIconsShown ||
     prev.modelBadgesShown !== status.modelBadgesShown ||
     prev.clearedCount !== status.clearedCount ||
@@ -3743,8 +3754,8 @@ export function runSidebarChildSessionsSelfTest(docOverride?: Document | null): 
     detail: !mainClickOk
       ? "on · Paseo layout store not found"
       : lastMainClick
-        ? `${mainClickStatus.enabled ? "on" : "off"} · ${mainClickStatus.correctedCount} corrected · last: would have shown "${lastMainClick.wouldHaveShownTitle}" -> showed "${lastMainClick.shownTitle}" (${lastMainClick.action})`
-        : `${mainClickStatus.enabled ? "on" : "off"} · ${mainClickStatus.correctedCount} corrected · no main-row click redirected yet`,
+        ? `${mainClickStatus.enabled ? "on" : "off"} · ${mainClickStatus.correctedCount} corrected · clear-attn=${mainClickStatus.attentionClearEnabled ? "on" : "off"} (${mainClickStatus.clearedWorkspaceCount} cleared) · last: would have shown "${lastMainClick.wouldHaveShownTitle}" -> showed "${lastMainClick.shownTitle}" (${lastMainClick.action})`
+        : `${mainClickStatus.enabled ? "on" : "off"} · ${mainClickStatus.correctedCount} corrected · clear-attn=${mainClickStatus.attentionClearEnabled ? "on" : "off"} (${mainClickStatus.clearedWorkspaceCount} cleared) · no main-row click redirected yet`,
   });
   if (!doc) return checks;
   const tops = new Map<string, number>();
