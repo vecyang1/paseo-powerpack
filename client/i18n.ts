@@ -620,6 +620,9 @@ export const enMessages = {
     sidebarChildMainRowOpensMainLabel: "Clicking a main session always opens the main session",
     sidebarChildMainRowOpensMainHint:
       "When a workspace's last focused tab was a sub-session, clicking its main row in the sidebar opens the main session tab instead.",
+    sidebarChildClickClearsAttentionLabel: "Clicking a Ready-to-review or Failed row marks the whole workspace read",
+    sidebarChildClickClearsAttentionHint:
+      "Clears unread attention on sibling threads and cross-workspace subagents inside the clicked workspace (never clears active permission prompts), so the row moves down to Done.",
     sidebarChildCollapseAllBtn: "Collapse all",
     sidebarChildLegacyExhaustedNotice:
       "An older remote copy turned its sidebar switch back on after three attempts. This copy stood down to prevent flashing; update the remote host's plugin to take over.",
@@ -1356,6 +1359,9 @@ export const zhMessages: PluginMessageCatalog = {
     sidebarChildMainRowOpensMainLabel: "点击主会话行始终打开主会话",
     sidebarChildMainRowOpensMainHint:
       "当工作区上次停留在子会话标签页时，点击侧边栏主会话行直接切回主会话，而不再先打开子会话。",
+    sidebarChildClickClearsAttentionLabel: "点击待审核或失败会话行时将整个工作区标为已读",
+    sidebarChildClickClearsAttentionHint:
+      "点击后同时清除该工作区内其他同级会话和跨工作区子会话的未读提醒（跳过待审批权限提示），让该行正常落回已完成分组。",
     sidebarChildCollapseAllBtn: "全部折叠",
     sidebarChildLegacyExhaustedNotice:
       "远端旧版本副本在三次关闭后仍重新打开了它的侧边栏开关。本副本已退让以避免闪烁；请更新远端主机上的插件后接管。",

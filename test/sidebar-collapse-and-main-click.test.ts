@@ -9,6 +9,7 @@ import {
   getSidebarMainSessionClickStatus,
   installSidebarMainSessionClick,
   resolveMainSessionClickAction,
+  resolveWorkspaceAttentionClearAction,
   type WorkspaceLayoutStateLike,
 } from "../client/sidebar-main-session-click-web";
 import { getCatalogForLocale } from "../client/i18n";
@@ -2266,5 +2267,238 @@ test("S7: classifyHiddenSubsessionAlert ignores dead status field so looked-at f
     assert.equal(toggle.textContent, "1");
   } finally {
     dispose();
+  }
+});
+
+test("S8: resolveWorkspaceAttentionClearAction handles multi-agent, cross-workspace subagents, failed, permission, and running states", () => {
+  // Exact shape of wks_1b8111dfe257c831 (main tab read, 2 cross-workspace subagents unread)
+  const crossWs = resolveWorkspaceAttentionClearAction({
+    workspaceKey: "srv_1:ws-cross",
+    session: {
+      workspaces: new Map([["ws-cross", { id: "ws-cross", status: "attention" }]]),
+      agents: new Map([
+        ["main-read", { id: "main-read", workspaceId: "ws-cross", requiresAttention: false, attentionReason: null }],
+        ["qa-unread", { id: "qa-unread", workspaceId: "ws-cross", parentAgentId: "other-root", requiresAttention: true, attentionReason: "finished" }],
+        ["rev-unread", { id: "rev-unread", workspaceId: "ws-cross", parentAgentId: "other-root", requiresAttention: true, attentionReason: "finished" }],
+      ]),
+    },
+  });
+  assert.equal(crossWs.shouldClear, true);
+  assert.equal(crossWs.statusBucket, "attention");
+  assert.deepEqual(crossWs.clearableAgentIds, ["qa-unread", "rev-unread"]);
+
+  // Exact shape of workspaceActivity fallback when workspace.status is still "done"
+  const fromActivity = resolveWorkspaceAttentionClearAction({
+    workspaceKey: "srv_1:ws-act",
+    session: {
+      workspaces: new Map([["ws-act", { id: "ws-act", status: "done" }]]),
+      workspaceAgentActivity: new Map([["ws-act", { status: "attention" }]]),
+      agents: new Map([
+        ["sib-unread", { id: "sib-unread", workspaceId: "ws-act", requiresAttention: true, attentionReason: "finished" }],
+      ]),
+    },
+  });
+  assert.equal(fromActivity.shouldClear, true);
+  assert.equal(fromActivity.statusBucket, "attention");
+
+  // Failed workspace is clearable (matches Paseo resolveWorkspaceReadStateFlags)
+  const failedWs = resolveWorkspaceAttentionClearAction({
+    workspaceKey: "srv_1:ws-fail",
+    session: {
+      workspaces: new Map([["ws-fail", { id: "ws-fail", status: "failed" }]]),
+      agents: new Map([
+        ["err-root", { id: "err-root", workspaceId: "ws-fail", requiresAttention: true, attentionReason: "error" }],
+      ]),
+    },
+  });
+  assert.equal(failedWs.shouldClear, true);
+  assert.equal(failedWs.statusBucket, "failed");
+
+  // Active permission prompt MUST NEVER be cleared
+  const permWs = resolveWorkspaceAttentionClearAction({
+    workspaceKey: "srv_1:ws-perm",
+    session: {
+      workspaces: new Map([["ws-perm", { id: "ws-perm", status: "attention" }]]),
+      agents: new Map([
+        ["perm-agent", { id: "perm-agent", workspaceId: "ws-perm", requiresAttention: true, attentionReason: "permission", pendingPermissions: [{ id: "p1" }] }],
+      ]),
+    },
+  });
+  assert.equal(permWs.shouldClear, false);
+  assert.equal(permWs.reason, "has-pending-permission");
+
+  // Running, waiting, needs_input, done, and archived workspaces must stay untouched
+  for (const st of ["running", "waiting", "needs_input", "done"]) {
+    const res = resolveWorkspaceAttentionClearAction({
+      workspaceKey: "srv_1:ws-st",
+      session: {
+        workspaces: new Map([["ws-st", { id: "ws-st", status: st }]]),
+        agents: new Map([["a1", { id: "a1", workspaceId: "ws-st", requiresAttention: true, attentionReason: "finished" }]]),
+      },
+    });
+    assert.equal(res.shouldClear, false, `S8: status=${st} must not clear`);
+  }
+  const arch = resolveWorkspaceAttentionClearAction({
+    workspaceKey: "srv_1:ws-arch",
+    session: {
+      workspaces: new Map([["ws-arch", { id: "ws-arch", status: "attention", archivedAt: "2026-12-20T00:00:00Z" }]]),
+      agents: new Map(),
+    },
+  });
+  assert.equal(arch.shouldClear, false);
+});
+
+test("S9: clicking a Ready-to-review or Failed workspace row clears whole-workspace attention safely and respects drags, nested controls, coexistence, and prefs", async () => {
+  const env = createFakeDomEnv({ initialPath: "/workspace/ws-cross/agent/main-read" });
+  const list = new FakeNode("div");
+  list.setAttribute("data-testid", "sidebar-workspace-list-status");
+  env.body.appendChild(list);
+
+  const crossDom = env.addPaseo0215Row(list, "srv_1", "ws-cross");
+  const sibDom = env.addPaseo0215Row(list, "srv_1", "ws-sib");
+  const permDom = env.addPaseo0215Row(list, "srv_1", "ws-perm");
+  const subRedirectDom = env.addPaseo0215Row(list, "srv_1", "ws-redir");
+
+  const clearedCalls: string[] = [];
+  let failNext = false;
+  const hostRuntimeStore = {
+    getClient: (serverId: string) =>
+      serverId === "srv_1"
+        ? {
+            clearWorkspaceAttention: async (workspaceId: string) => {
+              clearedCalls.push(workspaceId);
+              if (failNext) {
+                failNext = false;
+                throw new Error("network hiccup");
+              }
+            },
+          }
+        : null,
+  };
+
+  const sessionStore = {
+    getState: () => ({
+      sessions: {
+        srv_1: {
+          hasHydratedAgents: true,
+          workspaces: new Map([
+            ["ws-cross", { id: "ws-cross", status: "attention" }],
+            ["ws-sib", { id: "ws-sib", status: "attention" }],
+            ["ws-perm", { id: "ws-perm", status: "attention" }],
+            ["ws-redir", { id: "ws-redir", status: "attention" }],
+          ]),
+          agents: new Map([
+            ["main-read", { id: "main-read", workspaceId: "ws-cross", requiresAttention: false, attentionReason: null }],
+            ["qa-unread", { id: "qa-unread", workspaceId: "ws-cross", parentAgentId: "ext-parent", requiresAttention: true, attentionReason: "finished" }],
+            ["sib-read", { id: "sib-read", workspaceId: "ws-sib", requiresAttention: false, attentionReason: null }],
+            ["sib-unread", { id: "sib-unread", workspaceId: "ws-sib", requiresAttention: true, attentionReason: "finished" }],
+            ["perm-a", { id: "perm-a", workspaceId: "ws-perm", requiresAttention: true, attentionReason: "permission", pendingPermissions: [{ id: "p1" }] }],
+            ["r-main", { id: "r-main", workspaceId: "ws-redir", requiresAttention: false, attentionReason: null }],
+            ["r-sub", { id: "r-sub", workspaceId: "ws-redir", parentAgentId: "r-main", requiresAttention: true, attentionReason: "finished" }],
+          ]),
+        },
+      },
+    }),
+  };
+
+  const redirPane = {
+    id: "pane-1",
+    tabs: [
+      { tabId: "tab-r-main", target: { kind: "agent", agentId: "r-main" } },
+      { tabId: "tab-r-sub", target: { kind: "agent", agentId: "r-sub" } },
+    ],
+    focusedTabId: "tab-r-sub",
+  };
+  const layoutStore = {
+    getState: () => ({
+      layoutByWorkspace: {
+        "srv_1:ws-redir": { root: { kind: "pane", pane: redirPane }, focusedPaneId: "pane-1" },
+      },
+      focusTab: (_wsKey: string, tabId: string) => {
+        redirPane.focusedTabId = tabId;
+      },
+    }),
+  };
+
+  const d1 = installSidebarMainSessionClick(env.doc, {
+    win: env.win,
+    layoutStoreOverride: layoutStore,
+    sessionStoreOverride: sessionStore as never,
+    hostRuntimeStoreOverride: hostRuntimeStore,
+  });
+  const d2 = installSidebarMainSessionClick(env.doc, {
+    win: env.win,
+    layoutStoreOverride: layoutStore,
+    sessionStoreOverride: sessionStore as never,
+    hostRuntimeStoreOverride: hostRuntimeStore,
+  });
+  const flush = () => new Promise((r) => setTimeout(r, 10));
+
+  try {
+    // 1. Clicking ws-cross clears workspace attention exactly once even with 2 copies mounted.
+    env.dispatchEventOn(crossDom.contentCol, "pointerdown", { button: 0, clientX: 20, clientY: 20 });
+    env.dispatchEventOn(crossDom.contentCol, "click", { button: 0, clientX: 20, clientY: 20 });
+    await flush();
+    assert.deepEqual(clearedCalls, ["ws-cross"], "S9: single clearWorkspaceAttention call across 2 copies");
+
+    // 2. Immediate repeat click inside cooldown does not spam the RPC.
+    env.dispatchEventOn(crossDom.contentCol, "pointerdown", { button: 0, clientX: 20, clientY: 20 });
+    env.dispatchEventOn(crossDom.contentCol, "click", { button: 0, clientX: 20, clientY: 20 });
+    await flush();
+    assert.deepEqual(clearedCalls, ["ws-cross"], "S9: cooldown dedupes immediate double-click");
+
+    // 3. Mouse drag past 6px NEVER clears workspace attention.
+    env.dispatchEventOn(sibDom.contentCol, "pointerdown", { button: 0, clientX: 20, clientY: 20 });
+    env.dispatchEventOn(sibDom.contentCol, "pointermove", { button: 0, clientX: 20, clientY: 40 });
+    env.dispatchEventOn(sibDom.contentCol, "click", { button: 0, clientX: 20, clientY: 40 });
+    await flush();
+    assert.deepEqual(clearedCalls, ["ws-cross"], "S9: drag must not mark workspace read");
+
+    // 4. Nested kebab / permission-gated row NEVER clears.
+    const kebab = new FakeNode("div");
+    kebab.setAttribute("data-testid", "sidebar-workspace-kebab-srv_1:ws-sib");
+    sibDom.row.appendChild(kebab);
+    env.dispatchEventOn(kebab, "pointerdown", { button: 0 });
+    env.dispatchEventOn(kebab, "click", { button: 0 });
+    env.dispatchEventOn(permDom.contentCol, "pointerdown", { button: 0 });
+    env.dispatchEventOn(permDom.contentCol, "click", { button: 0 });
+    await flush();
+    assert.deepEqual(clearedCalls, ["ws-cross"], "S9: kebab and permission rows must stay untouched");
+
+    // 5. Row whose pointerdown redirected sub-session -> main tab STILL clears workspace attention on click.
+    env.dispatchEventOn(subRedirectDom.contentCol, "pointerdown", { button: 0 });
+    env.dispatchEventOn(subRedirectDom.contentCol, "click", { button: 0 });
+    await flush();
+    assert.equal(redirPane.focusedTabId, "tab-r-main", "S9: main-row click still redirects to main tab");
+    assert.deepEqual(clearedCalls, ["ws-cross", "ws-redir"], "S9: redirected click still clears unread sub-session");
+
+    // 6. Enter keydown clears workspace attention too; rejected promise records lastClearError and clears cooldown.
+    failNext = true;
+    env.dispatchEventOn(sibDom.row, "keydown", { key: "Enter" });
+    await flush();
+    assert.deepEqual(clearedCalls, ["ws-cross", "ws-redir", "ws-sib"]);
+    const stAfterErr = getSidebarMainSessionClickStatus(env.win);
+    assert.equal(stAfterErr.lastClearError, "network hiccup");
+    assert.equal(stAfterErr.clearedWorkspaceCount, 2);
+
+    // Retry immediately succeeds because failure released the cooldown.
+    env.dispatchEventOn(sibDom.row, "keydown", { key: "Enter" });
+    await flush();
+    assert.deepEqual(clearedCalls, ["ws-cross", "ws-redir", "ws-sib", "ws-sib"]);
+    assert.equal(getSidebarMainSessionClickStatus(env.win).clearedWorkspaceCount, 3);
+    assert.equal(getSidebarMainSessionClickStatus(env.win).lastClearError, null);
+
+    // 7. Turning off clickRowClearsWorkspaceAttention disables clearing independently.
+    env.win.localStorage.setItem(
+      scsWeb.SIDEBAR_CHILD_SESSIONS_PREFS_KEY,
+      JSON.stringify({ enabled: true, mainRowOpensMainSession: true, clickRowClearsWorkspaceAttention: false }),
+    );
+    const beforeDisabled = clearedCalls.length;
+    env.dispatchEventOn(sibDom.row, "keydown", { key: "Enter" });
+    await flush();
+    assert.equal(clearedCalls.length, beforeDisabled, "S9: pref toggle off stops clearing");
+  } finally {
+    d1();
+    d2();
   }
 });

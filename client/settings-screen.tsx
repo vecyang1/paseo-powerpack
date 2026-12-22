@@ -4623,6 +4623,16 @@ export function FinderPluginSettingsScreen({ theme, layout }: PluginSurfaceProps
           }}
         />
         <SettingsSwitch
+          label={t("settings.sidebarChildClickClearsAttentionLabel")}
+          hint={t("settings.sidebarChildClickClearsAttentionHint")}
+          value={sidebarChildStatus?.prefs.clickRowClearsWorkspaceAttention !== false}
+          onValueChange={(next) => {
+            syncSidebarChildSessionsPrefs({ clickRowClearsWorkspaceAttention: next });
+            setSidebarChildStatus(getSidebarChildSessionsStatus());
+            setSidebarChildChecks(null);
+          }}
+        />
+        <SettingsSwitch
           label={t("settings.sidebarChildTabsLabel")}
           hint={t("settings.sidebarChildTabsHint")}
           value={sidebarChildStatus?.prefs.tabChildren ?? true}
@@ -4690,7 +4700,7 @@ export function FinderPluginSettingsScreen({ theme, layout }: PluginSurfaceProps
           <Text style={styles.label}>
             {t("settings.sidebarChildStatusPrefix")}{" "}
             {sidebarChildStatus
-              ? `${sidebarChildStatus.prefs.enabled ? "on" : "off"} · default=${normalizeSidebarChildDefaultState(sidebarChildStatus.prefs.defaultState)} · collapsed=${sidebarChildStatus.collapsedParentCount ?? 0} · expanded=${sidebarChildStatus.expandedParentCount ?? 0} · toggles=${sidebarChildStatus.togglesOnScreen ?? 0} · blocks=${sidebarChildStatus.blocksOnScreen ?? 0} · main-row-click=${sidebarChildStatus.prefs.mainRowOpensMainSession !== false ? "on" : "off"} (${getSidebarMainSessionClickStatus().correctedCount} corrected) · owner=${sidebarChildStatus.conflict?.mode === "stood-down" ? "older copy (stood down)" : "this copy"} · old-switch=${sidebarChildStatus.legacySwitchOff === true ? "off" : sidebarChildStatus.legacySwitchOff === false ? "not off" : "unknown"} · store=${sidebarChildStatus.storeFound ? "found" : "missing"} · nested workspaces=${sidebarChildStatus.nested.length} · tab sub-sessions=${sidebarChildStatus.tabRows.reduce((n, r) => n + r.count, 0)} · model icons=${normalizeSubsessionModelIconMode(sidebarChildStatus.prefs.modelIcons)} (${sidebarChildStatus.modelIconsShown ?? 0} shown · ${sidebarChildStatus.crossModelCount ?? 0} cross-model) · model badges=${normalizeSubsessionModelBadgeMode(sidebarChildStatus.prefs.modelBadges)} (${sidebarChildStatus.modelBadgesShown ?? 0} shown) · cleared=${dismissedChildEntries.filter((e) => e.kind === "paseo-child").length}/${dismissedChildEntries.filter((e) => e.kind !== "paseo-child").length} (paseo/internal) · team-protected=${sidebarChildStatus.teamProtectedCount ?? 0} · race-nested=${sidebarChildStatus.raceNestedCount ?? 0} · kept at top=${sidebarChildStatus.skipped.length} · render ${sidebarChildStatus.renderMs} ms`
+              ? `${sidebarChildStatus.prefs.enabled ? "on" : "off"} · default=${normalizeSidebarChildDefaultState(sidebarChildStatus.prefs.defaultState)} · collapsed=${sidebarChildStatus.collapsedParentCount ?? 0} · expanded=${sidebarChildStatus.expandedParentCount ?? 0} · toggles=${sidebarChildStatus.togglesOnScreen ?? 0} · blocks=${sidebarChildStatus.blocksOnScreen ?? 0} · main-row-click=${sidebarChildStatus.prefs.mainRowOpensMainSession !== false ? "on" : "off"} (${getSidebarMainSessionClickStatus().correctedCount} corrected) · clear-attn=${sidebarChildStatus.prefs.clickRowClearsWorkspaceAttention !== false ? "on" : "off"} (${getSidebarMainSessionClickStatus().clearedWorkspaceCount} cleared${getSidebarMainSessionClickStatus().lastClearError ? ` · err=${getSidebarMainSessionClickStatus().lastClearError}` : ""}) · owner=${sidebarChildStatus.conflict?.mode === "stood-down" ? "older copy (stood down)" : "this copy"} · old-switch=${sidebarChildStatus.legacySwitchOff === true ? "off" : sidebarChildStatus.legacySwitchOff === false ? "not off" : "unknown"} · store=${sidebarChildStatus.storeFound ? "found" : "missing"} · nested workspaces=${sidebarChildStatus.nested.length} · tab sub-sessions=${sidebarChildStatus.tabRows.reduce((n, r) => n + r.count, 0)} · model icons=${normalizeSubsessionModelIconMode(sidebarChildStatus.prefs.modelIcons)} (${sidebarChildStatus.modelIconsShown ?? 0} shown · ${sidebarChildStatus.crossModelCount ?? 0} cross-model) · model badges=${normalizeSubsessionModelBadgeMode(sidebarChildStatus.prefs.modelBadges)} (${sidebarChildStatus.modelBadgesShown ?? 0} shown) · cleared=${dismissedChildEntries.filter((e) => e.kind === "paseo-child").length}/${dismissedChildEntries.filter((e) => e.kind !== "paseo-child").length} (paseo/internal) · team-protected=${sidebarChildStatus.teamProtectedCount ?? 0} · race-nested=${sidebarChildStatus.raceNestedCount ?? 0} · kept at top=${sidebarChildStatus.skipped.length} · render ${sidebarChildStatus.renderMs} ms`
               : "-"}
           </Text>
           {sidebarChildStatus?.legacyDisableExhausted ? (
@@ -4787,6 +4797,7 @@ export function FinderPluginSettingsScreen({ theme, layout }: PluginSurfaceProps
                   includeRaceContenders: true,
                   defaultState: "collapsed",
                   mainRowOpensMainSession: true,
+                  clickRowClearsWorkspaceAttention: true,
                 });
                 setSidebarChildStatus(getSidebarChildSessionsStatus());
                 setSidebarChildChecks(null);
