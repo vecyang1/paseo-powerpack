@@ -1,5 +1,10 @@
 # Changelog — Paseo Powerpack (`file-inspector-finder`)
 
+## [1.10.7] - 2026-12-23
+
+### Added
+- **Slack/manual intake policy and reply verbosity controls in Task Decisions Settings (`client/intake-decisions-settings-section.tsx`, `server/intake-decisions-handlers.ts`, `shared/intake-decisions-contracts.ts`)**: Exposed `includeHumanCreated`, `slackIntakePolicy` (`explicit_opt_in` / `off` / `strict_auto`), and `slackReplyVerbosity` (`compact` / `silent` / `full`) from `readLocalIntakeConfig` in the `finder.manage_intake_decisions` RPC response. Added bilingual EN/ZH status readback and interactive cycle buttons (`intake-slack-policy-cycle-btn`, `intake-slack-verbosity-cycle-btn`) that persist updates via `tune_config`, plus unit tests covering default and override config readback (`test/intake-decisions.test.ts`).
+
 ## [1.10.6] - 2026-12-22
 
 ### Fixed

@@ -252,6 +252,73 @@ export function IntakeDecisionsSettingsSection({
       .finally(() => setBusy(false));
   };
 
+  const cycleSlackPolicy = () => {
+    if (busy) return;
+    const cur = snap?.slackIntakePolicy ?? "explicit_opt_in";
+    const order = ["explicit_opt_in", "off", "strict_auto"];
+    const next = order[(order.indexOf(cur) + 1) % order.length] ?? "explicit_opt_in";
+    const labelsZh: Record<string, string> = {
+      explicit_opt_in: "仅显式 @agent",
+      off: "关闭接管",
+      strict_auto: "自动接管",
+    };
+    const labelsEn: Record<string, string> = {
+      explicit_opt_in: "opt-in @agent",
+      off: "off",
+      strict_auto: "strict auto",
+    };
+    setBusy(true);
+    void callDecisions({
+      action: "tune_config",
+      configAction: "set",
+      configKey: "slack_intake_policy",
+      configValue: JSON.stringify(next),
+    })
+      .then((res) => {
+        setSnap(res);
+        toast.show(
+          isZh
+            ? `Slack/人工任务接管策略已切换为 ${labelsZh[next] ?? next}`
+            : `Slack/manual intake policy set to ${labelsEn[next] ?? next}`,
+        );
+      })
+      .catch((err: unknown) => {
+        toast.show(err instanceof Error ? err.message : String(err), { variant: "error" });
+      })
+      .finally(() => setBusy(false));
+  };
+
+  const cycleSlackReplyVerbosity = () => {
+    if (busy) return;
+    const cur = snap?.slackReplyVerbosity ?? "compact";
+    const order = ["compact", "silent", "full"];
+    const next = order[(order.indexOf(cur) + 1) % order.length] ?? "compact";
+    const labelsZh: Record<string, string> = {
+      compact: "精简",
+      silent: "静默",
+      full: "完整报告",
+    };
+    setBusy(true);
+    void callDecisions({
+      action: "tune_config",
+      configAction: "set",
+      configKey: "slack_reply_verbosity",
+      configValue: JSON.stringify(next),
+    })
+      .then((res) => {
+        setSnap(res);
+        toast.show(
+          isZh
+            ? `Slack 回帖模式已切换为 ${labelsZh[next] ?? next}`
+            : `Slack reply verbosity set to ${next}`,
+        );
+      })
+      .catch((err: unknown) => {
+        toast.show(err instanceof Error ? err.message : String(err), { variant: "error" });
+      })
+      .finally(() => setBusy(false));
+  };
+
   const runMetaEvolve = (dryRun: boolean) => {
     if (busy) return;
     const windowDays = snap?.metaEvolutionWindowDays ?? snap?.metaEvolution?.windowDays ?? 30;
@@ -378,6 +445,24 @@ export function IntakeDecisionsSettingsSection({
 
   const externalEnabled = snap?.externalScanEnabled ?? true;
   const sourcesSummary = (snap?.includeSources ?? []).join(" / ") || "-";
+  const slackIntakePolicy = snap?.slackIntakePolicy ?? "explicit_opt_in";
+  const slackReplyVerbosity = snap?.slackReplyVerbosity ?? "compact";
+  const includeHumanCreated = snap?.includeHumanCreated ?? false;
+  const slackPolicyLabelZh: Record<string, string> = {
+    explicit_opt_in: "仅显式 @agent",
+    off: "关闭接管",
+    strict_auto: "自动接管",
+  };
+  const slackPolicyLabelEn: Record<string, string> = {
+    explicit_opt_in: "opt-in @agent",
+    off: "off",
+    strict_auto: "strict auto",
+  };
+  const slackVerbosityLabelZh: Record<string, string> = {
+    compact: "精简",
+    silent: "静默",
+    full: "完整报告",
+  };
   const ossPolicy = snap?.githubOssTriggerPolicy ?? "strict_actionable";
   const botMinSev = snap?.githubPrBotMinSeverity ?? "p2";
   const emailOssFb = snap?.githubEmailOssFallback ?? false;
@@ -451,6 +536,12 @@ export function IntakeDecisionsSettingsSection({
               : `Meta-evolution dry-run (read-only): ${metaPreview.candidatesTotal} candidates · ${metaPreview.readyBatchesCount}/${metaPreview.ownerBatchesCount} ready batches${metaPreviewBatchesEn ? ` (${metaPreviewBatchesEn})` : ""} · ${metaPreview.availableSlots}/${metaPreview.maxOpenMetaTasks} slots free · ${metaPreview.humanDecisionCount} human decisions`}
           </Text>
         ) : null}
+
+        <Text style={styles.detail} testID="intake-slack-policy-status">
+          {isZh
+            ? `Slack/人工任务接管：${slackPolicyLabelZh[slackIntakePolicy] ?? slackIntakePolicy}（人工手建纳入：${includeHumanCreated ? "开" : "关"}） · Slack 回帖：${slackVerbosityLabelZh[slackReplyVerbosity] ?? slackReplyVerbosity}`
+            : `Slack/manual intake: ${slackPolicyLabelEn[slackIntakePolicy] ?? slackIntakePolicy} (human created: ${includeHumanCreated ? "on" : "off"}) · Slack replies: ${slackReplyVerbosity}`}
+        </Text>
 
         <Text style={styles.detail}>
           {isZh
@@ -592,6 +683,32 @@ export function IntakeDecisionsSettingsSection({
               {isZh
                 ? `GitHub 周期：${snap?.githubScanIntervalMinutes ?? 15}m`
                 : `GitHub Interval: ${snap?.githubScanIntervalMinutes ?? 15}m`}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            style={styles.secondaryBtn}
+            disabled={busy}
+            onPress={cycleSlackPolicy}
+            testID="intake-slack-policy-cycle-btn"
+          >
+            <Text style={styles.secondaryBtnText}>
+              {isZh
+                ? `Slack 接管：${slackPolicyLabelZh[slackIntakePolicy] ?? slackIntakePolicy}`
+                : `Slack Intake: ${slackPolicyLabelEn[slackIntakePolicy] ?? slackIntakePolicy}`}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            style={styles.secondaryBtn}
+            disabled={busy}
+            onPress={cycleSlackReplyVerbosity}
+            testID="intake-slack-verbosity-cycle-btn"
+          >
+            <Text style={styles.secondaryBtnText}>
+              {isZh
+                ? `Slack 回帖：${slackVerbosityLabelZh[slackReplyVerbosity] ?? slackReplyVerbosity}`
+                : `Slack Replies: ${slackReplyVerbosity}`}
             </Text>
           </Pressable>
 

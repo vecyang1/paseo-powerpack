@@ -187,6 +187,9 @@ async function readLocalIntakeConfig(intakeHome: string): Promise<{
   maxConcurrent: number;
   externalScanEnabled: boolean;
   includeSources: string[];
+  includeHumanCreated: boolean;
+  slackIntakePolicy: string;
+  slackReplyVerbosity: string;
   githubScanIntervalMinutes: number;
   emailScanIntervalMinutes: number;
   githubOssTriggerPolicy: string;
@@ -214,6 +217,10 @@ async function readLocalIntakeConfig(intakeHome: string): Promise<{
     externalScanEnabled:
       typeof raw.external_scan_enabled === "boolean" ? raw.external_scan_enabled : true,
     includeSources,
+    includeHumanCreated:
+      typeof raw.include_human_created === "boolean" ? raw.include_human_created : false,
+    slackIntakePolicy: asString(raw.slack_intake_policy, "explicit_opt_in"),
+    slackReplyVerbosity: asString(raw.slack_reply_verbosity, "compact"),
     githubScanIntervalMinutes: asNumber(raw.github_scan_interval_minutes, 15),
     emailScanIntervalMinutes: asNumber(raw.email_scan_interval_minutes, 120),
     githubOssTriggerPolicy: asString(raw.github_oss_trigger_policy, "strict_actionable"),
@@ -540,6 +547,9 @@ export async function handleManageIntakeDecisions(
         maxConcurrent: fallbackCfg.maxConcurrent,
         externalScanEnabled: fallbackCfg.externalScanEnabled,
         includeSources: fallbackCfg.includeSources,
+        includeHumanCreated: fallbackCfg.includeHumanCreated,
+        slackIntakePolicy: fallbackCfg.slackIntakePolicy,
+        slackReplyVerbosity: fallbackCfg.slackReplyVerbosity,
         githubScanIntervalMinutes: fallbackCfg.githubScanIntervalMinutes,
         emailScanIntervalMinutes: fallbackCfg.emailScanIntervalMinutes,
         githubOssTriggerPolicy: fallbackCfg.githubOssTriggerPolicy,
@@ -614,6 +624,9 @@ export async function handleManageIntakeDecisions(
       maxConcurrent: cfg.maxConcurrent,
       externalScanEnabled: cfg.externalScanEnabled,
       includeSources: cfg.includeSources,
+      includeHumanCreated: cfg.includeHumanCreated,
+      slackIntakePolicy: cfg.slackIntakePolicy,
+      slackReplyVerbosity: cfg.slackReplyVerbosity,
       githubScanIntervalMinutes: cfg.githubScanIntervalMinutes,
       emailScanIntervalMinutes: cfg.emailScanIntervalMinutes,
       githubOssTriggerPolicy: cfg.githubOssTriggerPolicy,
@@ -652,6 +665,9 @@ export async function handleManageIntakeDecisions(
     maxConcurrent: cfg.maxConcurrent,
     externalScanEnabled: cfg.externalScanEnabled,
     includeSources: cfg.includeSources,
+    includeHumanCreated: cfg.includeHumanCreated,
+    slackIntakePolicy: cfg.slackIntakePolicy,
+    slackReplyVerbosity: cfg.slackReplyVerbosity,
     githubScanIntervalMinutes: cfg.githubScanIntervalMinutes,
     emailScanIntervalMinutes: cfg.emailScanIntervalMinutes,
     githubOssTriggerPolicy: cfg.githubOssTriggerPolicy,
