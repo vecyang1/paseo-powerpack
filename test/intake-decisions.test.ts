@@ -77,6 +77,9 @@ test("handleManageIntakeDecisions reads cached review_queue.json fast and shorte
   assert.equal(res.maxDecisionRounds, 6);
   assert.equal(res.maxConcurrent, 3);
   assert.equal(res.externalScanEnabled, true);
+  assert.equal(res.slackIntakePolicy, "explicit_opt_in");
+  assert.equal(res.includeHumanCreated, false);
+  assert.equal(res.slackReplyVerbosity, "compact");
   assert.ok(res.includeSources.includes("github comment intake"));
   assert.equal(res.items.length, 1);
   assert.equal(res.items[0]?.shortId, "1f5a3bcb");
@@ -84,6 +87,46 @@ test("handleManageIntakeDecisions reads cached review_queue.json fast and shorte
   assert.equal(res.items[0]?.report, "~/.paseo/vec-intake/reports/r1.report.md");
   assert.equal(res.items[0]?.options.length, 2);
   assert.equal(res.items[0]?.options[0]?.recommended, true);
+  fs.rmSync(tmpHome, { recursive: true, force: true });
+});
+
+test("handleManageIntakeDecisions reads slack_intake_policy and slack_reply_verbosity overrides", async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-intake-slack-pol-"));
+  const intakeHome = path.join(tmpHome, ".paseo", "vec-intake");
+  fs.mkdirSync(intakeHome, { recursive: true });
+  fs.writeFileSync(
+    path.join(intakeHome, "config.json"),
+    JSON.stringify({
+      slack_intake_policy: "off",
+      include_human_created: true,
+      slack_reply_verbosity: "silent",
+    }),
+    "utf-8",
+  );
+  fs.writeFileSync(
+    path.join(intakeHome, "review_queue.json"),
+    JSON.stringify({
+      generated_at: "2026-12-23T00:00:00.000Z",
+      total_tasks: 0,
+      actionable_blocked_count: 0,
+      superseded_duplicate_count: 0,
+      concerns_count: 0,
+      counts_by_state: {},
+      buckets: {},
+    }),
+    "utf-8",
+  );
+  const res = await handleManageIntakeDecisions(
+    { action: "list" },
+    {
+      homeDir: tmpHome,
+      intakeHome,
+      exec: async () => ({ stdout: "{}" }),
+    },
+  );
+  assert.equal(res.slackIntakePolicy, "off");
+  assert.equal(res.includeHumanCreated, true);
+  assert.equal(res.slackReplyVerbosity, "silent");
   fs.rmSync(tmpHome, { recursive: true, force: true });
 });
 
